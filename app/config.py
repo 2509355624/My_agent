@@ -54,12 +54,22 @@ MIMO_MODEL = os.getenv("MIMO_MODEL", "mimo-v2.6-flash")
 # 格式 "provider:model,provider:model"，第一项是主模型；留空 = 关闭降级。
 # 调用方指定了 provider/model（管理页、agent 配置）时，那一项会排在链头，
 # 链里重复的项自动去掉——所以管理页手动切换依然优先。
+#
+# 本机（走正常 API 路线）2026-10-04 起的顺序：
+#   ① 火山 volc（4 个模型依次试，主用 deepseek-v4-flash / pro）→
+#   ② 超算 SCNet（scnet 用第一把 key、scnet2 用第二把 key；用户已更新两把 key）→
+#   ③ 小米 mimo（按量兜底）→
+#   ④ deepseek 官方（最后保底）。
+# 超算两把 key 各 1000~2000 万免费 credits；写 provider 不带模型 =
+# 用 config 默认模型（scnet→DeepSeek-V4.1-Flash-Event / scnet2→DeepSeek-V4.1-Flash）。
 LLM_FALLBACK_CHAIN = os.getenv(
     "LLM_FALLBACK_CHAIN",
     "volc:deepseek-v4-flash-ga-260731,"
     "volc:deepseek-v4-pro-ga-260813,"
     "volc:doubao-seed-2-1-turbo-260628,"
     "volc:glm-5-2-260617,"
+    "scnet,"
+    "scnet2,"
     "mimo:mimo-v2.6-flash,"
     "deepseek:deepseek-flash")
 
