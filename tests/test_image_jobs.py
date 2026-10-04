@@ -893,6 +893,14 @@ class GenerateImageSplitTest(unittest.TestCase):
 
     def setUp(self):
         image_jobs._reset()
+        # 提交后系统会**直接**往会话发一条「已提交/排队」播报（2026-10-04），
+        # 不走模型。这里拦下来并记一份，既能断言发了什么、又保持零网络。
+        self.notice_texts = []
+
+        def _fake_send(tid, text):
+            self.notice_texts.append((tid, text))
+            return 1
+
         for target, repl in (
             ("load_skill", mock.Mock(return_value={"workflow": {"1": {}}})),
             ("_qq_gate", mock.Mock(return_value=None)),
@@ -916,6 +924,11 @@ class GenerateImageSplitTest(unittest.TestCase):
             ("_wait_comfy_idle", lambda timeout=90: True),
         ):
             p = mock.patch.object(image_jobs, target, repl)
+            p.start()
+            self.addCleanup(p.stop)
+        # 系统播报的出口（提交后直接发会话）：拦掉真发送，记进 notice_texts。
+        for name in ("send_group", "send_private"):
+            p = mock.patch.object(qq_api, name, _fake_send)
             p.start()
             self.addCleanup(p.stop)
 
@@ -947,23 +960,80 @@ class GenerateImageSplitTest(unittest.TestCase):
 
     def test_qq_returns_immediately_without_waiting(self):
         out = self._call(("group", "9"))
-        self.assertIn("已经在画了", out)
+        self.assertIn("[已提交]", out)
         self.assertEqual(image_jobs.inflight_count("group", "9"), 0)
 
+    def test_submit_notice_text_wording(self):
+        """两种措辞：排队中报「前面还有 N 张」，首位说「正在画」。
+
+        编号放最前且原样（形如 HT-xxx）——群友引用这条消息时它是被正则抠回来
+        的锚点，与图上 caption 同一套编号规则（见 image_log）。
+        """
+        self.assertIn("前面还有 3 张排队",
+                      generate_image._submit_notice_text(3, tag="HT-20261004-1"))
+        self.assertTrue(generate_image._submit_notice_text(3).startswith("任务"))
+        self.assertIn("正在画", generate_image._submit_notice_text(0))
+        # 编号在最前、原样
+        self.assertTrue(generate_image._submit_notice_text(
+            2, tag="HT-x").startswith("HT-x "))
+        # 不带编号时不写那一段
+        self.assertNotIn("None", generate_image._submit_notice_text(2))
+
+    def test_notice_carries_the_image_tag_on_the_qq_path(self):
+        """QQ 本机渠道的播报里要带这张图的编号，方便以后引用查图。
+
+        编号就是 job.tag（见 image_jobs._caption）——播报和图上 caption
+        必须用同一个值，否则群友引用了也对不上账本。
+        """
+        with mock.patch.object(qq_api, "current_context",
+                               return_value=("group", "9")), \
+                mock.patch.object(image_jobs, "wait_done",
+                                  return_value={"outputs": {}}):
+            generate_image.tool["function"]("a cat")
+            image_jobs._drain()
+        self.assertEqual(len(self.notice_texts), 1)
+        # 播报正文里那个 HT- 开头的编号，应该能在账本/图上找到同一个
+        text = self.notice_texts[0][1]
+        self.assertRegex(text, r"HT-\d{8}-\d{6}-\d{3}")
+
+    def test_submit_status_is_sent_directly_by_the_system(self):
+        """提交后**系统直接**发一条状态到会话里，不经模型的嘴（2026-10-04）。
+
+        用户要的就是「事实由代码给出」：模型会把排在第 5 位说成「已经在画了」，
+        所以这条播报必须不依赖模型转述。
+        """
+        self._call(("group", "9"))
+        self.assertEqual(len(self.notice_texts), 1)
+        tid, text = self.notice_texts[0]
+        self.assertEqual(tid, "9")
+        self.assertIn("已提交", text)
+        self.assertIn("正在画", text)        # 首位（前面 0 张）= 已在画
+        # 模型拿到的 tool_result 则被明确要求别再复读进度
+        self.assertIn("[已提交]", self._call(("group", "9")))
+
     def test_qq_says_how_many_are_ahead(self):
-        """排队时要告诉模型前面还有几张，好让它跟对方交代一句。
+        """排队时**系统播报**要报出前面还有几张，模型只负责说别的。
 
         第二张必须换个词：**同样的词会被查重拦下**（见
         test_the_same_request_while_in_flight_is_not_submitted_twice），
-        那是另一条规则，这里要测的是排队提示本身。
+        那是另一条规则，这里要测的是排队播报本身。
         """
         with mock.patch.object(qq_api, "current_context",
                                return_value=("group", "9")), \
                 mock.patch.object(image_jobs, "wait_done",
                                   return_value={"outputs": {}}):
             generate_image.tool["function"]("a cat")        # 先占住队首
-            out = generate_image.tool["function"]("a dog")  # 这一张排在后面
-        self.assertIn("前面还有 1 张", out)
+            generate_image.tool["function"]("a dog")        # 这一张排在后面
+        # 两条播报：先「正在画」、再「前面还有 1 张」
+        self.assertEqual(len(self.notice_texts), 2)
+        self.assertIn("前面还有 1 张", self.notice_texts[-1][1])
+
+    def test_notice_can_be_switched_off_in_settings(self):
+        """管理页把 image_submit_notice 关掉 → 不再系统播报，行为回到从前。"""
+        with mock.patch.object(agents, "image_submit_notice",
+                               return_value=False):
+            self._call(("group", "9"))
+        self.assertEqual(self.notice_texts, [])
 
     def test_the_same_request_while_in_flight_is_not_submitted_twice(self):
         """同一件事还没出图又被提交一遍 → 不再排第二张（2026-10-01）。
@@ -1948,7 +2018,7 @@ class DisabledChannelTest(unittest.TestCase):
                                   lambda raw: "i2isrc_x.png"):
             out = self._call(prompt="把衣服换成红色", source_image="1")
 
-        self.assertIn("已经在画了", out)
+        self.assertIn("[已提交]", out)
         self.assertEqual(seen["max_side"], 1024)     # 728×1024 画布的长边
         self.assertTrue(self.comfy.called)           # 走到底了：探活过 ComfyUI
 
@@ -2231,7 +2301,7 @@ class NaiRoutingTest(unittest.TestCase):
 
     def test_nai_enqueues_when_allowed(self):
         out, eq = self._call("nai", ("group", "9"), nai_ok=True)
-        self.assertIn("已经在画了", out)
+        self.assertIn("[已提交]", out)
         self.assertTrue(eq.called)
         _, kwargs = eq.call_args
         self.assertEqual(kwargs.get("skill"), "nai")

@@ -634,6 +634,39 @@ class ImageGenToggleApiTest(SessionsTestBase):
         self.assertTrue(agents.image_gen_allowed("qq", "group", "111")[1])
 
 
+class ImageSubmitNoticeApiTest(SessionsTestBase):
+    """生图「提交播报」开关：默认开，管理页可关，settings.json 热生效。
+
+    2026-10-04 用户需求：提交状态直接由系统发给用户，不靠 AI 播报。
+    """
+
+    def test_sessions_carry_state_and_global_default_on(self):
+        self.write_session("qq", key="group_111")
+        d = self.client.get("/api/agent/qq/sessions").get_json()
+        self.assertTrue(d["image_submit_notice"])     # 没配过 = 开
+
+    def test_off_persists_and_reflects(self):
+        resp = self.client.put("/api/agent/qq/image_submit_notice",
+                               json={"enabled": False})
+        self.assertEqual(resp.status_code, 200)
+        d = self.client.get("/api/agent/qq/sessions").get_json()
+        self.assertFalse(d["image_submit_notice"])
+        self.assertIs(agents.load_settings("qq")["image_submit_notice"], False)
+        self.assertFalse(agents.image_submit_notice("qq"))
+
+    def test_route_requires_enabled_bool(self):
+        for bad in ({}, {"enabled": "yes"}, {"enabled": 1}):
+            resp = self.client.put("/api/agent/qq/image_submit_notice",
+                                   json=bad)
+            self.assertEqual(resp.status_code, 400, bad)
+
+    def test_remote_blocked_by_default(self):
+        resp = self.client.put("/api/agent/qq/image_submit_notice",
+                               json={"enabled": False},
+                               environ_base={"REMOTE_ADDR": "8.8.8.8"})
+        self.assertEqual(resp.status_code, 403)
+
+
 class ImageSendFormatApiTest(SessionsTestBase):
     """发图格式开关：全局 jpg/png + 单群覆盖，settings.json 热生效。
 

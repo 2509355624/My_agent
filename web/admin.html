@@ -234,6 +234,12 @@
             单独某个群不想让它画，用群行里的「生图」开关。</span>
         </div>
         <div class="sess-foot" style="margin-bottom: 8px;">
+          <button class="toggle" id="imgNoticeAll">提交播报·开</button>
+          <span class="hint">生图任务提交后，由**系统直接**往会话回一句「任务已提交，
+            前面还有 N 张排队」——不经过 AI 转述（AI 会把排队位次说错）。关掉则回到
+            从前：只把状态回给模型，由它自己说。热生效，不用重启。</span>
+        </div>
+        <div class="sess-foot" style="margin-bottom: 8px;">
           <button class="toggle" id="naiAll">NAI·关</button>
           <span class="hint">NAI（群主独立的 NovelAI 账号）全局总闸：开 = 允许给白名单里的群用；
             关 = 全部群都不走 NAI。单独的群要「开 NAI」仍用群行里的「NAI」开关，且全局必须开着才生效。
@@ -886,6 +892,7 @@ async function loadSessions() {
     sessSystems = d.session_system_prompts || {};
     renderSessions();
     renderImageGenAll(d.image_gen_on !== false);
+    renderImageNoticeAll(d.image_submit_notice !== false);
     renderNaiAll(d.nai_enabled === true);
     renderImageFmtAll(d.image_send_format);
     renderAuditGlobals(d.image_audit_globals);
@@ -1057,6 +1064,31 @@ async function toggleImageGenAll() {
         body: JSON.stringify({ enabled: target }) });
     renderImageGenAll(target);
     sessStatus('QQ 生图已全部' + (target ? '开启' : '关闭') + '，立即生效', 'ok');
+  } catch (e) {
+    sessStatus(e.message, 'err');
+    btn.disabled = false;
+  }
+}
+
+function renderImageNoticeAll(on) {
+  const btn = $('imgNoticeAll');
+  btn.className = 'toggle' + (on ? ' on' : '');
+  btn.textContent = on ? '提交播报·开' : '提交播报·关';
+  btn.disabled = false;
+}
+
+async function toggleImageNoticeAll() {
+  const btn = $('imgNoticeAll');
+  const target = !btn.className.includes(' on');   // 当前状态取反
+  btn.disabled = true;
+  try {
+    await api('/api/agent/' + encodeURIComponent(cur) + '/image_submit_notice',
+      { method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: target }) });
+    renderImageNoticeAll(target);
+    sessStatus('提交播报已' + (target ? '开启' : '关闭')
+      + '（生效于下一条生图提交）', 'ok');
   } catch (e) {
     sessStatus(e.message, 'err');
     btn.disabled = false;
@@ -1729,6 +1761,7 @@ $('reload').addEventListener('click', () => {
 });
 $('sessReload').addEventListener('click', loadSessions);
 $('imgGenAll').addEventListener('click', toggleImageGenAll);
+$('imgNoticeAll').addEventListener('click', toggleImageNoticeAll);
 $('naiAll').addEventListener('click', toggleNaiAll);
 $('imgFmtAll').addEventListener('click', toggleImageFmtAll);
 AUDIT_SCOPES.forEach(sc => $(sc.id).addEventListener('click', () => toggleAuditGlobal(sc)));

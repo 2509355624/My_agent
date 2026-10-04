@@ -410,5 +410,34 @@ class SavePersonaTest(AgentsTestBase):
         self.assertIsNone(agents.persona_path("../evil"))
 
 
+class ImageSubmitNoticeTest(AgentsTestBase):
+    """生图提交后是否由系统直接播报（settings.image_submit_notice）。
+
+    2026-10-04 用户需求：提交状态直接由系统发出，不靠 AI 转述（AI 会撒谎）。
+    **默认开**——这个需求本身就是要它生效，默认关等于上线后还得手动点一下。
+    """
+
+    def _settings(self, data):
+        d = os.path.join(self.root, "qq")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "settings.json"), "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        agents.clear_cache()
+
+    def test_default_is_on(self):
+        self.make_agent("qq")
+        self.assertTrue(agents.image_submit_notice("qq"))
+
+    def test_can_be_switched_off(self):
+        self.make_agent("qq")
+        self._settings({"image_submit_notice": False})
+        self.assertFalse(agents.image_submit_notice("qq"))
+
+    def test_explicitly_true_stays_on(self):
+        self.make_agent("qq")
+        self._settings({"image_submit_notice": True})
+        self.assertTrue(agents.image_submit_notice("qq"))
+
+
 if __name__ == "__main__":
     unittest.main()

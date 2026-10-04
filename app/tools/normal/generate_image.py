@@ -184,6 +184,61 @@ def _quota_balance(target_id, used):
             "别照本轮开头那行额度说。）" % (used, limit, max(0, limit - used)))
 
 
+# ─── 提交后的系统播报 ────────────────────────────────
+#
+# 2026-10-04 用户需求：**提交状态直接由系统发给用户，不靠 AI 转述**。
+#
+# 原设计把「已排队 / 前面还有 N 张」只当成 tool_result 回给模型，再由模型写
+# 一句正文发出去。问题在于这条正文完全由模型自由发挥：
+#   · 它可能把「排在第 5 位」说成「已经在画了」；
+#   · 也可能整轮压根没调工具、却回一句「画着呢」（空头承诺守卫只拦得下一部分）。
+# 用户原话：「ai 会撒谎」——所以要的是**代码给出的事实**，不经过模型的嘴。
+#
+# 措辞与「图片编号」（tag）绑定：群友引用这条消息时编号会回到模型眼前，
+# 以后查「那张图什么提示词/种子」直接用这个编号（见 app/image_log.py）。
+# 只在 QQ 会话发（target 非 None）；网页端本来就是同步等结果，不需要。
+
+def _submit_notice_text(ahead, tag=None):
+    """提交播报那句话。ahead>0 = 排队中，ahead<=0 = 已在画。
+
+    编号放最前且原样（形如 HT-xxx）——它是群友引用时被正则抠回来的锚点，
+    与图上 caption 同一套编号规则（见 image_jobs._caption / image_log）。
+    不带编号时（NAI 那种不进账本的图）就不写那一段，整句与从前一致。
+    """
+    head = ("%s " % tag) if tag else ""
+    if ahead > 0:
+        return ("%s任务已提交，前面还有 %d 张排队，排到就画，画好会自动发到群里。"
+                % (head, ahead))
+    return "%s任务已提交，正在画，画好会自动发到群里。" % head
+
+
+def _send_submit_notice(target, target_id, ahead, tag=None):
+    """由系统直接把提交状态发到会话里；返回是否发出去了。
+
+    **绝不因为发送失败而影响提交本身**：图已经在队列里了，播报只是锦上添花。
+    失败只记日志（非好友私聊这类可预期失败降级成一条 warning，不打堆栈）。
+    """
+    from app import agents, qq_api
+    if not agents.image_submit_notice(QQ_AGENT_ID):
+        return False
+    text = _submit_notice_text(ahead, tag)
+    try:
+        if target == "group":
+            qq_api.send_group(target_id, text)
+        else:
+            qq_api.send_private(target_id, text)
+        log.info("提交播报已直接发出（%s %s，前面 %d 张）：%s",
+                 target, target_id, ahead, text)
+        return True
+    except Exception as exc:
+        if qq_api.friend_required_error(exc):
+            log.warning("提交播报发不出去 %s %s：对方还不是好友",
+                        target, target_id)
+        else:
+            log.warning("提交播报发不出去 %s %s：%s", target, target_id, exc)
+        return False
+
+
 # ─── 工具函数 ────────────────────────────────────────
 
 def _parse_loras(lora_str):
@@ -601,15 +656,18 @@ def _generate_image(prompt, skill=None, lora=None, source_image="",
         # 适配层的并发槽（默认 2 个）占住几分钟——文本回复和别的群都得陪着等
         # 显卡。
         ahead = image_jobs.ahead_of(job)
-        if ahead > 0:
-            return ("已经排上队了（前面还有 %d 张），排到就画，"
-                    "画好会自动发到群里。"
-                    "不要输出图片地址，也不要说「图在下面 / 稍等」，"
-                    "直接把想说的话说完就行。" % ahead + quota_tail)
-        return ("已经在画了，画好会自动发到群里。"
-                + ("垫的是%s。" % source_note if source_note else "")
-                + "不要输出图片地址，也不要说「图在下面 / 稍等」，"
-                "直接把想说的话说完就行。" + quota_tail)
+        # ★ 系统直接播报「已提交 / 前面还有 N 张」——不经模型的嘴。
+        # 模型转述会撒谎（把排在第 5 位说成「已经在画了」），所以提交状态
+        # 由代码给事实（见本文件 _send_submit_notice 上方那段注释）。
+        _send_submit_notice(target, target_id, ahead, tag=job.tag)
+        # 返回给模型的 tool_result：**明确告诉它状态已由系统发出**，让它别再
+        # 复读排队/进度。它只需把真正想说的话（画的是什么、垫的是哪张）说完。
+        note = ("垫的是%s。" % source_note) if source_note else ""
+        return ("[已提交] 系统**已经把提交状态直接发给对方了**（含排队位次），"
+                "你**不要再提**「排队 / 前面有几张 / 已经在画 / 马上好 / 稍等」"
+                "这类进度话，也不要输出图片地址。" + note
+                + "直接把你要说的正文说完就收尾，图会自己发到会话里。"
+                + quota_tail)
 
     try:
         # 网页端：等到「排队 + 出图」全程。任务被超时中断时 image_jobs 会把
@@ -667,18 +725,15 @@ def _enqueue_nai(prompt, target, target_id, nai_i2i=None, intent=None):
     # 最多几张图」这个承诺，跟图是从本机还是云端出来的无关。
     quota_tail = _charge_quota(job, target, target_id)
     ahead = image_jobs.ahead_of(job)
-    if ahead > 0:
-        return ("已经排上队了（前面还有 %d 张），排到就画，"
-                "画好会自动发到群里。"
-                "不要输出图片地址，也不要说「图在下面 / 稍等」，"
-                "直接把想说的话说完就行。" % ahead + quota_tail)
-    if nai_i2i:
-        return ("已经在画了（垫的是%s），画好会自动发到群里。"
-                "不要输出图片地址，也不要说「图在下面 / 稍等」，"
-                "直接把想说的话说完就行。" % nai_i2i["note"] + quota_tail)
-    return ("已经在画了，画好会自动发到群里。"
-            "不要输出图片地址，也不要说「图在下面 / 稍等」，"
-            "直接把想说的话说完就行。" + quota_tail)
+    # 同样由系统直接播报（NAI 图不带编号，所以 tag 不传）。理由见本文件
+    # _send_submit_notice 上方那段注释。
+    _send_submit_notice(target, target_id, ahead, tag=None)
+    note = ("垫的是%s。" % nai_i2i["note"]) if nai_i2i else ""
+    return ("[已提交] 系统**已经把提交状态直接发给对方了**（含排队位次），"
+            "你**不要再提**「排队 / 前面有几张 / 已经在画 / 马上好 / 稍等」"
+            "这类进度话，也不要输出图片地址。" + note
+            + "直接把你要说的正文说完就收尾，图会自己发到会话里。"
+            + quota_tail)
 
 
 tool = {

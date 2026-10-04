@@ -44,6 +44,12 @@ class _TempQuota(unittest.TestCase):
         self.addCleanup(p.stop)
         image_quota.reset()
         self.addCleanup(image_quota.reset)
+        # 提交后系统会**直接**往会话发一条「已提交/排队」播报（2026-10-04）——
+        # 拦掉真发送，保持零网络。
+        for name in ("send_group", "send_private"):
+            p = mock.patch.object(qq_api, name, lambda *a, **k: 1)
+            p.start()
+            self.addCleanup(p.stop)
 
     def write_ledger(self, date, used):
         """直接写账本文件，模拟「别的进程写的」或「跨天了」。"""
@@ -400,7 +406,7 @@ class QuotaReceiptTailTest(_TempQuota):
         job = image_jobs.Job("private", "42", {}, skill="nai")
         with mock.patch.object(image_jobs, "enqueue", return_value=(job, None)):
             out = generate_image._enqueue_nai("a girl", "private", "42")
-        self.assertIn("已经在画了", out)
+        self.assertIn("[已提交]", out)
         self.assertIn("剩 2 张", out)
 
     def test_comfyui_receipt_carries_the_balance(self):
@@ -430,7 +436,7 @@ class QuotaReceiptTailTest(_TempQuota):
         with mock.patch.object(qq_api, "current_context",
                                return_value=("private", "42")):
             out = gi.tool["function"](prompt="a cat", skill="anima_clear")
-        self.assertIn("已经在画了", out)
+        self.assertIn("[已提交]", out)
         self.assertIn("剩 2 张", out)
         self.assertEqual(image_quota.used("42"), 1)
 

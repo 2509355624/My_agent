@@ -205,6 +205,22 @@ def image_quota_allowed(agent_id, target, target_id):
     return True, ""
 
 
+def image_submit_notice(agent_id):
+    """生图任务提交后，要不要由**系统直接**往会话里播报一句「已提交/排队」。
+
+    **为什么需要它**（2026-10-04 用户提）：提交状态原先只作为 tool_result
+    回给模型，再由模型自己写一句正文发出去。可模型会撒谎——它可能说「已经在
+    画了」但其实排在第五位，也可能整轮没提交却声称提交了。用户要的是「提交
+    完立刻由代码给出事实」，不经过模型的嘴。
+
+    语义：**默认开**（这个需求本身就是让它生效，默认关等于上线后还要手动点）。
+    管理页把 `image_submit_notice` 写成 False 就关掉，行为回到从前（只回
+    tool_result、由模型转述）。热生效，不用重启。
+    """
+    s = load_settings(agent_id)
+    return s.get("image_submit_notice") is not False
+
+
 def image_quota_line(agent_id, target, target_id):
     """给模型看的一行「这个私聊会话现在的生图额度状态」；非私聊返回空串。
 

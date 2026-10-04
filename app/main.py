@@ -712,6 +712,9 @@ def get_agent_sessions(agent_id):
         priv_wl = [str(x) for x in (QQ_WHITELIST_USERS or [])]
     return jsonify({"sessions": items, "names_ok": names_ok, "agent": aid,
                     "image_gen_on": settings.get("image_gen") is not False,
+                    # 生图提交后是否由**系统直接**播报「已提交/排队」（默认开）。
+                    "image_submit_notice":
+                        settings.get("image_submit_notice") is not False,
                     "nai_enabled": nai_enabled,
                     # 全局发图格式（群覆盖之外的总开关）。target=None 走的就是全局那层。
                     "image_send_format":
@@ -780,6 +783,32 @@ def set_agent_image_gen(agent_id):
     if not agent_store.save_settings(aid, settings):
         return jsonify({"error": "写入 settings.json 失败"}), 500
     return jsonify({"ok": True, "agent": aid, "image_gen": body["enabled"]})
+
+
+@app.route("/api/agent/<agent_id>/image_submit_notice", methods=["PUT"])
+def set_agent_image_submit_notice(agent_id):
+    """切「生图提交后由系统直接播报状态」的开关。热生效。
+
+    settings.json 的 image_submit_notice 字段：False = 关；缺省 = 开。
+    默认开（2026-10-04 用户需求「提交状态直接返回，不靠 AI 播报」）；关掉后
+    行为回到从前——只把状态回给模型、由它自己转述。
+    """
+    if not _admin_allowed():
+        return jsonify({"error": "管理接口默认只允许本机访问，"
+                                 "如需远程改 .env 的 ADMIN_ALLOW_REMOTE"}), 403
+    aid, err = _agent_or_400(agent_id)
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body.get("enabled"), bool):
+        return jsonify({"error": "需要布尔字段 enabled"}), 400
+
+    settings = agent_store.load_settings(aid)
+    settings["image_submit_notice"] = body["enabled"]
+    if not agent_store.save_settings(aid, settings):
+        return jsonify({"error": "写入 settings.json 失败"}), 500
+    return jsonify({"ok": True, "agent": aid,
+                    "image_submit_notice": body["enabled"]})
 
 
 @app.route("/api/agent/<agent_id>/image_gen/<group_id>", methods=["PUT"])
