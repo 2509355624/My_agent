@@ -64,6 +64,7 @@
 import json
 import logging
 import re
+import time
 
 from app.config import IMAGE_AUDIT_TIMEOUT
 
@@ -294,5 +295,33 @@ def allow_send(path, agent_id, target, target_id):
 
     log.info("图未过审，拦下不发 %s %s：failed=%s category=%s reason=%s",
              target, target_id, verdict.failed, verdict.category, verdict.reason)
+
+    # 群聊里「判违规」（不是审核没生效）要计一次数，累计到阈值就禁言这个群
+    # （2026-10-04 用户需求，见 app/group_mute.py）。failed=True 是识图抖动，
+    # 与内容无关，不计数——否则服务一抖就把群禁了。
+    if target == "group" and not verdict.failed:
+        _note_group_violation(agent_id, target_id)
+
     _notify_blocked(target, target_id, verdict)
     return False
+
+
+def _note_group_violation(agent_id, group_id):
+    """群聊判违规 → 给该群 +1，满阈值就禁言。失败只记日志，绝不影响发图流程。"""
+    try:
+        from app.agents import group_mute_minutes, group_mute_on, group_mute_threshold
+        if not group_mute_on(agent_id):
+            return
+        from app import group_mute
+        dismissed, n, until = group_mute.record_violation(
+            group_id,
+            threshold=group_mute_threshold(agent_id),
+            minutes=group_mute_minutes(agent_id))
+        if dismissed:
+            log.warning("群 %s 违规累计触发禁言，至 %s",
+                        group_id,
+                        time.strftime("%H:%M", time.localtime(until)))
+        else:
+            log.info("群 %s 违规计数 %d 次", group_id, n)
+    except Exception as exc:
+        log.warning("记群违规失败 %s：%s", group_id, exc)

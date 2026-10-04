@@ -500,6 +500,112 @@ def _private_gate(user_id):
     return True, ""
 
 
+# 私聊「额度耗尽」固定话只发一次的记账：{(agent_id, user_id, date): True}。
+# 进程级内存即可——它只防「同一轮/同一天里重复发同一句话」，重启后重发一次
+# 无伤大雅（对方最多多收到一条提示）。
+_quota_notice_sent = {}
+
+
+def _private_quota_hardstop(user_id):
+    """私聊额度用尽后的硬静默闸。
+
+    返回 (allow, notice)。allow=False 时**整条私聊都不再回**：
+      - 若今天还没发过固定话 → notice = 那句提示（由调用方发一次）；
+      - 已经发过 → notice = ""（完全沉默）。
+
+    触发条件：私聊额度开着的、且该用户已用满 `private_image_daily_limit`，
+    且 `private_quota_hardstop` 开着。免额名单 / 不限量（limit<=0）一律放行。
+    """
+    from app.agents import (load_settings, private_image_daily_limit,
+                            private_image_quota_whitelist,
+                            private_quota_hardstop_on,
+                            PRIVATE_QUOTA_EXHAUSTED_NOTICE)
+    try:
+        aid = QQ_AGENT_ID
+        if not private_quota_hardstop_on(aid):
+            return True, ""
+        limit = private_image_daily_limit(aid)
+        if limit <= 0:
+            return True, ""
+        if str(user_id) in private_image_quota_whitelist(aid):
+            return True, ""
+        from app import image_quota
+        if image_quota.used(user_id) < limit:
+            return True, ""
+    except Exception as exc:
+        # 读配置出岔子不该把私聊整体堵死——放行，退回从前行为。
+        log.warning("私聊硬静默闸判定失败，放行：%s", exc)
+        return True, ""
+
+    key = (QQ_AGENT_ID, str(user_id), time.strftime("%Y-%m-%d"))
+    if _quota_notice_sent.get(key):
+        return False, ""
+    _quota_notice_sent[key] = True
+    # 文案里的次数用实际配置的额度，别写死 10——额度改了，提示也得跟着改。
+    notice = PRIVATE_QUOTA_EXHAUSTED_NOTICE
+    try:
+        if int(limit) != 10:
+            notice = notice.replace("今日10次生图额度耗尽",
+                                    "今日%d次生图额度耗尽" % int(limit))
+    except (TypeError, ValueError):
+        pass
+    return False, notice
+
+
+# ─── 群聊违规禁言 ─────────────────────────────────────
+#
+# 2026-10-04 用户需求：群里 AI 的图被审核累计判违规 5 次 → 禁言该群 1 小时；
+# 禁言期间被 @ / 命中关键词 → 回「禁言中，X点X分解封」。见 app/group_mute.py。
+
+_MUTE_NOTICE_LAST = {}      # {群号: 上次回禁言提示的时间戳}，防提示刷屏
+
+
+def _mute_notice_text(group_id):
+    """禁言提示「禁言中，X点X分解封」。解封时间取本地时分。"""
+    from app import group_mute
+    until = group_mute.muted_until(group_id)
+    if not until:
+        return ""
+    lt = time.localtime(until)
+    return "禁言中，%d点%02d分解封。" % (lt.tm_hour, lt.tm_min)
+
+
+def _group_mute_gate(group_id, at_me, text):
+    """群聊禁言闸。返回 (allow, notice)。
+
+    allow=False 时：
+      - 若这条是 @ 机器人 / 命中关键词（冲它来的）→ notice = 禁言提示
+        （同一群 60 秒内只提示一次，免得刷屏）；
+      - 否则 notice = ""（不 @ 的群聊消息，静默忽略）。
+    """
+    from app import group_mute
+    from app.agents import group_mute_on
+    try:
+        if not group_mute_on(QQ_AGENT_ID):
+            return True, ""
+        if not group_mute.is_muted(group_id):
+            return True, ""
+    except Exception as exc:
+        log.warning("群禁言闸判定失败，放行：%s", exc)
+        return True, ""
+
+    # 禁言中。只有「冲它来的」才回提示，且限频。
+    targeted = bool(at_me)
+    if not targeted:
+        for kw in QQ_GROUP_KEYWORDS:
+            if kw and kw in (text or ""):
+                targeted = True
+                break
+    if not targeted:
+        return False, ""
+    gid = str(group_id)
+    now = time.time()
+    if now - _MUTE_NOTICE_LAST.get(gid, 0) < 60:
+        return False, ""
+    _MUTE_NOTICE_LAST[gid] = now
+    return False, _mute_notice_text(gid)
+
+
 def _should_reply(ev, target, target_id, text, at_me, has_image=False,
                   has_quote=False):
     """判定这条消息要不要回。返回 (bool, 原因)，原因只用于日志。
@@ -1136,6 +1242,43 @@ class QQBot:
             else:
                 log.debug("跳过 %s %s：%s", target, target_id, reason)
             return
+
+        # ── 私聊额度用尽后的硬静默（2026-10-04）──
+        # 过了白名单等基本判定之后，先看额度是不是满了。满了就整条不回，
+        # 只在今天第一次时由系统回一句固定话（不经模型）。
+        if target == "private":
+            allow, notice = _private_quota_hardstop(user_id)
+            if not allow:
+                if notice:
+                    try:
+                        qq_api.send_private(target_id, notice)
+                        log.info("← private %s 额度耗尽，已发固定话",
+                                 target_id)
+                    except Exception as exc:
+                        if not _note_private_send_failure(
+                                target, target_id, exc):
+                            log.warning("发额度耗尽提示失败 %s：%s",
+                                        target_id, exc)
+                else:
+                    log.info("← private %s 额度耗尽，静默不回", target_id)
+                return
+
+        # ── 群聊违规禁言闸（2026-10-04）──
+        # 禁言期间：@ 它 / 命中关键词 → 回一句「禁言中，X点X分解封」；
+        # 否则静默。都不进模型（省钱，也避免它在禁言期乱说话）。
+        if target == "group":
+            allow, notice = _group_mute_gate(target_id, at_me, text)
+            if not allow:
+                if notice:
+                    try:
+                        qq_api.send_group(target_id, notice)
+                        log.info("← group %s 禁言中，已回解封时间",
+                                 target_id)
+                    except Exception as exc:
+                        log.warning("发禁言提示失败 %s：%s", target_id, exc)
+                else:
+                    log.info("← group %s 禁言中，静默", target_id)
+                return
 
         session_key = _session_key(target, target_id)
 

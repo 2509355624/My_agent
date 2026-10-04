@@ -11,6 +11,7 @@ from flask import (Flask, request, jsonify, send_from_directory, Response,
                    stream_with_context)
 from app import agents as agent_store
 from app import cancel as cancel_mod
+from app import group_mute
 from app import image_audit
 from app import logsetup
 from app import usage as usage_stats
@@ -678,6 +679,9 @@ def get_agent_sessions(agent_id):
             item["interject"] = item["target_id"] not in muted
             item["image_gen"] = item["target_id"] not in img_muted
             item["nai"] = item["target_id"] in nai_groups
+            # 违规禁言状态（2026-10-04）：管理页显示「违规 3/5」或「禁言中 至 HH:MM」。
+            item["mute"] = group_mute.info(
+                item["target_id"], agent_store.group_mute_threshold(agent_id))
             ov = overrides.get(str(item["target_id"]))
             item["cooldown_override"] = ov if isinstance(ov, (int, float)) else None
             ch = chance_ov.get(str(item["target_id"]))
@@ -748,6 +752,15 @@ def get_agent_sessions(agent_id):
                         agent_store.private_image_daily_limit(aid),
                     "private_image_quota_whitelist":
                         sorted(agent_store.private_image_quota_whitelist(aid)),
+                    # 私聊额度用尽后整条静默（2026-10-04，默认开）。
+                    "private_quota_hardstop":
+                        settings.get("private_quota_hardstop") is not False,
+                    # 群聊违规累计禁言（2026-10-04，默认开）：阈值 / 时长可调。
+                    "group_mute_on": settings.get("group_mute_on") is not False,
+                    "group_mute_threshold":
+                        agent_store.group_mute_threshold(aid),
+                    "group_mute_minutes":
+                        agent_store.group_mute_minutes(aid),
                     "session_prompts":
                         settings.get("session_prompts") or {},
                     "session_prompt_agents":
@@ -1232,6 +1245,97 @@ def set_agent_private_image_quota(agent_id):
                     # 直接回它会把输入框清成 0，管理员就看不见原配置了。
                     "private_image_daily_limit":
                         agent_store.private_image_daily_limit_raw(aid)})
+
+
+@app.route("/api/agent/<agent_id>/private_quota_hardstop", methods=["PUT"])
+def set_agent_private_quota_hardstop(agent_id):
+    """切「私聊额度用尽后整条静默」的开关（2026-10-04）。热生效。
+
+    settings.json 的 `private_quota_hardstop`：False = 关（回到从前：额度用尽
+    只是不画图，仍陪聊）；缺省 = 开（额度用满就回一句固定话，之后到次日
+    00:00 完全不再回复）。
+    """
+    if not _admin_allowed():
+        return jsonify({"error": "管理接口默认只允许本机访问，"
+                                 "如需远程改 .env 的 ADMIN_ALLOW_REMOTE"}), 403
+    aid, err = _agent_or_400(agent_id)
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body.get("enabled"), bool):
+        return jsonify({"error": "需要布尔字段 enabled"}), 400
+
+    settings = agent_store.load_settings(aid)
+    settings["private_quota_hardstop"] = body["enabled"]
+    if not agent_store.save_settings(aid, settings):
+        return jsonify({"error": "写入 settings.json 失败"}), 500
+    return jsonify({"ok": True, "agent": aid,
+                    "private_quota_hardstop": body["enabled"]})
+
+
+@app.route("/api/agent/<agent_id>/group_mute", methods=["PUT"])
+def set_agent_group_mute(agent_id):
+    """设「群聊违规累计禁言」的总开关 / 阈值 / 时长（2026-10-04）。热生效。
+
+    settings.json：`group_mute_on`（False = 关）、`group_mute_threshold`（次数）、
+    `group_mute_minutes`（禁言分钟）。三者可单独给。
+    """
+    if not _admin_allowed():
+        return jsonify({"error": "管理接口默认只允许本机访问，"
+                                 "如需远程改 .env 的 ADMIN_ALLOW_REMOTE"}), 403
+    aid, err = _agent_or_400(agent_id)
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    if not any(k in body for k in ("enabled", "threshold", "minutes")):
+        return jsonify({"error": "至少要给 enabled / threshold / minutes 之一"}), 400
+    if "enabled" in body and not isinstance(body["enabled"], bool):
+        return jsonify({"error": "enabled 需要布尔值"}), 400
+    for k in ("threshold", "minutes"):
+        if k in body:
+            v = body[k]
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                return jsonify({"error": "%s 需要正整数" % k}), 400
+
+    settings = agent_store.load_settings(aid)
+    if "enabled" in body:
+        settings["group_mute_on"] = body["enabled"]
+    if "threshold" in body:
+        settings["group_mute_threshold"] = body["threshold"]
+    if "minutes" in body:
+        settings["group_mute_minutes"] = body["minutes"]
+    if not agent_store.save_settings(aid, settings):
+        return jsonify({"error": "写入 settings.json 失败"}), 500
+    return jsonify({"ok": True, "agent": aid,
+                    "group_mute_on": settings.get("group_mute_on") is not False,
+                    "group_mute_threshold":
+                        agent_store.group_mute_threshold(aid),
+                    "group_mute_minutes":
+                        agent_store.group_mute_minutes(aid)})
+
+
+@app.route("/api/agent/<agent_id>/group_mute/<group_id>", methods=["PUT"])
+def set_agent_group_mute_one(agent_id, group_id):
+    """手动解封某个群（清掉禁言 + 违规计数归零）。热生效。
+
+    只有 enabled=True（解封）这一个语义；enabled=False 会被拒——「手动禁言」
+    不在需求内，违规累计才是触发路径。
+    """
+    if not _admin_allowed():
+        return jsonify({"error": "管理接口默认只允许本机访问，"
+                                 "如需远程改 .env 的 ADMIN_ALLOW_REMOTE"}), 403
+    aid, err = _agent_or_400(agent_id)
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    if body.get("enabled") is not True:
+        return jsonify({"error": "只支持 enabled=true（解封）"}), 400
+
+    was = group_mute.unmute(group_id)
+    return jsonify({"ok": True, "agent": aid, "group_id": str(group_id),
+                    "was_muted": bool(was),
+                    "mute": group_mute.info(
+                        group_id, agent_store.group_mute_threshold(aid))})
 
 
 @app.route("/api/agent/<agent_id>/private_image_quota_whitelist/<qq_id>",

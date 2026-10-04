@@ -288,6 +288,56 @@ def private_image_quota_info(agent_id, target_id):
             "whitelisted": str(target_id) in private_image_quota_whitelist(agent_id)}
 
 
+# ─── 私聊额度用尽后「硬静默」────────────────────────────
+#
+# 2026-10-04 用户需求：私聊用户把 10 张生图额度用完之后，**不只是不再画图**，
+# 而是**整条私聊都不再回复**——由系统回一次固定话，之后到次日 00:00 完全沉默。
+# 原因：额度用尽后模型还会继续陪聊，用户以为「还能画」，反复求图；直接掐掉
+# 对话最省事、也最省钱（每轮对话都烧 token，见 usage 账本）。
+
+# 额度用尽时系统直接发出的固定话（只发一次）。
+PRIVATE_QUOTA_EXHAUSTED_NOTICE = (
+    "今日10次生图额度耗尽，接下来不会再进行回复，每日 00:00 更新额度。")
+
+
+def private_quota_hardstop_on(agent_id):
+    """「私聊额度用尽后整条不回复」是否开启。**默认开**。
+
+    管理页把 `private_quota_hardstop` 写成 False 就关掉——行为回到从前：
+    额度用尽只是不再画图，但照常陪聊。
+    """
+    s = load_settings(agent_id)
+    return s.get("private_quota_hardstop") is not False
+
+
+# ─── 群聊「违规累计禁言」────────────────────────────────
+
+def group_mute_on(agent_id):
+    """「群聊违规累计到阈值就禁言」是否开启。**默认开**。"""
+    s = load_settings(agent_id)
+    return s.get("group_mute_on") is not False
+
+
+def group_mute_threshold(agent_id):
+    """累计多少次违规触发禁言。默认 5。写坏回落默认。"""
+    from app.group_mute import DEFAULT_THRESHOLD
+    s = load_settings(agent_id)
+    v = s.get("group_mute_threshold")
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return DEFAULT_THRESHOLD
+    return max(1, int(v))
+
+
+def group_mute_minutes(agent_id):
+    """禁言多少分钟。默认 60。写坏回落默认。"""
+    from app.group_mute import DEFAULT_MINUTES
+    s = load_settings(agent_id)
+    v = s.get("group_mute_minutes")
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return DEFAULT_MINUTES
+    return max(1, int(v))
+
+
 def nai_allowed(agent_id, target, target_id):
     """NAI（NovelAI，群主独立 token）能不能用。返回 (True, "") 或 (False, 理由)。
 

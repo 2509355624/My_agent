@@ -349,6 +349,12 @@
           额度是「接单就扣」，所以连点刷队列也拦得住。
           这里管的是「谁生图不限量」，跟上面的私聊白名单（管「谁能私聊」）是两回事，
           刻意没合并。热生效，不用重启。</div>
+        <div class="sess-foot" style="margin-bottom: 8px;">
+          <button class="toggle" id="privQuotaHardstop">额度用尽·硬静默</button>
+          <span class="hint">开着时：额度一用满就回一次固定话
+            「今日10次生图额度耗尽…」，之后到次日 00:00 对该人**一句话都不回**。
+            关掉 = 回到从前（额度只管生图，聊天照常）。</span>
+        </div>
         <div class="hint" style="font-weight:600;margin:8px 0 4px;">群聊</div>
         <div class="sess-foot" style="margin-bottom: 8px;">
           <label class="hint" for="coolAll">主动发言间隔</label>
@@ -377,6 +383,22 @@
           <span class="hint">两次「要不要接话」的判断之间至少隔这么久——判断也是一次调用。
             0 = 不做这道闸（那就只剩概率门挡着）。</span>
         </div>
+        <div class="sess-foot" style="margin-bottom: 8px;">
+          <button class="toggle" id="groupMuteOn">违规禁言·开</button>
+          <label class="hint" for="groupMuteThreshold">累计</label>
+          <input id="groupMuteThreshold" type="number" min="1" max="99" step="1"
+                 style="width:60px;" />
+          <label class="hint" for="groupMuteMinutes">次禁言</label>
+          <input id="groupMuteMinutes" type="number" min="1" max="1440" step="1"
+                 style="width:66px;" />
+          <span class="hint">分钟</span>
+          <button class="ghost" id="groupMuteSave">保存</button>
+        </div>
+        <div class="hint" style="margin:0 0 8px 2px;">AI 的图被审核判违规就累计一次，
+          累计到达标就禁言该群这么久、计数清零、解封后重新累计（禁言期间再违规不叠加）。
+          禁言期间被 @ 或命中关键词 → 回「禁言中，X点X分解封」，其余消息一律静默。
+          审核「没跑成」（识图抖动）不算违规。每个群独立计数，跨天不清零。
+          下面群行里能看到「累计 n/threshold」和「禁言中·至 X点X分」，点按钮可手动解封。</div>
         <div class="sess" id="sessList"></div>
         <div class="sess-foot">
           <button class="ghost" id="sessReload">刷新</button>
@@ -826,6 +848,28 @@ function renderSessions() {
         ? '判断:' + s.gap_override + 's' : '判断·跟全局';
       gb.addEventListener('click', () => editGap(s, gb));
       row.appendChild(gb);
+
+      // 违规累计 / 禁言状态（2026-10-04 加）。禁言中给个「解封」按钮。
+      const m = s.mute;
+      if (m) {
+        const mb = document.createElement('span');
+        mb.className = 'hint';
+        mb.style.marginLeft = '6px';
+        if (m.muted) {
+          mb.textContent = '禁言中·至 ' + (m.unmute_at_text || '—');
+          mb.style.color = 'var(--danger, #e24b4a)';
+          const ub = document.createElement('button');
+          ub.className = 'ghost';
+          ub.textContent = '解封';
+          ub.addEventListener('click', () => unmuteGroup(s, ub));
+          row.appendChild(mb);
+          row.appendChild(ub);
+        } else {
+          mb.textContent = '违规累计 ' + m.violations + '/' + m.threshold;
+          if (m.violations > 0) mb.style.color = 'var(--warn, #c98a00)';
+          row.appendChild(mb);
+        }
+      }
     }
 
     // 「提示词」按钮：给这个群/私聊单独自定义人设（会话专属提示词）。
@@ -907,10 +951,16 @@ async function loadSessions() {
     privState.quotaLimit = d.private_image_daily_limit != null
       ? d.private_image_daily_limit : 10;
     privState.quotaList = d.private_image_quota_whitelist || [];
+    privState.hardstop = d.private_quota_hardstop !== false;
     renderPrivate();
     $('coolAll').value = d.interject_cooldown != null ? d.interject_cooldown : '';
     $('chanceAll').value = d.interject_chance != null ? d.interject_chance : '';
     $('gapAll').value = d.interject_min_gap != null ? d.interject_min_gap : '';
+    groupMute.on = d.group_mute_on !== false;
+    groupMute.threshold = d.group_mute_threshold != null
+      ? d.group_mute_threshold : 5;
+    groupMute.minutes = d.group_mute_minutes != null ? d.group_mute_minutes : 60;
+    renderGroupMute();
     // 名字要问 QQ 协议端，拿不到只是显示得糙一点，不影响删除
     sessStatus(d.names_ok ? '' : 'NapCat 没连上，群里只显示群号（不影响删除）',
                d.names_ok ? '' : 'err');
@@ -1399,7 +1449,21 @@ async function editImageFmt(s, btn) {
 // 总开关 + 白名单，都存 settings.json，热生效。空名单 = 谁都私聊不了。
 
 let privState = { on: true, wlOn: true, list: [],
-                  quotaOn: true, quotaLimit: 10, quotaList: [] };
+                  quotaOn: true, quotaLimit: 10, quotaList: [],
+                  hardstop: true };
+
+let groupMute = { on: true, threshold: 5, minutes: 60 };
+
+function renderGroupMute() {
+  const btn = $('groupMuteOn');
+  btn.className = 'toggle' + (groupMute.on ? ' on' : '');
+  btn.textContent = groupMute.on ? '违规禁言·开' : '违规禁言·关';
+  btn.disabled = false;
+  const t = $('groupMuteThreshold');
+  if (document.activeElement !== t) t.value = groupMute.threshold;
+  const m = $('groupMuteMinutes');
+  if (document.activeElement !== m) m.value = groupMute.minutes;
+}
 
 function renderPrivate() {
   const btn = $('privAll');
@@ -1437,6 +1501,10 @@ function renderPrivateQuota() {
   const inp = $('privQuotaLimit');
   // 正在输入时别抢——renderPrivate 会在这轮刷新里被调，覆盖掉用户没敲完的数字很烦
   if (document.activeElement !== inp) inp.value = privState.quotaLimit;
+  const hs = $('privQuotaHardstop');
+  hs.className = 'toggle' + (privState.hardstop ? ' on' : '');
+  hs.textContent = privState.hardstop ? '额度用尽·硬静默' : '额度用尽·仅限生图';
+  hs.disabled = false;
   const box = $('privQuotaWl');
   box.textContent = '';
   if (!privState.quotaList.length) {
@@ -1494,6 +1562,96 @@ async function savePrivateQuotaLimit() {
     sessStatus('私聊生图上限已设为 '
       + (privState.quotaLimit === 0 ? '不限量' : privState.quotaLimit + ' 张/人/天')
       + '，立即生效', 'ok');
+  } catch (e) {
+    sessStatus(e.message, 'err');
+  }
+}
+
+// 「额度用尽·硬静默」开关（2026-10-04 加）：额度一满，私聊回一次固定话后彻底沉默。
+async function togglePrivateHardstop() {
+  const target = !privState.hardstop;
+  const btn = $('privQuotaHardstop');
+  btn.disabled = true;
+  try {
+    const d = await api('/api/agent/' + encodeURIComponent(cur)
+      + '/private_quota_hardstop',
+      { method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: target }) });
+    privState.hardstop = d.private_quota_hardstop !== false;
+    renderPrivate();
+    sessStatus(target
+      ? '已开启：额度用尽后回一次固定话，之后到次日 0 点彻底不回'
+      : '已关闭：额度只管生图，聊天照常', 'ok');
+  } catch (e) {
+    sessStatus(e.message, 'err');
+  }
+}
+
+// 群违规禁言（2026-10-04 加）：累计 N 次审核违规 → 禁言群 M 分钟。
+async function saveGroupMute() {
+  const body = {};
+  const t = String($('groupMuteThreshold').value || '').trim();
+  const m = String($('groupMuteMinutes').value || '').trim();
+  if (t !== '') {
+    if (!/^\d+$/.test(t) || Number(t) < 1) {
+      sessStatus('累计次数要填 ≥1 的整数', 'err'); return;
+    }
+    body.threshold = Number(t);
+  }
+  if (m !== '') {
+    if (!/^\d+$/.test(m) || Number(m) < 1) {
+      sessStatus('禁言分钟要填 ≥1 的整数', 'err'); return;
+    }
+    body.minutes = Number(m);
+  }
+  if (!Object.keys(body).length) {
+    sessStatus('先填累计次数或禁言分钟再保存', 'err'); return;
+  }
+  try {
+    const d = await api('/api/agent/' + encodeURIComponent(cur) + '/group_mute',
+      { method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body) });
+    groupMute.on = d.group_mute_on !== false;
+    groupMute.threshold = d.group_mute_threshold;
+    groupMute.minutes = d.group_mute_minutes;
+    renderGroupMute();
+    sessStatus('违规禁言已设为：累计 ' + groupMute.threshold
+      + ' 次禁 ' + groupMute.minutes + ' 分钟，立即生效', 'ok');
+  } catch (e) {
+    sessStatus(e.message, 'err');
+  }
+}
+
+async function toggleGroupMute() {
+  const target = !groupMute.on;
+  const btn = $('groupMuteOn');
+  btn.disabled = true;
+  try {
+    const d = await api('/api/agent/' + encodeURIComponent(cur) + '/group_mute',
+      { method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: target }) });
+    groupMute.on = d.group_mute_on !== false;
+    renderGroupMute();
+    sessStatus('违规禁言已' + (target ? '开启' : '关闭') + '，立即生效', 'ok');
+  } catch (e) {
+    sessStatus(e.message, 'err');
+  }
+}
+
+async function unmuteGroup(s, btn) {
+  btn.disabled = true;
+  try {
+    const d = await api('/api/agent/' + encodeURIComponent(cur)
+      + '/group_mute/' + encodeURIComponent(s.target_id),
+      { method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: true }) });
+    s.mute = d.mute;
+    renderSessions();
+    sessStatus('已解封群 ' + s.target_id + '，累计清零', 'ok');
   } catch (e) {
     sessStatus(e.message, 'err');
   }
@@ -1789,6 +1947,9 @@ $('privAdd').addEventListener('click', () => privEdit('add'));
 $('privQuotaOn').addEventListener('click', togglePrivateQuota);
 $('privQuotaSave').addEventListener('click', savePrivateQuotaLimit);
 $('privQuotaAdd').addEventListener('click', () => quotaWlEdit('add'));
+$('privQuotaHardstop').addEventListener('click', togglePrivateHardstop);
+$('groupMuteOn').addEventListener('click', toggleGroupMute);
+$('groupMuteSave').addEventListener('click', saveGroupMute);
 $('privUser').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') privEdit('add');
 });
