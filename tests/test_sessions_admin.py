@@ -194,6 +194,23 @@ class SessionApiTest(SessionsTestBase):
         self.assertEqual(names["group_111"], "摸鱼群（111）")
         self.assertEqual(names["private_222"], "阿明（222）")
 
+    def test_get_returns_raw_qq_names_map(self):
+        """2026-10-05：sessions 接口要回原始「号→昵称」映射，管理页按昵称搜索用。"""
+        self.write_session("qq", key="group_111")
+        self.write_session("qq", key="private_222")
+        groups = [{"group_id": 111, "group_name": "摸鱼群"}]
+        friends = [{"user_id": 222, "nickname": "小明", "remark": "阿明"}]
+        with mock.patch.object(qq_api, "get_group_list", lambda *a, **k: groups), \
+             mock.patch.object(qq_api, "get_friend_list", lambda *a, **k: friends):
+            d = self.client.get("/api/agent/qq/sessions").get_json()
+        self.assertEqual(d["qq_names"]["group"], {"111": "摸鱼群"})
+        self.assertEqual(d["qq_names"]["private"], {"222": "阿明"})
+
+    def test_names_map_empty_when_no_qq_sessions(self):
+        self.write_session("main", key=None)
+        d = self.client.get("/api/agent/main/sessions").get_json()
+        self.assertEqual(d["qq_names"], {"private": {}, "group": {}})
+
     def test_get_falls_back_when_protocol_side_down(self):
         """NapCat 没开时列表照给，只是名字退回号——不能整个接口失败。"""
         self.write_session("qq", key="group_111")

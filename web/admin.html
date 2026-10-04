@@ -148,6 +148,48 @@
   .sess-empty { font-size: 12px; color: var(--text-mute); }
   .sess-foot { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
 
+  /* 群聊 / 私聊 分栏 Tab（2026-10-05） */
+  .tabs { display: flex; gap: 6px; margin: 0 0 10px 0; flex-wrap: wrap; }
+  .tabs button {
+    background: none; color: var(--text-dim); border: 1px solid var(--border);
+    padding: 7px 16px; font-size: 13px; border-radius: var(--radius-sm);
+  }
+  .tabs button.active {
+    color: var(--accent); border-color: var(--accent);
+    background: rgba(120, 170, 255, 0.08);
+  }
+  .tabs button:hover { opacity: 1; }
+  .tabs .cnt { color: var(--text-mute); font-size: 12px; margin-left: 6px; }
+  .tabs button.active .cnt { color: var(--accent); }
+  .sess-tools { display: flex; align-items: center; gap: 8px; margin: 0 0 10px 0; flex-wrap: wrap; }
+  .sess-tools #sessFilter { width: 220px; }
+
+  /* 白名单正式管理区（2026-10-05） */
+  .wl-list { display: flex; flex-direction: column; gap: 6px; margin: 8px 0 0 0; }
+  .wl-item {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 8px 10px; border-radius: var(--radius-sm);
+    background: var(--bg-input); border: 1px solid var(--border);
+  }
+  .wl-item .who { flex: 1 1 220px; min-width: 180px; }
+  .wl-item .nick { font-size: 13px; }
+  .wl-item .num { font-size: 11px; color: var(--text-mute); }
+  .wl-item .tag { font-size: 11px; color: var(--text-mute); }
+  .wl-item .tag.ok { color: var(--success, #4ade80); }
+  .wl-item .tag.warn { color: var(--warn, #c98a00); }
+  .wl-pick {
+    display: flex; flex-direction: column; gap: 4px; max-height: 220px;
+    overflow-y: auto; margin-top: 6px; padding: 6px;
+    border: 1px solid var(--border); border-radius: var(--radius-sm);
+    background: var(--bg-input);
+  }
+  .wl-pick-item {
+    display: flex; align-items: center; gap: 8px; padding: 5px 8px;
+    border-radius: 5px; cursor: pointer; font-size: 12px;
+  }
+  .wl-pick-item:hover { background: rgba(120, 170, 255, 0.12); }
+  .wl-pick-item .num { color: var(--text-mute); font-size: 11px; }
+
   .status { font-size: 12px; color: var(--text-mute); }
   .status.ok { color: var(--success); }
   .status.err { color: var(--error); }
@@ -318,16 +360,28 @@
         </div>
         <div class="sess-foot" style="margin-bottom: 8px;">
           <button class="toggle" id="privWlOn">白名单·开</button>
-          <label class="hint" for="privUser">白名单</label>
-          <input id="privUser" placeholder="QQ 号" style="width:110px;"
-                 spellcheck="false" autocomplete="off">
-          <button class="ghost" id="privAdd">添加</button>
-          <span id="privWl" style="margin-left:6px;"></span>
+          <span class="hint">私聊白名单开关。开着时：<b>名单外的 QQ（含陌生人临时会话）
+            一律静默不回、不出图</b>——群聊随便玩，私聊必须进名单。
+            关掉 = 名单不生效，谁都能私聊。热生效，不用重启。</span>
         </div>
-        <div class="hint" style="margin:0 0 8px 2px;">白名单开关关掉 = 名单不生效，
-          任何人的私聊都能聊（黑名单和上面的私聊总开关照常拦）。
-          开着时：名单外的 QQ（包括陌生人临时会话）一律静默不回、不出图，
-          清空名单 = 谁都私聊不了。点号码可移除。热生效，不用重启。</div>
+        <div class="sess-foot" style="margin-bottom: 6px; flex-wrap: wrap;">
+          <input id="privUser" placeholder="QQ 号，或搜昵称挑人" style="width:220px;"
+                 spellcheck="false" autocomplete="off">
+          <button class="ghost" id="privAdd">按号加白名单</button>
+          <button class="ghost" id="privPickBtn">从联系人挑</button>
+          <input id="privWlFilter" placeholder="筛选名单（号或昵称）" style="width:180px;"
+                 spellcheck="false" autocomplete="off">
+          <span class="hint" id="privWlSummary"></span>
+        </div>
+        <div id="privPickWrap" style="display:none; margin:0 0 8px 0;"></div>
+        <div id="privWl" class="wl-list"></div>
+        <div class="hint" style="margin:8px 0 8px 2px;">名单里每个人的<b>昵称 + QQ 号</b>
+          一起列出来，可<b>按号或昵称部分匹配筛选</b>（上面那个「筛选名单」框）。
+          「按号加白名单」认号（输入里带别的字也行，会自动抠出 QQ 号）；
+          「<b>从联系人挑</b>」列出好友 / 最近私聊过的号，搜着点一下就加。
+          私聊列表里每一行也带「白名单·在/不在」按钮，就地加减更快。
+          白名单里的人如果<b>同时开了私聊生图审核</b>，出图前会过一道 NSFW 闸门，
+          能省下不少生图与后续对话的钱。热生效，不用重启。</div>
         <div class="sess-foot" style="margin-bottom: 8px;">
           <button class="toggle" id="privQuotaOn">生图额度·开</button>
           <label class="hint" for="privQuotaLimit">每人每天</label>
@@ -403,11 +457,19 @@
           禁言期间被 @ 或命中关键词 → 回「禁言中，X点X分解封」，其余消息一律静默。
           审核「没跑成」（识图抖动）不算违规。每个群独立计数，跨天不清零。
           下面群行里能看到「累计 n/threshold」和「禁言中·至 X点X分」，点按钮可手动解封。</div>
-        <div class="sess" id="sessList"></div>
-        <div class="sess-foot">
+        <div class="hint" style="font-weight:600;margin:8px 0 4px;">会话列表</div>
+        <div class="tabs" id="sessTabs">
+          <button data-tab="group">群聊<span class="cnt" id="tabCntGroup"></span></button>
+          <button data-tab="private">私聊<span class="cnt" id="tabCntPrivate"></span></button>
+          <button data-tab="main">主会话<span class="cnt" id="tabCntMain"></span></button>
+        </div>
+        <div class="sess-tools">
+          <input id="sessFilter" placeholder="按号或昵称筛选…" spellcheck="false"
+                 autocomplete="off">
           <button class="ghost" id="sessReload">刷新</button>
           <span class="status" id="sessStatus"></span>
         </div>
+        <div class="sess" id="sessList"></div>
       </div>
 
       <div class="card">
@@ -747,6 +809,11 @@ async function save() {
 // 都落在 agents/<id>/sessions/ 里。这里是唯一的删除入口，所以只做「列出来 +
 // 二次确认 + 删一条」，不做批量：删除不可逆，一次误点一个已经够呛。
 let sessions = [];
+// 群聊 / 私聊 / 主会话 分栏（2026-10-05）。默认看群聊——用户「群聊随便玩」，
+// 群列表是日常最常翻的；私聊要管的是白名单，单独一栏。
+let sessTab = 'group';
+let sessFilterText = '';      // 会话列表的搜索词（号或昵称部分匹配）
+let qqNames = { private: {}, group: {} };   // 号→昵称原始映射（后端 sessions 给）
 
 function fmtSize(n) {
   if (n < 1024) return n + ' B';
@@ -772,17 +839,45 @@ function sessStatus(msg, cls) {
   el.className = 'status' + (cls ? ' ' + cls : '');
 }
 
+// 一条会话是否命中当前筛选词：号 / 昵称（原始映射）/ 展示名，任意包含即命中。
+function _sessMatches(s, needle) {
+  if (!needle) return true;
+  const id = String(s.target_id || '');
+  const nick = (s.kind === 'private' ? qqNames.private[id]
+              : s.kind === 'group' ? qqNames.group[id] : '') || '';
+  const hay = (id + ' ' + nick + ' ' + (s.name || '')).toLowerCase();
+  return hay.indexOf(needle) >= 0;
+}
+
 function renderSessions() {
+  // Tab 计数（全体，不受筛选词影响）——徽标要显示「这一类有几个」。
+  const tally = (k) => sessions.filter((s) => s.kind === k).length;
+  $('tabCntGroup').textContent = tally('group') ? ' ' + tally('group') : '';
+  $('tabCntPrivate').textContent = tally('private') ? ' ' + tally('private') : '';
+  $('tabCntMain').textContent = tally('main') ? ' ' + tally('main') : '';
+  document.querySelectorAll('#sessTabs button').forEach((b) => {
+    b.classList.toggle('active', b.dataset.tab === sessTab);
+  });
+
   const box = $('sessList');
   box.textContent = '';
-  if (!sessions.length) {
+  const needle = sessFilterText.trim().toLowerCase();
+  const shown = sessions.filter(
+    (s) => s.kind === sessTab && _sessMatches(s, needle));
+  if (!shown.length) {
     const empty = document.createElement('div');
     empty.className = 'sess-empty';
-    empty.textContent = '还没有任何会话记录。';
+    if (!sessions.some((s) => s.kind === sessTab)) {
+      empty.textContent = sessTab === 'group' ? '还没有群聊会话。'
+        : sessTab === 'private' ? '还没有私聊会话。' : '还没有主会话。';
+    } else {
+      empty.textContent = '没有匹配「' + sessFilterText.trim() + '」的'
+        + (sessTab === 'group' ? '群' : sessTab === 'private' ? '私聊' : '会话') + '。';
+    }
     box.appendChild(empty);
     return;
   }
-  sessions.forEach((s) => {
+  shown.forEach((s) => {
     const row = document.createElement('div');
     row.className = 'sess-row' + (s.kind === 'main' ? ' main' : '');
 
@@ -880,6 +975,17 @@ function renderSessions() {
     if (s.kind === 'group' || s.kind === 'private') {
       // 私聊行没有上面那堆群开关，NAI / 格式按钮在这里补上（群行已在上面渲染过）。
       if (s.kind === 'private') {
+        // 「白名单」快捷开关（2026-10-05）：直接把这个号加进/移出私聊白名单，
+        // 不用回上面那栏。用户在私聊列表里看到谁没进名单，就地一点就行。
+        const inWl = privState.list.indexOf(String(s.target_id)) >= 0;
+        const wb = document.createElement('button');
+        wb.className = 'toggle' + (inWl ? ' on' : '');
+        wb.textContent = inWl ? '白名单·在' : '白名单·不在';
+        wb.title = inWl ? '点一下移出私聊白名单'
+                        : '点一下加入私聊白名单（加入后它的私聊才会被回）';
+        wb.addEventListener('click', () => privEdit(inWl ? 'remove' : 'add',
+                                                    String(s.target_id)));
+        row.appendChild(wb);
         // 「NAI」开关：把 QQ 加入 / 移出 NAI 私聊白名单（全局总闸优先）。
         const ng = document.createElement('button');
         ng.className = 'toggle' + (s.nai ? ' on' : '');
@@ -949,6 +1055,7 @@ async function loadSessions() {
   try {
     const d = await api('/api/agent/' + encodeURIComponent(cur) + '/sessions');
     sessions = d.sessions || [];
+    qqNames = d.qq_names || { private: {}, group: {} };
     sessPrompts = d.session_prompts || {};
     sessAgents = d.session_prompt_agents || {};
     sessSystems = d.session_system_prompts || {};
@@ -1492,22 +1599,180 @@ function renderPrivate() {
   wlBtn.className = 'toggle' + (privState.wlOn ? ' on' : '');
   wlBtn.textContent = privState.wlOn ? '白名单·开' : '白名单·关';
   wlBtn.disabled = false;
+  renderWhitelist();
+  renderPrivateQuota();
+}
+
+// ─── 私聊白名单正式管理（2026-10-05）────────────────────
+// 名单从「一排 chip」升级成：每个人的 昵称 + 号 一行，可按号/昵称筛选，
+// 还能从最近私聊过的人 / 好友列表里搜着挑。数据来源：
+//   - privState.list：白名单里的号（settings）；
+//   - qqNames.private：号→昵称（后端 sessions 给，可能拿不到）；
+//   - sessions 里 kind=private 的：本机见过面的私聊号（没进名单的也能挑）。
+function _privKnownMap() {
+  // {号: 昵称}：优先用协议端的昵称，其次用会话展示名里括号前的部分。
+  const m = Object.assign({}, qqNames.private);
+  sessions.forEach((s) => {
+    if (s.kind !== 'private') return;
+    const id = String(s.target_id || '');
+    if (!id || m[id]) return;
+    const nm = String(s.name || '').replace(/（\d+）$/, '');
+    if (nm && nm !== '私聊') m[id] = nm;
+  });
+  return m;
+}
+
+function _privMatches(uid, nick, needle) {
+  if (!needle) return true;
+  return (String(uid) + ' ' + (nick || '')).toLowerCase().indexOf(needle) >= 0;
+}
+
+function renderWhitelist() {
   const box = $('privWl');
   box.textContent = '';
-  if (!privState.list.length) {
-    box.textContent = privState.wlOn ? '（空 = 谁都私聊不了）' : '（白名单已停用，谁都能聊）';
-  } else {
-    privState.list.forEach((uid) => {
-      const chip = document.createElement('button');
-      chip.className = 'ghost';
-      chip.style.marginRight = '6px';
-      chip.textContent = uid + ' ×';
-      chip.title = '点击从白名单移除 ' + uid;
-      chip.addEventListener('click', () => privEdit('remove', uid));
-      box.appendChild(chip);
-    });
+  const known = _privKnownMap();
+  const list = privState.list.slice();
+
+  // 汇总：总数 + 其中拿得到昵称的有几个（拿不到就只显示号，不骗人）。
+  const named = list.filter((u) => known[u]).length;
+  const sum = $('privWlSummary');
+  sum.textContent = privState.list.length
+    ? '名单 ' + privState.list.length + ' 人'
+      + (qqNames.private && Object.keys(qqNames.private).length
+         ? '（' + named + ' 个有昵称）' : '')
+    : (privState.wlOn ? '名单为空 = 谁都私聊不了' : '白名单已停用 = 谁都能聊');
+
+  if (!list.length) {
+    const empty = document.createElement('div');
+    empty.className = 'sess-empty';
+    empty.textContent = privState.wlOn ? '（空 = 谁都私聊不了）'
+                                       : '（白名单已停用，谁都能聊）';
+    box.appendChild(empty);
+    return;
   }
-  renderPrivateQuota();
+
+  const needle = String($('privWlFilter').value || '').trim().toLowerCase();
+  const shown = list.filter((u) => _privMatches(u, known[u], needle));
+  if (!shown.length) {
+    const empty = document.createElement('div');
+    empty.className = 'sess-empty';
+    empty.textContent = '没有匹配「' + $('privWlFilter').value.trim() + '」的名单成员。';
+    box.appendChild(empty);
+    return;
+  }
+
+  shown.forEach((uid) => {
+    const nick = known[uid] || '';
+    const item = document.createElement('div');
+    item.className = 'wl-item';
+
+    const who = document.createElement('div');
+    who.className = 'who';
+    const nk = document.createElement('div');
+    nk.className = 'nick';
+    nk.textContent = nick || '（昵称未知）';
+    const num = document.createElement('div');
+    num.className = 'num';
+    num.textContent = uid;
+    who.appendChild(nk);
+    who.appendChild(num);
+    item.appendChild(who);
+
+    // 有没有单独额度 / 是否在免额名单里，一并标出来，省得来回翻。
+    if (privState.quotaList.indexOf(uid) >= 0) {
+      const t = document.createElement('span');
+      t.className = 'tag ok';
+      t.textContent = '生图免额';
+      item.appendChild(t);
+    }
+
+    const rm = document.createElement('button');
+    rm.className = 'danger';
+    rm.textContent = '移出名单';
+    rm.addEventListener('click', () => privEdit('remove', uid));
+    item.appendChild(rm);
+
+    box.appendChild(item);
+  });
+}
+
+// 「从联系人挑」：列出已知的私聊号（协议端昵称 + 本机见过的会话），
+// 搜着挑，点一下就加进白名单。已在名单里的置灰。
+function renderPrivPicker() {
+  const wrap = $('privPickWrap');
+  const known = _privKnownMap();
+  const ids = Object.keys(known).sort((a, b) => (known[a] || '').localeCompare(
+    known[b] || ''));
+  // 也把「本机见过但没昵称」的私聊号补进来
+  const seen = new Set(ids);
+  sessions.forEach((s) => {
+    if (s.kind !== 'private') return;
+    const id = String(s.target_id || '');
+    if (id && !seen.has(id)) { seen.add(id); ids.push(id); }
+  });
+
+  const needle = String($('privPickFilter').value || '').trim().toLowerCase();
+  const shown = ids.filter((u) => _privMatches(u, known[u], needle));
+
+  const listBox = $('privPickList');
+  listBox.textContent = '';
+  if (!ids.length) {
+    listBox.textContent = '拿不到任何私聊号（NapCat 可能没连上）。可以按号手动加。';
+    return;
+  }
+  if (!shown.length) {
+    listBox.textContent = '没有匹配的联系人。';
+    return;
+  }
+  // 哪些号「最近私聊过」——本机有会话线的私下号。给挑人时一个参考。
+  const chatted = new Set();
+  sessions.forEach((s) => {
+    if (s.kind === 'private') chatted.add(String(s.target_id || ''));
+  });
+
+  shown.forEach((uid) => {
+    const inWl = privState.list.indexOf(uid) >= 0;
+    const it = document.createElement('div');
+    it.className = 'wl-pick-item';
+    const nm = document.createElement('span');
+    nm.textContent = (known[uid] || '（未知昵称）') + ' ';
+    const num = document.createElement('span');
+    num.className = 'num';
+    num.textContent = uid;
+    it.appendChild(nm);
+    it.appendChild(num);
+    if (chatted.has(uid)) {
+      const c = document.createElement('span');
+      c.className = 'tag';
+      c.textContent = '最近私聊过';
+      it.appendChild(c);
+    }
+    const tag = document.createElement('span');
+    tag.className = 'tag' + (inWl ? ' ok' : '');
+    tag.textContent = inWl ? '已在名单' : '点我加入';
+    it.appendChild(tag);
+    if (!inWl) it.addEventListener('click', () => privEdit('add', uid));
+    listBox.appendChild(it);
+  });
+}
+
+function togglePrivPicker() {
+  const wrap = $('privPickWrap');
+  if (wrap.style.display === 'none') {
+    wrap.style.display = 'block';
+    if (!$('privPickBox')) {
+      wrap.innerHTML = ''
+        + '<div class="hint" style="margin-bottom:4px;">从已知的联系人里挑，'
+        + '点一下就加进白名单。已进名单的会标出来。</div>'
+        + '<input id="privPickFilter" placeholder="搜昵称或号…" style="width:220px;" '
+        + 'spellcheck="false" autocomplete="off">'
+        + '<div class="wl-pick" id="privPickList"></div>';
+      $('privPickFilter').addEventListener('input', renderPrivPicker);
+    }
+    renderPrivPicker();
+  } else {
+    wrap.style.display = 'none';
+  }
 }
 
 // 私聊每日生图额度（2026-09-30 加）。跟上面的私聊白名单是两套独立配置。
@@ -1792,12 +2057,18 @@ async function togglePrivateWlOn() {
 }
 
 async function privEdit(op, uid) {
-  if (op === 'add') {
+  // 「按号加白名单」走这里时没给 uid，从输入框取；行内快捷按钮会直接传 uid。
+  if (uid == null) {
     uid = String($('privUser').value || '').trim();
-    if (!/^\d+$/.test(uid)) {
+  }
+  if (op === 'add' || uid) {
+    // 输入框里可能被塞了「昵称+号」或 ID；提取纯数字 QQ 号。
+    const m = String(uid).match(/\d{5,}/);
+    if (!m) {
       sessStatus('先填 QQ 号（纯数字）再点添加', 'err');
       return;
     }
+    uid = m[0];
   }
   try {
     const d = await api('/api/agent/' + encodeURIComponent(cur)
@@ -1806,8 +2077,12 @@ async function privEdit(op, uid) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ op: op, user_id: uid }) });
     privState.list = d.private_whitelist || [];
-    if (op === 'add') $('privUser').value = '';
-    renderPrivate();
+    if (op === 'add' && document.activeElement === $('privUser')) {
+      $('privUser').value = '';
+    }
+    renderPrivate();          // 重画白名单 + 额度那两栏
+    renderSessions();         // 私聊行里的「白名单·在/不在」快捷按钮跟着变
+    if ($('privPickWrap').style.display !== 'none') renderPrivPicker();
     sessStatus('私聊白名单已' + (op === 'add' ? '添加 ' : '移除 ')
       + uid + '，立即生效', 'ok');
   } catch (e) {
@@ -2009,9 +2284,19 @@ $('visionPromptReset').addEventListener('click', () => {
 $('visionPromptClose').addEventListener('click', () => {
   $('visionPromptWrap').style.display = 'none';
 });
+// 群聊 / 私聊 分栏 + 会话搜索（2026-10-05）
+document.querySelectorAll('#sessTabs button').forEach((b) => {
+  b.addEventListener('click', () => { sessTab = b.dataset.tab; renderSessions(); });
+});
+$('sessFilter').addEventListener('input', () => {
+  sessFilterText = $('sessFilter').value || '';
+  renderSessions();
+});
 $('privAll').addEventListener('click', togglePrivateAll);
 $('privWlOn').addEventListener('click', togglePrivateWlOn);
 $('privAdd').addEventListener('click', () => privEdit('add'));
+$('privPickBtn').addEventListener('click', togglePrivPicker);
+$('privWlFilter').addEventListener('input', renderWhitelist);
 $('privQuotaOn').addEventListener('click', togglePrivateQuota);
 $('privQuotaSave').addEventListener('click', savePrivateQuotaLimit);
 $('privQuotaAdd').addEventListener('click', () => quotaWlEdit('add'));

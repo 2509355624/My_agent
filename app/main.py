@@ -601,26 +601,35 @@ def put_agent_detail(agent_id):
 
 
 def _decorate_session_names(items):
-    """把群名 / 昵称补进每条会话线的 name，返回「名字是否全拿到了」。
+    """把群名 / 昵称补进每条会话线的 name。
 
-    名字要问 QQ 协议端，属于锦上添花：NapCat 没开、这台机器压根没接 QQ、
-    或者只是没进过某个群的好友——拿不到就退回只显示号，列表照样给全。
+    返回 `(ok, names)`：
+    - ok：名字是否全拿到了（NapCat 没开 / 没接 QQ → False，只是显示得糙）；
+    - names：`{"private": {QQ号: 昵称}, "group": {群号: 群名}}` 的**原始映射**
+      （2026-10-05 加）。管理页要按**昵称部分匹配**搜索群聊 / 私聊，光有每条
+      会话拼好的展示名不够——它还要给「白名单里但还没会话线」的号显示昵称。
+
+    名字要问 QQ 协议端，属于锦上添花：拿不到就退回只显示号，列表照样给全。
     所以这里把异常吞掉并如实回报 ok=False，而不是让整个接口失败。
     """
     kinds = {i["kind"] for i in items}
+    empty = {"private": {}, "group": {}}
     if not ({"group", "private"} & kinds):
-        return True
+        return True, empty
 
     # 局部 import：不接 QQ 的 agent 列表压根走不到这里，没必要在启动时加载
     from app import qq_api
 
-    names, ok = {}, True
+    names, pmap, gmap, ok = {}, {}, {}, True
     if "group" in kinds:
         try:
             for g in qq_api.get_group_list():
                 gid = str(g.get("group_id", ""))
                 if gid:
-                    names["group_" + gid] = g.get("group_name") or ""
+                    label = g.get("group_name") or ""
+                    names["group_" + gid] = label
+                    if label:
+                        gmap[gid] = label
         except Exception:
             ok = False
     if "private" in kinds:
@@ -628,8 +637,10 @@ def _decorate_session_names(items):
             for f in qq_api.get_friend_list():
                 uid = str(f.get("user_id", ""))
                 if uid:
-                    names["private_" + uid] = (f.get("remark")
-                                               or f.get("nickname") or "")
+                    label = (f.get("remark") or f.get("nickname") or "")
+                    names["private_" + uid] = label
+                    if label:
+                        pmap[uid] = label
         except Exception:
             ok = False
 
@@ -643,7 +654,7 @@ def _decorate_session_names(items):
             item["name"] = (label or "群") + "（" + item["target_id"] + "）"
         else:
             item["name"] = item["key"]
-    return ok
+    return ok, {"private": pmap, "group": gmap}
 
 
 @app.route("/api/agent/<agent_id>/sessions")
@@ -662,7 +673,7 @@ def get_agent_sessions(agent_id):
         items.append(dict(stat, key=key, kind="group", target_id=gid,
                           name="", session=False))
     items.sort(key=lambda x: x["mtime"], reverse=True)
-    names_ok = _decorate_session_names(items)
+    names_ok, qq_names = _decorate_session_names(items)
     # 每个群顺手带上「主动发言」「生图」两个开关的当前值，管理页渲染用
     settings = agent_store.load_settings(aid)
     muted = set(settings.get("interject_muted") or [])
@@ -715,6 +726,9 @@ def get_agent_sessions(agent_id):
     else:
         priv_wl = [str(x) for x in (QQ_WHITELIST_USERS or [])]
     return jsonify({"sessions": items, "names_ok": names_ok, "agent": aid,
+                    # 号→昵称的原始映射（2026-10-05）：管理页按昵称部分匹配搜索
+                    # 群聊 / 私聊，也给「白名单里还没会话线」的号显示昵称。
+                    "qq_names": qq_names,
                     "image_gen_on": settings.get("image_gen") is not False,
                     # 生图提交后是否由**系统直接**播报「已提交/排队」（默认开）。
                     "image_submit_notice":
