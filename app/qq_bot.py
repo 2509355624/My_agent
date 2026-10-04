@@ -513,22 +513,31 @@ def _private_quota_hardstop(user_id):
       - 若今天还没发过固定话 → notice = 那句提示（由调用方发一次）；
       - 已经发过 → notice = ""（完全沉默）。
 
-    触发条件：私聊额度开着的、且该用户已用满 `private_image_daily_limit`，
-    且 `private_quota_hardstop` 开着。免额名单 / 不限量（limit<=0）一律放行。
+    触发条件：私聊额度开着的、且该用户已用完**生效上限**（单用户覆盖优先于
+    全局，见 agents.private_image_user_limit），且 `private_quota_hardstop` 开着。
+    免额名单 / 不限量（生效上限 <= 0）一律放行。
     """
-    from app.agents import (load_settings, private_image_daily_limit,
+    from app.agents import (private_image_daily_limit,
                             private_image_quota_whitelist,
+                            private_image_user_limit,
                             private_quota_hardstop_on,
                             PRIVATE_QUOTA_EXHAUSTED_NOTICE)
     try:
         aid = QQ_AGENT_ID
         if not private_quota_hardstop_on(aid):
             return True, ""
-        limit = private_image_daily_limit(aid)
-        if limit <= 0:
-            return True, ""
-        if str(user_id) in private_image_quota_whitelist(aid):
-            return True, ""
+        # 单用户覆盖优先（2026-10-04）：单独设过就按它算，否则按全局 + 免额名单。
+        override = private_image_user_limit(aid, user_id)
+        if override is not None:
+            if override <= 0:
+                return True, ""
+            limit = override
+        else:
+            limit = private_image_daily_limit(aid)
+            if limit <= 0:
+                return True, ""
+            if str(user_id) in private_image_quota_whitelist(aid):
+                return True, ""
         from app import image_quota
         if image_quota.used(user_id) < limit:
             return True, ""
@@ -541,7 +550,7 @@ def _private_quota_hardstop(user_id):
     if _quota_notice_sent.get(key):
         return False, ""
     _quota_notice_sent[key] = True
-    # 文案里的次数用实际配置的额度，别写死 10——额度改了，提示也得跟着改。
+    # 文案里的次数用实际生效的额度，别写死 10——额度改了（含单独设的）提示也得跟着改。
     notice = PRIVATE_QUOTA_EXHAUSTED_NOTICE
     try:
         if int(limit) != 10:

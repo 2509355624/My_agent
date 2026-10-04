@@ -752,6 +752,10 @@ def get_agent_sessions(agent_id):
                         agent_store.private_image_daily_limit(aid),
                     "private_image_quota_whitelist":
                         sorted(agent_store.private_image_quota_whitelist(aid)),
+                    # 单用户额度覆盖（2026-10-04）：{QQ号: 张数}，0 = 不限量。
+                    # 私聊行里的「额度」按钮读写它；这里给全局一份，便于回显。
+                    "private_image_quota_overrides":
+                        agent_store.private_image_quota_overrides(aid),
                     # 私聊额度用尽后整条静默（2026-10-04，默认开）。
                     "private_quota_hardstop":
                         settings.get("private_quota_hardstop") is not False,
@@ -1367,6 +1371,61 @@ def set_agent_private_image_quota_whitelist(agent_id, qq_id):
         return jsonify({"error": "写入 settings.json 失败"}), 500
     return jsonify({"ok": True, "agent": aid, "qq": str(qq_id),
                     "whitelisted": body["enabled"]})
+
+
+@app.route("/api/agent/<agent_id>/private_image_quota_override/<qq_id>",
+           methods=["PUT"])
+def set_agent_private_image_quota_override(agent_id, qq_id):
+    """给**某个私聊用户单独设生图限额**（2026-10-04 用户要求）。热生效。
+
+    存 settings.json 的 `private_image_daily_limit_overrides`：`{QQ号: 张数}`。
+    语义跟全局上限一致：**0 = 该用户不限量**。
+
+    两种用法：
+    - body {"limit": 3} → 给这个人设成 3 张/天（覆盖全局）；
+    - body {"clear": true} → 删掉覆盖，回到按全局走。
+
+    **跟免额名单的区别**：名单只能表达「不限量」；这里能精准设成任意数字
+    （调严或放松都行）。覆盖优先于全局，也优先于免额名单——单独调小的人
+    不会被名单意外放开。
+    """
+    if not _admin_allowed():
+        return jsonify({"error": "管理接口默认只允许本机访问，"
+                                 "如需远程改 .env 的 ADMIN_ALLOW_REMOTE"}), 403
+    aid, err = _agent_or_400(agent_id)
+    if err:
+        return err
+    qq = str(qq_id or "").strip()
+    if not qq.isdigit():
+        return jsonify({"error": "QQ 号需要是纯数字"}), 400
+    body = request.get_json(silent=True) or {}
+    settings = agent_store.load_settings(aid)
+    ov = settings.get("private_image_daily_limit_overrides")
+    ov = dict(ov) if isinstance(ov, dict) else {}
+    if body.get("clear"):
+        ov.pop(qq, None)
+        cleared = True
+    else:
+        limit = body.get("limit")
+        # 拒绝非整数：True 是 int 子类要单独挡，1.5 这种也不能静默截断成 1
+        # （跟全局额度接口 private_image_quota 同一套校验，行为要一致）。
+        if (isinstance(limit, bool) or not isinstance(limit, (int, float))
+                or float(limit) != int(limit)):
+            return jsonify({"error": "limit 需要是整数（0 = 不限量）"}), 400
+        limit = int(limit)
+        if limit < 0:
+            return jsonify({"error": "limit 不能为负（0 = 不限量）"}), 400
+        ov[qq] = limit
+        cleared = False
+    if ov:
+        settings["private_image_daily_limit_overrides"] = ov
+    else:
+        settings.pop("private_image_daily_limit_overrides", None)
+    if not agent_store.save_settings(aid, settings):
+        return jsonify({"error": "写入 settings.json 失败"}), 500
+    return jsonify({"ok": True, "agent": aid, "qq": qq, "cleared": cleared,
+                    "override": None if cleared else ov.get(qq),
+                    "quota": agent_store.private_image_quota_info(aid, qq)})
 
 
 @app.route("/api/agent/<agent_id>/private_whitelist", methods=["PUT"])

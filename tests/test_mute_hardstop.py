@@ -59,7 +59,7 @@ class _Base(unittest.TestCase):
 class PrivateHardstopTest(_Base):
 
     def _patch(self, limit=10, used=None, whitelist=(), hardstop=True,
-               quota_on=True):
+               quota_on=True, overrides=None):
         settings = {"private_image_daily_limit": limit}
         if hardstop is not None:
             settings["private_quota_hardstop"] = hardstop
@@ -67,6 +67,8 @@ class PrivateHardstopTest(_Base):
             settings["private_image_quota_on"] = quota_on
         if whitelist:
             settings["private_image_quota_whitelist"] = list(whitelist)
+        if overrides:
+            settings["private_image_daily_limit_overrides"] = dict(overrides)
         p = mock.patch.object(qq_bot, "QQ_AGENT_ID", "xiao")
         p.start(); self.addCleanup(p.stop)
         p = mock.patch("app.agents.load_settings", lambda aid: dict(settings))
@@ -119,6 +121,38 @@ class PrivateHardstopTest(_Base):
         self._patch(limit=10, used={"123": 99}, quota_on=False)
         allow, _ = qq_bot._private_quota_hardstop("123")
         self.assertTrue(allow)
+
+    # ── 单用户覆盖优先（2026-10-04）──
+
+    def test_override_tightens_the_hardstop_threshold(self):
+        """全局 10，单独给 123 设 3 → 用到 3 张就该硬静默，不是等到 10。"""
+        self._patch(limit=10, used={"123": 3}, overrides={"123": 3})
+        allow, notice = qq_bot._private_quota_hardstop("123")
+        self.assertFalse(allow)
+        self.assertIn("3次", notice)      # 文案跟随生效额度
+
+    def test_override_loosens_below_global_usage(self):
+        """全局 3，单独给 123 设 10 → 用了 3 张还不该静默。"""
+        self._patch(limit=3, used={"123": 3}, overrides={"123": 10})
+        allow, _ = qq_bot._private_quota_hardstop("123")
+        self.assertTrue(allow)
+
+    def test_override_zero_never_hardstops(self):
+        self._patch(limit=1, used={"123": 99}, overrides={"123": 0})
+        allow, _ = qq_bot._private_quota_hardstop("123")
+        self.assertTrue(allow)
+
+    def test_override_beats_whitelist_for_hardstop(self):
+        """单独调小的人，即使也进了免额名单，到了单独上限仍要静默。"""
+        self._patch(limit=10, used={"123": 2}, whitelist=["123"],
+                    overrides={"123": 2})
+        allow, _ = qq_bot._private_quota_hardstop("123")
+        self.assertFalse(allow)
+
+    def test_other_user_unaffected_by_someone_elses_override(self):
+        self._patch(limit=10, used={"123": 3, "456": 3}, overrides={"123": 3})
+        allow_other, _ = qq_bot._private_quota_hardstop("456")
+        self.assertTrue(allow_other)
 
 
 # ─── 2. 群违规禁言 ────────────────────────────────

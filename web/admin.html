@@ -349,6 +349,10 @@
           额度是「接单就扣」，所以连点刷队列也拦得住。
           这里管的是「谁生图不限量」，跟上面的私聊白名单（管「谁能私聊」）是两回事，
           刻意没合并。热生效，不用重启。</div>
+        <div class="hint" style="margin:0 0 8px 2px;"><b>给单个用户单独设额度</b>：
+          下面私聊行里点「额度」按钮，可以给某个人单独设张数（0 = 这个人不限量），
+          点「清掉」就回到跟全局。单独设置**优先于全局上限和免额名单**——
+          单独调小的人不会被名单意外放开。</div>
         <div class="sess-foot" style="margin-bottom: 8px;">
           <button class="toggle" id="privQuotaHardstop">额度用尽·硬静默</button>
           <span class="hint">开着时：额度一用满就回一次固定话
@@ -884,22 +888,36 @@ function renderSessions() {
         row.appendChild(ng);
         addAuditButton(s, row);
         addImageFmtButton(s, row);
-        // 「今日 3/10」：这个人的私聊生图额度用量（只读；改额度在上面的私聊区）。
-        // 用满时标红——用户来问「怎么画不了了」时，一眼就能看出是这个原因。
+        // 「今日 3/10」：这个人的私聊生图额度用量。「额度」按钮可给这个用户单独设限额
+        // （2026-10-04 加）。用满时标红——用户来问「怎么画不了了」时一眼看出是这个原因。
         const q = s.image_quota;
         if (q) {
           const badge = document.createElement('span');
           badge.className = 'hint';
           badge.style.marginLeft = '6px';
-          if (q.limit <= 0) {
-            badge.textContent = '生图不限量';
+          const hasOv = q.override != null;
+          // 覆盖优先于免额名单（跟后端一致）：单独设过就按单独的说，别再显示「免额」，
+          // 否则一个被单独调小 2 张的人会顶着「免额」的牌子让人以为不限量。
+          if (hasOv && q.override <= 0) {
+            badge.textContent = '单独·不限量（今日已 ' + q.used + '）';
+          } else if (hasOv) {
+            badge.textContent = '单独 ' + q.used + '/' + q.limit;
+            if (q.used >= q.limit) badge.style.color = 'var(--danger, #e24b4a)';
           } else if (q.whitelisted) {
             badge.textContent = '生图免额（今日已 ' + q.used + '）';
+          } else if (q.limit <= 0) {
+            badge.textContent = '生图不限量';
           } else {
             badge.textContent = '今日 ' + q.used + '/' + q.limit;
             if (q.used >= q.limit) badge.style.color = 'var(--danger, #e24b4a)';
           }
           row.appendChild(badge);
+          // 「额度」按钮：单独给这个人设张数（0 = 不限量），或清回全局。
+          const qb = document.createElement('button');
+          qb.className = 'ghost';
+          qb.textContent = hasOv ? '额度·单独' + q.override : '额度·跟全局';
+          qb.addEventListener('click', () => editUserQuota(s, qb));
+          row.appendChild(qb);
         }
       }
       const pb = document.createElement('button');
@@ -1679,6 +1697,56 @@ async function quotaWlEdit(op, uid) {
     renderPrivate();
     sessStatus('免额名单已' + (op === 'add' ? '添加 ' : '移除 ')
       + uid + '，立即生效', 'ok');
+  } catch (e) {
+    sessStatus(e.message, 'err');
+  }
+}
+
+// 给某个私聊用户单独设生图限额（2026-10-04 加）。0 = 该用户不限量；清空 = 回全局。
+async function editUserQuota(s, btn) {
+  const q = s.image_quota || {};
+  const cur = q.override != null ? q.override
+            : (q.limit > 0 ? q.limit : 10);
+  const raw = prompt('给 QQ ' + s.target_id + ' 单独设每天生图张数'
+    + '（0 = 这个人不限量，留空 = 清掉单独设置、回到跟全局 '
+    + (q.global_limit != null ? q.global_limit : '不限') + '）\n\n当前：'
+    + (q.override != null ? '单独 ' + q.override + ' 张'
+       : '跟全局 ' + (q.global_limit != null ? q.global_limit : '不限')),
+    String(cur));
+  if (raw === null) return;
+  const v = String(raw).trim();
+  const body = v === '' ? { clear: true } : null;
+  if (body === null) {
+    if (!/^\d+$/.test(v)) {
+      sessStatus('要填 0 或正整数（0 = 不限量）', 'err');
+      return;
+    }
+    btn.disabled = true;
+    try {
+      const d = await api('/api/agent/' + encodeURIComponent(cur)
+        + '/private_image_quota_override/' + encodeURIComponent(s.target_id),
+        { method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ limit: Number(v) }) });
+      s.image_quota = d.quota;
+      renderSessions();
+      sessStatus('已把 ' + s.target_id + ' 的私聊生图额度单独设为 '
+        + (Number(v) === 0 ? '不限量' : v + ' 张/天') + '，立即生效', 'ok');
+    } catch (e) {
+      sessStatus(e.message, 'err');
+    }
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const d = await api('/api/agent/' + encodeURIComponent(cur)
+      + '/private_image_quota_override/' + encodeURIComponent(s.target_id),
+      { method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clear: true }) });
+    s.image_quota = d.quota;
+    renderSessions();
+    sessStatus('已清掉 ' + s.target_id + ' 的单独额度，回到跟全局', 'ok');
   } catch (e) {
     sessStatus(e.message, 'err');
   }

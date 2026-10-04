@@ -211,9 +211,135 @@ class QuotaGateTest(_TempQuota):
     def test_quota_info_for_admin_page(self):
         self.settings = {"private_image_daily_limit": 5}
         image_quota.charge("42")
-        self.assertEqual(agents.private_image_quota_info("qq", "42"),
-                         {"limit": 5, "used": 1, "whitelisted": False})
+        self.assertEqual(
+            agents.private_image_quota_info("qq", "42"),
+            {"limit": 5, "used": 1, "whitelisted": False,
+             "override": None, "global_limit": 5})
 
+
+class UserOverrideTest(_TempQuota):
+    """单用户额度覆盖（2026-10-04 用户要求「管理界面给某个用户单独设生图限额」）。
+
+    语义：`private_image_daily_limit_overrides` = {QQ号: 张数}，0 = 该用户不限量。
+    覆盖**优先于全局上限，也优先于免额名单**——单独调小的人不该被名单意外放开。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.settings = {}
+        p = mock.patch.object(agents, "load_settings",
+                              side_effect=lambda aid: dict(self.settings))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def allowed(self, target_id="42"):
+        return agents.image_quota_allowed("qq", "private", target_id)
+
+    # ── 读覆盖 ──
+
+    def test_overrides_parse_and_normalize(self):
+        self.settings = {"private_image_daily_limit_overrides": {"42": 3, 43: 7}}
+        self.assertEqual(agents.private_image_quota_overrides("qq"),
+                         {"42": 3, "43": 7})
+
+    def test_broken_override_entries_are_dropped(self):
+        self.settings = {"private_image_daily_limit_overrides": {
+            "42": 3, "43": "十", "44": -2, "45": True}}
+        # 只留合法的那条；坏值/负数/布尔一律丢掉，绝不透给闸门
+        self.assertEqual(agents.private_image_quota_overrides("qq"), {"42": 3})
+
+    def test_non_dict_overrides_are_ignored(self):
+        self.settings = {"private_image_daily_limit_overrides": ["42"]}
+        self.assertEqual(agents.private_image_quota_overrides("qq"), {})
+
+    def test_user_limit_returns_none_when_not_set(self):
+        self.settings = {"private_image_daily_limit_overrides": {"42": 3}}
+        self.assertIsNone(agents.private_image_user_limit("qq", "99"))
+        self.assertEqual(agents.private_image_user_limit("qq", "42"), 3)
+
+    # ── 闸门：覆盖优先 ──
+
+    def test_override_tightens_below_global(self):
+        """全局 10，单独给 42 设 2 → 42 第 3 张就被拦，别人不受影响。"""
+        self.settings = {"private_image_daily_limit": 10,
+                         "private_image_daily_limit_overrides": {"42": 2}}
+        for _ in range(2):
+            image_quota.charge("42")
+        ok, why = self.allowed("42")
+        self.assertFalse(ok)
+        self.assertIn("2/2", why)
+        # 别人照全局走
+        self.assertEqual(self.allowed("43"), (True, ""))
+
+    def test_override_widens_above_global(self):
+        """全局 1，单独给 42 设 5 → 42 能画到 5 张。"""
+        self.settings = {"private_image_daily_limit": 1,
+                         "private_image_daily_limit_overrides": {"42": 5}}
+        for _ in range(4):
+            image_quota.charge("42")
+        self.assertEqual(self.allowed("42"), (True, ""))
+        image_quota.charge("42")
+        ok, _ = self.allowed("42")
+        self.assertFalse(ok)
+
+    def test_override_zero_means_unlimited_for_that_user(self):
+        self.settings = {"private_image_daily_limit": 1,
+                         "private_image_daily_limit_overrides": {"42": 0}}
+        for _ in range(50):
+            image_quota.charge("42")
+        self.assertEqual(self.allowed("42"), (True, ""))
+
+    def test_override_beats_whitelist(self):
+        """单独调小的人，即使也在免额名单里，也必须被拦——覆盖优先。"""
+        self.settings = {"private_image_daily_limit": 10,
+                         "private_image_quota_whitelist": ["42"],
+                         "private_image_daily_limit_overrides": {"42": 2}}
+        for _ in range(2):
+            image_quota.charge("42")
+        ok, why = self.allowed("42")
+        self.assertFalse(ok)
+        self.assertIn("2/2", why)
+
+    def test_whitelist_still_works_without_override(self):
+        self.settings = {"private_image_daily_limit": 1,
+                         "private_image_quota_whitelist": ["42"]}
+        for _ in range(9):
+            image_quota.charge("42")
+        self.assertEqual(self.allowed("42"), (True, ""))
+
+    # ── 管理页 info ──
+
+    def test_info_reports_override_and_effective_limit(self):
+        self.settings = {"private_image_daily_limit": 10,
+                         "private_image_daily_limit_overrides": {"42": 3}}
+        image_quota.charge("42")
+        info = agents.private_image_quota_info("qq", "42")
+        self.assertEqual(info["override"], 3)
+        self.assertEqual(info["limit"], 3)          # 生效值 = 覆盖值
+        self.assertEqual(info["global_limit"], 10)
+        self.assertEqual(info["used"], 1)
+
+    def test_info_reports_none_override_when_not_set(self):
+        self.settings = {"private_image_daily_limit": 10}
+        info = agents.private_image_quota_info("qq", "42")
+        self.assertIsNone(info["override"])
+        self.assertEqual(info["limit"], 10)
+        self.assertEqual(info["global_limit"], 10)
+
+    # ── 模型可见行 ──
+
+    def test_line_announces_personal_limit(self):
+        self.settings = {"private_image_daily_limit": 10,
+                         "private_image_daily_limit_overrides": {"42": 3}}
+        line = agents.image_quota_line("qq", "private", "42")
+        self.assertIn("单独", line)
+        self.assertIn("3", line)
+
+    def test_line_announces_personal_unlimited(self):
+        self.settings = {"private_image_daily_limit": 1,
+                         "private_image_daily_limit_overrides": {"42": 0}}
+        line = agents.image_quota_line("qq", "private", "42")
+        self.assertIn("不限量", line)
 
 class QuotaLineTest(_TempQuota):
     """agents.image_quota_line：给模型的「当前额度状态」锚点。
@@ -597,6 +723,51 @@ class QuotaAdminApiTest(unittest.TestCase):
         self.client.put(self.url("private_whitelist"),
                         json={"op": "add", "user_id": "42"})
         self.assertEqual(agents.private_image_quota_whitelist("qq"), set())
+
+    # ── 单用户额度覆盖（2026-10-04）──
+
+    def test_override_set_read_and_clear(self):
+        r = self.client.put(self.url("private_image_quota_override/42"),
+                            json={"limit": 3})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["override"], 3)
+        self.assertEqual(agents.private_image_user_limit("qq", "42"), 3)
+        # 清掉 → 回全局
+        r = self.client.put(self.url("private_image_quota_override/42"),
+                            json={"clear": True})
+        self.assertTrue(r.get_json()["cleared"])
+        self.assertIsNone(agents.private_image_user_limit("qq", "42"))
+        self.assertEqual(agents.private_image_quota_overrides("qq"), {})
+
+    def test_override_zero_is_unlimited(self):
+        self.client.put(self.url("private_image_quota_override/42"),
+                        json={"limit": 0})
+        self.assertEqual(agents.private_image_user_limit("qq", "42"), 0)
+
+    def test_override_rejects_bad_values(self):
+        for bad in (-1, "3", 1.5, True, None):
+            r = self.client.put(self.url("private_image_quota_override/42"),
+                                json={"limit": bad})
+            self.assertEqual(r.status_code, 400, "limit=%r 应当被拒" % (bad,))
+
+    def test_override_needs_digit_qq(self):
+        r = self.client.put(self.url("private_image_quota_override/abc"),
+                            json={"limit": 3})
+        self.assertEqual(r.status_code, 400)
+
+    def test_override_only_affects_that_user(self):
+        self.client.put(self.url("private_image_quota_override/42"),
+                        json={"limit": 2})
+        self.assertEqual(agents.private_image_quota_overrides("qq"), {"42": 2})
+        self.assertIsNone(agents.private_image_user_limit("qq", "43"))
+
+    def test_sessions_payload_carries_overrides(self):
+        self.client.put(self.url("private_image_quota_override/42"),
+                        json={"limit": 4})
+        r = self.client.get(self.url("sessions"))
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["private_image_quota_overrides"],
+                         {"42": 4})
 
 
 class PrivateSendFailureTest(unittest.TestCase):

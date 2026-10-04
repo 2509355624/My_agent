@@ -182,6 +182,42 @@ def private_image_quota_whitelist(agent_id):
     return set(str(x) for x in (s.get("private_image_quota_whitelist") or []))
 
 
+def private_image_quota_overrides(agent_id):
+    """单用户额度覆盖：{QQ号: 张数}。2026-10-04 用户要求「管理界面能给某个用户
+    单独设生图限额」。
+
+    跟 `private_image_quota_whitelist`（只能表达「不限量」）互补——这里能**精准
+    设成任何数字**：给话痨压到 3 张、给老熟人多放点、临时给某人 0（= 不限量）。
+
+    值是整数；**0 = 这个用户不限量**（跟全局上限同一套语义）。写坏的条目直接
+    丢掉（值不是数字、或负数），绝不透给闸门——宁可按全局算，也别让一个野值
+    把某人意外放成不限量。
+    """
+    s = load_settings(agent_id)
+    ov = s.get("private_image_daily_limit_overrides")
+    if not isinstance(ov, dict):
+        return {}
+    out = {}
+    for k, v in ov.items():
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            continue
+        n = int(v)
+        if n < 0:
+            continue
+        out[str(k)] = n
+    return out
+
+
+def private_image_user_limit(agent_id, target_id):
+    """某个私聊用户**单独**的生图上限；没单独设过返回 None。
+
+    返回 0 = 该用户不限量（覆盖值就是 0）；返回 None = 没设覆盖，按全局走。
+    上层（`image_quota_allowed` / `image_quota_line` / `private_image_quota_info`）
+    必须先查这个、再查全局，语义对齐 `image_send_format_overrides`。
+    """
+    return private_image_quota_overrides(agent_id).get(str(target_id))
+
+
 def image_quota_allowed(agent_id, target, target_id):
     """私聊每日生图额度闸。返回 (True, "") 或 (False, 拒绝理由)。
 
@@ -193,11 +229,20 @@ def image_quota_allowed(agent_id, target, target_id):
     """
     if target != "private":
         return True, ""
-    limit = private_image_daily_limit(agent_id)
-    if limit <= 0:
-        return True, ""
-    if str(target_id) in private_image_quota_whitelist(agent_id):
-        return True, ""
+    # 单用户覆盖优先（2026-10-04）：覆盖值 0 = 该用户不限量，直接放行；
+    # 覆盖值 >0 就用它当上限，**不再看全局值**（否则「单独调小」会被全局
+    # 的宽松值盖过去）。
+    override = private_image_user_limit(agent_id, target_id)
+    if override is not None:
+        if override <= 0:
+            return True, ""
+        limit = override
+    else:
+        limit = private_image_daily_limit(agent_id)
+        if limit <= 0:
+            return True, ""
+        if str(target_id) in private_image_quota_whitelist(agent_id):
+            return True, ""
     from app import image_quota
     used = image_quota.used(target_id)
     if used >= limit:
@@ -251,41 +296,61 @@ def image_quota_line(agent_id, target, target_id):
         return ""
     tail = ("（这行是当前状态、每轮都重新算，**以它为准**；"
             "历史里那句「额度用完」若与它冲突，已经不作数了。）")
-    limit = private_image_daily_limit(agent_id)
-    if limit <= 0:
-        return ("[私聊生图额度] 管理员**已经把限流关掉**（或还没设上限），"
-                "这个人不限张数，直接画。" + tail)
-    if str(target_id) in private_image_quota_whitelist(agent_id):
-        state = "这个人在免额名单里，**不限量**，可以直接画。"
+    # 单用户覆盖优先（2026-10-04）：覆盖值本身就是上限（0 = 不限量）。
+    override = private_image_user_limit(agent_id, target_id)
+    if override is not None:
+        if override <= 0:
+            return ("[私聊生图额度] 管理员**单独给这个人设了不限量**，"
+                    "直接画，不用管全局张数。" + tail)
+        limit = override
+        who = "管理员单独为这个人设的上限"
     else:
-        from app import image_quota
-        used = image_quota.used(target_id)
-        if used >= limit:
-            state = ("今天已用 %d/%d 张，**已经用满**，要等**明天 00:00**（本地"
-                     "日期一翻篇）才恢复；别再调 generate_image，"
-                     "直接告诉对方明天再来。" % (used, limit))
-        else:
-            state = ("今天已用 %d/%d 张，**还能画 %d 张**，现在可以接单"
-                     "（额度**接单就扣**，不是出图才扣）。"
-                     % (used, limit, limit - used))
-            from app import image_jobs
-            inflight = image_jobs.inflight_count(target, target_id)
-            if inflight:
-                state += ("其中 %d 张还在排队/生成中，**图还没发出去**——"
-                          "对方说「没收到图」时先想这几张，别当没画过。"
-                          % inflight)
+        limit = private_image_daily_limit(agent_id)
+        if limit <= 0:
+            return ("[私聊生图额度] 管理员**已经把限流关掉**（或还没设上限），"
+                    "这个人不限张数，直接画。" + tail)
+        if str(target_id) in private_image_quota_whitelist(agent_id):
+            return ("[私聊生图额度] 这个人在免额名单里，**不限量**，可以直接画。"
+                    + tail)
+        who = "全局上限"
+    from app import image_quota
+    used = image_quota.used(target_id)
+    if used >= limit:
+        state = ("今天已用 %d/%d 张，**已经用满**，要等**明天 00:00**（本地"
+                 "日期一翻篇）才恢复；别再调 generate_image，"
+                 "直接告诉对方明天再来。" % (used, limit))
+    else:
+        state = ("今天已用 %d/%d 张（%s），**还能画 %d 张**，现在可以接单"
+                 "（额度**接单就扣**，不是出图才扣）。"
+                 % (used, limit, who, limit - used))
+        from app import image_jobs
+        inflight = image_jobs.inflight_count(target, target_id)
+        if inflight:
+            state += ("其中 %d 张还在排队/生成中，**图还没发出去**——"
+                      "对方说「没收到图」时先想这几张，别当没画过。"
+                      % inflight)
     return "[私聊生图额度] " + state + tail
 
 
 def private_image_quota_info(agent_id, target_id):
-    """管理页私聊行要显示的一条：{"limit": 10, "used": 3, "whitelisted": False}。
+    """管理页私聊行要显示的一条：{"limit": 10, "used": 3, "whitelisted": False,
+    "override": None}。
 
-    limit 为 0 表示不限量（管理页显示「不限」而不是「0 张」）。
+    limit 是为这个人**生效**的上限（0 = 不限量）；override 是他单独设的数字
+    （None = 没设过，按全局走）。管理页据此显示「单独 3 张」和行内编辑。
     """
     from app import image_quota
-    return {"limit": private_image_daily_limit(agent_id),
+    override = private_image_user_limit(agent_id, target_id)
+    if override is not None:
+        # 单独设过：生效值就是这个（0 = 不限量）。
+        effective = override
+    else:
+        effective = private_image_daily_limit(agent_id)
+    return {"limit": effective,
             "used": image_quota.used(target_id),
-            "whitelisted": str(target_id) in private_image_quota_whitelist(agent_id)}
+            "whitelisted": str(target_id) in private_image_quota_whitelist(agent_id),
+            "override": override,
+            "global_limit": private_image_daily_limit(agent_id)}
 
 
 # ─── 私聊额度用尽后「硬静默」────────────────────────────
