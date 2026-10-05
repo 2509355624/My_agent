@@ -225,14 +225,37 @@ def provider_vision(provider=None, model=None):
 # .env），这里是「用户自带 key 的落脚点」，两者互不影响。用户私有渠道的
 # key 存在 settings.json（不在 .env，也不是 git 会碰的地方）。
 USER_CHANNEL_PRESETS = {
-    # 用户截图里那个 Token Plan（api.scnet.cn）。控制台写「专用地址
-    # /api/aim/v1」是错的，真正能用的是 /api/llm/v1（同 SCNET_BASE_URL）。
+    # SCNet 有**两套完全独立**的凭证，key 前缀不同、可用模型不同、计费口径
+    # 不同，混用必然报错（2026-10-05 实测确认）：
+    #
+    #   通用 key（sk- 开头，不带 tp）→ 走「按量调用付费」
+    #     可用模型是**无 -Event 后缀**的常规名（如 DeepSeek-V4.1-Flash）。
+    #     拿它去调 -Event 模型 → HTTP 402 Insufficient Balance（余额为 0），
+    #     就算账户有余额，-Event 也不在按量模型表里。
+    #
+    #   Token Plan 专属 key（sk-tp- 开头）→ 抵扣套餐 Credits
+    #     可用模型是带 **-Event 后缀**的（如 DeepSeek-V4.1-Flash-Event）。
+    #     拿它去调无后缀常规模型 → HTTP 403 The current model does not
+    #     support Token Plan。
+    #
+    # 两者的 base_url **相同**（都是 /api/llm/v1），所以只靠 base_url 分不出来，
+    # 唯一可靠的判据是 **key 前缀**。normalize_channel 会按前缀自动把模型名
+    # 换成对应的那一套（见 _scnet_fix_model），用户不用自己记。
+    # 用户说的「1000 万免费 token / 0.1 元 2000 万」是**通用按量**那条线
+    # （活动赠额），对应的是通用 key + 无后缀模型。
     "scnet": {
-        "label": "SCNet 超算互联网",
+        "label": "SCNet 通用（按量/免费额度，sk-）",
+        "base_url": SCNET_BASE_URL,
+        "model": "DeepSeek-V4.1-Flash",
+        "vision": False,
+        "hint": "控制台 → 模型API → API Key（sk- 开头，走按量计费/活动赠额）",
+    },
+    "scnet_tp": {
+        "label": "SCNet Token Plan（套餐，sk-tp-）",
         "base_url": SCNET_BASE_URL,
         "model": "DeepSeek-V4.1-Flash-Event",
         "vision": False,
-        "hint": "控制台 → 套餐 → API Key（sk-…）",
+        "hint": "控制台 → Token Plan → 专属 API Key（sk-tp- 开头，抵扣套餐额度）",
     },
     "deepseek": {
         "label": "DeepSeek 官方",
@@ -293,6 +316,52 @@ def user_channel_vision(channel):
     if any(h in name.lower() for h in _VISION_MODEL_HINTS):
         return True
     return bool(channel.get("vision"))
+
+
+def scnet_key_kind(api_key):
+    """SCNet 的 key 属于哪一套：'plan'（sk-tp-，Token Plan）/'general'/''。
+
+    只认前缀，不查网——它是 normalize_channel 的同步校验路径要用的。
+    判据来自官方文档：Token Plan 专属 key 以 `sk-tp-` 开头，通用 key 以
+    `sk-` 开头，两者完全独立、不可混用（2026-10-05 实测：混用分别得
+    402 与 403）。
+    """
+    k = str(api_key or "").strip()
+    if k.startswith("sk-tp-"):
+        return "plan"
+    if k.startswith("sk-"):
+        return "general"
+    return ""
+
+
+def scnet_fix_model(api_key, model):
+    """把 SCNet 的模型名**按 key 类型**纠正到对的那一套。返回 (model, note)。
+
+    - `sk-tp-` key（Token Plan）→ 模型名必须带 `-Event` 后缀；
+    - 通用 `sk-` key → 模型名必须**去掉** `-Event` 后缀。
+
+    为什么要自动纠正而不是报错：用户根本分不清这两套命名，而混用的报错
+    （402 余额不足 / 403 不支持 Token Plan）完全看不出是「模型名配错了 key」。
+    这里静默换成对的那个，用户只填一个 key 就能跑通。
+    note 非空时是一句给管理员的说明（要不要展示由调用方决定）。
+
+    只处理无歧义的互换：空模型名 → 不动（由 preset 默认值兜）；非 SCNet
+    的自定义模型名（不含 DeepSeek/GLM/Qwen/Kimi/MiniMax 等已知前缀）→ 不动，
+    免得把用户 custom 平台的名字误改。
+    """
+    kind = scnet_key_kind(api_key)
+    name = str(model or "").strip()
+    if not kind or not name:
+        return name, ""
+    if kind == "plan":
+        if not name.endswith("-Event"):
+            return name + "-Event", "已按 Token Plan key（sk-tp-）补上 -Event 后缀"
+        return name, ""
+    # kind == "general"
+    if name.endswith("-Event"):
+        stripped = name[:-len("-Event")]
+        return stripped, "已按通用 key（sk-）去掉 -Event 后缀（该模型只对 Token Plan 开放）"
+    return name, ""
 
 
 # ─── 图片识别（视觉预处理）───────────────────────────

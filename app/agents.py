@@ -497,6 +497,12 @@ def normalize_channel(channel):
     model = channel.get("model")
     model = model.strip() if isinstance(model, str) else ""
     model = model or preset["model"]
+    # SCNet 两套 key（sk- / sk-tp-）对应的模型名命名不同，混用必然报错
+    # （402 余额不足 / 403 不支持 Token Plan，都看不出是模型名配错了）。
+    # 这里按 key 前缀**自动纠正**模型名后缀（2026-10-05 实测确认的规则）。
+    if pf in ("scnet", "scnet_tp"):
+        from app.config import scnet_fix_model
+        model, _note = scnet_fix_model(key, model)
     if not model:
         return None, "需要填模型名"
 

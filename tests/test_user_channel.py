@@ -671,5 +671,55 @@ class UserTotalsTest(unittest.TestCase):
         self.assertAlmostEqual(t["hit_rate"], 0.8)
 
 
+class ScnetKeyModelTest(unittest.TestCase):
+    """SCNet 两套 key（sk- / sk-tp-）的模型名必须配对，混用报 402/403。"""
+
+    def test_key_kind_by_prefix(self):
+        from app.config import scnet_key_kind
+        self.assertEqual(scnet_key_kind("sk-ODIwLabc"), "general")
+        self.assertEqual(scnet_key_kind("sk-tp-NTabc"), "plan")
+        self.assertEqual(scnet_key_kind(""), "")
+        self.assertEqual(scnet_key_kind("xyz"), "")
+
+    def test_general_key_strips_event_suffix(self):
+        from app.config import scnet_fix_model
+        m, note = scnet_fix_model("sk-abc", "DeepSeek-V4.1-Flash-Event")
+        self.assertEqual(m, "DeepSeek-V4.1-Flash")
+        self.assertTrue(note)
+
+    def test_plan_key_adds_event_suffix(self):
+        from app.config import scnet_fix_model
+        m, note = scnet_fix_model("sk-tp-abc", "DeepSeek-V4.1-Flash")
+        self.assertEqual(m, "DeepSeek-V4.1-Flash-Event")
+        self.assertTrue(note)
+
+    def test_correct_pair_untouched(self):
+        from app.config import scnet_fix_model
+        self.assertEqual(scnet_fix_model("sk-abc", "DeepSeek-V4.1-Flash"),
+                         ("DeepSeek-V4.1-Flash", ""))
+        self.assertEqual(scnet_fix_model("sk-tp-abc", "DeepSeek-V4.1-Flash-Event"),
+                         ("DeepSeek-V4.1-Flash-Event", ""))
+
+    def test_custom_model_name_untouched(self):
+        from app.config import scnet_fix_model
+        self.assertEqual(scnet_fix_model("sk-abc", "gpt-4o"), ("gpt-4o", ""))
+
+    def test_normalize_applies_correction(self):
+        ch, err = agents.normalize_channel(
+            {"platform": "scnet", "api_key": "sk-ODIwLxxx",
+             "model": "DeepSeek-V4.1-Flash-Event"})
+        self.assertEqual(err, "")
+        self.assertEqual(ch["model"], "DeepSeek-V4.1-Flash")
+        ch2, _ = agents.normalize_channel(
+            {"platform": "scnet_tp", "api_key": "sk-tp-NTxxx",
+             "model": "DeepSeek-V4.1-Flash"})
+        self.assertEqual(ch2["model"], "DeepSeek-V4.1-Flash-Event")
+
+    def test_scnet_tp_preset_exists(self):
+        self.assertIn("scnet_tp", USER_CHANNEL_PRESETS)
+        self.assertIn("-Event", USER_CHANNEL_PRESETS["scnet_tp"]["model"])
+        self.assertNotIn("-Event", USER_CHANNEL_PRESETS["scnet"]["model"])
+
+
 if __name__ == "__main__":
     unittest.main()
