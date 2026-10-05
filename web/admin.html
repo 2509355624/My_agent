@@ -429,14 +429,19 @@
         <div id="ucPickWrap" style="display:none; margin:0 0 8px 0;"></div>
         <div id="ucEditor" style="display:none;">
           <div id="ucList" class="wl-list"></div>
-          <div class="sess-foot" style="margin:8px 0;">
+          <div class="sess-foot" style="margin:8px 0; flex-wrap:wrap;">
             <button class="ghost" id="ucAdd">+ 加一条渠道</button>
+            <button class="ghost" id="ucTestAll">一键测试连通性</button>
             <button class="primary" id="ucSave">保存该用户配置</button>
             <span class="hint" id="ucMsg"></span>
           </div>
           <div class="hint" style="margin:0 0 10px 2px;">
             链是<b>从上到下</b>依次尝试：第 1 条额度用完/报错 → 自动切第 2 条 → …。
-            勾了「可读图」的渠道会直接接手识图；没勾的只做文字对话。
+            勾了「可读图」的渠道会直接接手识图；没勾的只做文字对话。<br>
+            <b>Token 上限</b>以<b>万</b>为单位（填 1000 = 1000 万 token）：用完会
+            通知用户「该渠道已耗尽」并自动切下一条，同时把该渠道<b>拉黑一小时</b>
+            防止反复撞报错；全部用完则通知用户「所有渠道共 X 万已耗尽，已切换到
+            公共渠道」。留空 = 不限量。<br>
             保存时若某条没填 key，会<b>沿用该位置原有的 key</b>（改模型名不会弄丢 key）；
             要删 key 就把整条删掉。留空 = 删掉这个用户的配置。
           </div>
@@ -1768,6 +1773,43 @@ function _ucRenderList() {
     visLbl.appendChild(document.createTextNode(' 可读图'));
     row.appendChild(visLbl);
 
+    // Token 上限（万）：留空 = 不限
+    const limWrap = document.createElement('label');
+    limWrap.className = 'hint';
+    limWrap.style.whiteSpace = 'nowrap';
+    limWrap.appendChild(document.createTextNode('上限'));
+    const limInp = document.createElement('input');
+    limInp.type = 'number';
+    limInp.min = '0';
+    limInp.step = '1';
+    limInp.style.width = '80px';
+    limInp.placeholder = '不限';
+    limInp.title = '以万为单位：填 1000 = 1000 万 token；留空 = 不限';
+    limInp.value = ch.token_limit_wan ? String(ch.token_limit_wan) : '';
+    limInp.addEventListener('input', () => {
+      ch.token_limit_wan = limInp.value;
+    });
+    limWrap.appendChild(limInp);
+    limWrap.appendChild(document.createTextNode(' 万'));
+    row.appendChild(limWrap);
+
+    // 已用/剩余（只读回显）
+    if (ch.token_limit_wan) {
+      const usedLbl = document.createElement('span');
+      usedLbl.className = 'hint';
+      usedLbl.style.whiteSpace = 'nowrap';
+      usedLbl.textContent = '已用 ' + (ch.used_wan || 0) + ' 万 / 剩 '
+        + (ch.remaining_wan == null ? '?' : ch.remaining_wan) + ' 万';
+      row.appendChild(usedLbl);
+    }
+
+    // 测这条（连通性）
+    const testOne = document.createElement('button');
+    testOne.className = 'ghost'; testOne.textContent = '测';
+    testOne.title = '测这条渠道能不能通';
+    testOne.addEventListener('click', () => _ucTest(i));
+    row.appendChild(testOne);
+
     // 上移 / 下移 / 删
     const up = document.createElement('button');
     up.className = 'ghost'; up.textContent = '↑'; up.title = '上移（优先级更高）';
@@ -1795,8 +1837,41 @@ function _ucRenderList() {
     });
     row.appendChild(del);
 
+    // 这一条的测试结果（有的话）
+    if (ch._test) {
+      const res = document.createElement('span');
+      res.className = 'hint';
+      res.style.width = '100%';
+      res.style.color = ch._test.ok ? 'var(--ok, #16a34a)' : 'var(--err, #dc2626)';
+      res.textContent = (ch._test.ok ? '✔ ' : '✘ ') + ch._test.detail;
+      row.appendChild(res);
+    }
+
     box.appendChild(row);
   });
+}
+
+async function _ucTest(index) {
+  if (!ucState.qq) { $('ucMsg').textContent = '先读取一个用户'; return; }
+  $('ucMsg').textContent = '测试中…';
+  try {
+    const d = await api('/api/agent/' + encodeURIComponent(cur)
+      + '/user_channel/' + encodeURIComponent(ucState.qq) + '/test', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(index == null ? {} : { index: index }),
+    });
+    const rs = d.results || [];
+    let okN = 0, badN = 0;
+    rs.forEach((r) => {
+      if (ucState.channels[r.index]) ucState.channels[r.index]._test = r;
+      if (r.ok) { okN += 1; } else { badN += 1; }
+    });
+    _ucRenderList();
+    $('ucMsg').textContent = rs.length
+      ? ('测试完成：' + okN + ' 条通、' + badN + ' 条不通') : '没有可测的渠道';
+  } catch (e) {
+    $('ucMsg').textContent = '测试失败：' + e.message;
+  }
 }
 
 async function ucLoad(qq) {
@@ -1811,6 +1886,8 @@ async function ucLoad(qq) {
       platform: c.platform, api_key: '', model: c.model,
       base_url: c.base_url, vision: c.vision, has_key: c.has_key,
       key_masked: c.key_masked, _modelTouched: true,
+      token_limit_wan: c.token_limit_wan || 0,
+      used_wan: c.used_wan || 0, remaining_wan: c.remaining_wan,
     }));
     $('ucEditor').style.display = 'block';
     const known = _privKnownMap();
@@ -1830,6 +1907,7 @@ async function ucSave() {
     channels: ucState.channels.map((c) => ({
       platform: c.platform, api_key: c.api_key || '', model: c.model || '',
       base_url: c.base_url || '', vision: !!c.vision,
+      token_limit_wan: c.token_limit_wan || '',
     })),
   };
   try {
@@ -1842,6 +1920,8 @@ async function ucSave() {
       platform: c.platform, api_key: '', model: c.model,
       base_url: c.base_url, vision: c.vision, has_key: c.has_key,
       key_masked: c.key_masked, _modelTouched: true,
+      token_limit_wan: c.token_limit_wan || 0,
+      used_wan: c.used_wan || 0, remaining_wan: c.remaining_wan,
     }));
     _ucRenderList();
     $('ucMsg').textContent = ucState.channels.length
@@ -2589,8 +2669,13 @@ $('ucAdd').addEventListener('click', () => {
     platform: first, api_key: '', model: p.model || '',
     base_url: p.base_url || '', vision: !!p.vision,
     has_key: false, key_masked: '', _modelTouched: false,
+    token_limit_wan: 0,
   });
   _ucRenderList();
+});
+$('ucTestAll').addEventListener('click', () => {
+  if (!ucState.channels.length) { $('ucMsg').textContent = '没有可测的渠道'; return; }
+  _ucTest();
 });
 $('ucSave').addEventListener('click', ucSave);
 $('ucUser').addEventListener('keydown', (e) => {

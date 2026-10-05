@@ -1454,6 +1454,41 @@ def set_agent_private_image_quota_override(agent_id, qq_id):
                     "quota": agent_store.private_image_quota_info(aid, qq)})
 
 
+@app.route("/api/agent/<agent_id>/user_channel/<qq_id>/test", methods=["POST"])
+def test_agent_user_channel(agent_id, qq_id):
+    """一键测某用户私有渠道链的连通性（2026-10-05 用户要求）。
+
+    对链上**每一条**渠道发一次最小的 chat 请求（见 llm.probe_channel），
+    返回逐条结果。**只读不写**：不改配置、不动失效记忆、不计额度。
+    body 可选 {"index": N} —— 只测第 N 条（管理页单条「测」按钮用）；
+    不传则整链都测（顶部「一键测全部」）。
+    """
+    if not _admin_allowed():
+        return jsonify({"error": "管理接口默认只允许本机访问，"
+                                 "如需远程改 .env 的 ADMIN_ALLOW_REMOTE"}), 403
+    aid, err = _agent_or_400(agent_id)
+    if err:
+        return err
+    qq = str(qq_id or "").strip()
+    chain = agent_store.user_llm_channel(aid, qq)
+    if not chain:
+        return jsonify({"ok": True, "qq": qq, "results": []})
+    body = request.get_json(silent=True) or {}
+    idx = body.get("index")
+    if isinstance(idx, int) and 0 <= idx < len(chain):
+        picks = [(idx, chain[idx])]
+    else:
+        picks = list(enumerate(chain))
+    results = []
+    from app import llm as llm_mod
+    for i, ch in picks:
+        ok, detail, ms = llm_mod.probe_channel(ch)
+        results.append({"index": i,
+                        "label": "%s / %s" % (ch.get("platform"), ch.get("model")),
+                        "ok": ok, "detail": detail, "ms": ms})
+    return jsonify({"ok": True, "qq": qq, "results": results})
+
+
 # ─── 用户私有 LLM 渠道（2026-10-05）─────────────────────
 #
 # 用户需求：某个私聊用户可以拿**自己的 API Key** 来玩，管理页手动给他配一条

@@ -55,6 +55,45 @@ def current_usage():
     return dict(_usage())
 
 
+# ─── 降级链切换事件（2026-10-05）──────────────────────
+#
+# 一轮对话可能多次调用 LLM（正文、识图、摘要…），每次调用内部又可能因为
+# 「上一条私有渠道额度耗尽」而切到链上的下一条。用户要求「切了就通知我
+# 一句」——但通知不该由 llm 层发（它拿不到 QQ 会话对象，也不该知道
+# qq_api）。所以这里只**记录**事件，由 qq_bot 在轮次末尾取走、统一发。
+#
+# 按线程存（与 _USAGE_LOCAL 同理）：QQ 侧多个会话各自在线程池里跑，事件
+# 不能跨会话串。取用是「取走即清」语义（take_events），避免同一件
+# 事被两轮重复播报。
+_EVENT_LOCAL = threading.local()
+
+
+def _events():
+    d = getattr(_EVENT_LOCAL, "events", None)
+    if d is None:
+        d = []
+        _EVENT_LOCAL.events = d
+    return d
+
+
+def record_event(kind, **info):
+    """记一条链切换事件（线程本地）。kind:
+      - "channel_exhausted"：一条私有渠道额度用完，切下一条（info: label/limit）
+      - "all_exhausted"：所有私有渠道用完，回落公共链（info: total_limit）
+    """
+    ev = {"kind": kind}
+    ev.update(info)
+    _events().append(ev)
+
+
+def take_events():
+    """取走并清空当前线程的事件（取走即清，避免重复播报）。"""
+    d = _events()
+    out = list(d)
+    d.clear()
+    return out
+
+
 # 流式调用的元信息（finish_reason / reasoning 与 content 的字数），同样按线程
 # 隔离。agent 循环在「吐空回复」（流正常结束但正文零字）时拿它打诊断日志：
 # reasoning 字数大 = 思维链把额度花完了、正文没动笔；finish_reason 能区分
@@ -132,15 +171,70 @@ def call_llm(messages, timeout=None, provider=None, model=None,
         _log_effective(eff, stream=False, attempt=(i + 1, len(targets)))
         body = {"messages": messages, "stream": False, "model": eff["model"]}
         try:
-            return _call_provider(eff, body, timeout)
+            return _call_provider(eff, body, timeout, channel=override)
         except Exception as e:
             last_err = e
             if override is not None:
-                _priv_mark_dead(_priv_key(override, pid, mname), _brief(e),
-                                ttl=_ttl_for(e))
+                _private_failure(override, pid, mname, e)
             else:
                 _mark_dead((pid, mname), _brief(e), ttl=_ttl_for(e))
     raise last_err
+
+
+def probe_channel(channel, timeout=15):
+    """给一条私有渠道发一次**最小**请求，测连通性。返回 (ok, detail, ms)。
+
+    用户 2026-10-05 要求：管理页填好渠道后有个「一键测试连通性」按钮。
+    这里就是那个按钮的后端——发一句 "ping"、max_tokens=1，只看能不能
+    正常拿到 200 与一条 choices。**不写任何账**（不是真实对话，也不该
+    计入用户额度），不碰失效记忆（测失败不代表要用它跑业务）。
+
+    ok=True 时 detail 是一句「通了，模型 xxx，耗时 Nms」；
+    ok=False 时 detail 是服务端错误正文（尽量取 error.message）。
+    任何异常都吞成 ok=False，绝不让探测把管理页带崩。
+    """
+    ch = channel if isinstance(channel, dict) else {}
+    pid = str(ch.get("platform") or "").strip().lower() or "custom"
+    model = str(ch.get("model") or "")
+    base = str(ch.get("base_url") or "").rstrip("/")
+    if not base:
+        from app.config import USER_CHANNEL_PRESETS
+        base = str((USER_CHANNEL_PRESETS.get(pid) or {}).get("base_url") or "")
+    if not base:
+        return False, "没有可用的 base_url", 0
+    if pid == "ollama":
+        # Ollama 用原生 /api/chat，且不需要 key
+        url = base + "/api/chat"
+        body = {"model": model, "messages": [{"role": "user", "content": "ping"}],
+                "stream": False}
+        headers = {"Content-Type": "application/json"}
+    else:
+        url = base + "/chat/completions"
+        body = {"model": model, "max_tokens": 1,
+                "messages": [{"role": "user", "content": "ping"}]}
+        headers = {"Authorization": "Bearer " + str(ch.get("api_key") or ""),
+                   "Content-Type": "application/json"}
+    started = time.monotonic()
+    try:
+        resp = _session.post(url, json=body, headers=headers, timeout=timeout)
+    except Exception as exc:
+        return False, "请求失败：%s" % _brief(exc, 120), \
+            int((time.monotonic() - started) * 1000)
+    ms = int((time.monotonic() - started) * 1000)
+    if resp.status_code >= 400:
+        detail = _extract_error(resp) or resp.text[:160]
+        return False, "HTTP %d：%s" % (resp.status_code, detail), ms
+    try:
+        data = resp.json()
+    except Exception:
+        return False, "响应无法解析成 JSON", ms
+    if not isinstance(data, dict):
+        return False, "响应不是预期的 JSON 对象", ms
+    # ollama 与 OpenAI 兼容两种返回形状都认
+    ok = bool(data.get("choices") or data.get("message"))
+    if not ok:
+        return False, "响应里没有 choices（多半模型名不对）", ms
+    return True, "通了（模型 %s，%dms）" % (model or "?", ms), ms
 
 
 def _extract_error(resp):
@@ -170,7 +264,7 @@ def _raise_with_detail(resp):
     raise RuntimeError(msg)
 
 
-def _record_usage(usage, elapsed=None, provider="", model=""):
+def _record_usage(usage, elapsed=None, provider="", model="", channel=None):
     """把一次响应的 usage 折算成命中率写入**当前线程**的用量记录（流式/非流式共用口径）。
 
     - 火山/DeepSeek 口径：prompt_cache_hit_tokens / prompt_cache_miss_tokens
@@ -178,6 +272,11 @@ def _record_usage(usage, elapsed=None, provider="", model=""):
     流式下多数服务端只在末帧带 usage，且需要在请求里声明
     stream_options.include_usage。
     同时归账到 app/usage 的每日统计（归属 = 当前线程的 usage.scope）。
+
+    channel（2026-10-05）：非 None 时表示这次调用花的是**用户私有渠道**
+    （一条 override dict）。除上面的按天账外，再往 app.channel_quota 记一笔
+    **按渠道累计**的账——那是判「这条渠道额度还剩多少」的依据（额度是用户
+    充的一次性总额，跨天不重置）。两条账各自独立、互不影响。
     """
     if not usage:
         return
@@ -190,6 +289,7 @@ def _record_usage(usage, elapsed=None, provider="", model=""):
     total = (hit or 0) + (miss or 0)
     if total <= 0:
         return
+    out = int(usage.get("completion_tokens") or 0)
     rate = (hit or 0) / total
     u = _usage()                     # 写当前线程那一份，不与其他会话互串
     u["total_tokens"] = total
@@ -218,11 +318,21 @@ def _record_usage(usage, elapsed=None, provider="", model=""):
 
     try:
         from app import usage as usage_stats
-        usage_stats.record(hit or 0, miss or 0,
-                           output=int(usage.get("completion_tokens") or 0),
+        usage_stats.record(hit or 0, miss or 0, output=out,
                            provider=provider, model=model)
     except Exception:                # 统计挂了不能影响主链路
         pass
+
+    if channel is not None:
+        # 私有渠道：再记一笔「按渠道累计」的账（hit+miss+output = 这次真正
+        # 消耗的 token 总量）。额度判断按这个总量的口径走。
+        try:
+            from app import channel_quota
+            channel_quota.add_usage(
+                channel.get("platform"), channel.get("model"),
+                channel.get("api_key"), (hit or 0) + (miss or 0) + out)
+        except Exception:            # 记账失败绝不能影响主链路
+            log.exception("私有渠道用量记账失败")
 
 
 def _log_effective(eff, stream, attempt=None):
@@ -321,6 +431,32 @@ def _priv_alive(key):
         return _PRIVATE_DEAD.get(key, 0) <= time.time()
 
 
+def _private_failure(override, pid, model, err):
+    """一条私有渠道调用失败时的统一处理。
+
+    分两种情况（2026-10-05 用户要求「额度用完默认拉黑一个小时」）：
+    - 额度耗尽（本地账本显示已用满 token_limit）→ 用 EXHAUST_TTL（默认 3600 秒）
+      拉黑。这是确定性的、不是抖动，短 TTL 只会每轮白撞一次报错。
+    - 其它失败（429/网络）→ 走 _ttl_for 的通用判定（429 24h、其余 600s）。
+
+    通知事件不在这里发——这里在 llm 层，拿不到 QQ 会话对象。本函数只把
+    「哪条渠道因何失效」记进日志；切链的通知由 qq_bot 在轮次末尾统一发。
+    """
+    from app import channel_quota
+    try:
+        limit = override.get("token_limit")
+        exhausted = channel_quota.is_exhausted(
+            pid, model, override.get("api_key"), limit)
+    except Exception:
+        exhausted = False
+    if exhausted:
+        _priv_mark_dead(_priv_key(override, pid, model),
+                        "额度已耗尽", ttl=channel_quota.EXHAUST_TTL)
+    else:
+        _priv_mark_dead(_priv_key(override, pid, model), _brief(err),
+                        ttl=_ttl_for(err))
+
+
 def _mark_dead(key, reason, ttl=None):
     """把这个候选拉黑一段时间。失败是常态（额度用完、模型退役），只记日志。"""
     ttl = LLM_FALLBACK_TTL if ttl is None else ttl
@@ -335,6 +471,9 @@ def reset_chain_state():
         _DEAD.clear()
     with _PRIVATE_DEAD_LOCK:
         _PRIVATE_DEAD.clear()
+    with _NOTIFIED_LOCK:
+        _NOTIFIED.clear()
+    _EVENT_LOCAL.events = []
 
 
 def candidates(provider=None, model=None):
@@ -373,14 +512,22 @@ def _chain_targets(provider, model, private_chain=None):
     private_chain（2026-10-05）：用户私有渠道链（app.agents.user_llm_channel
     的产物）。给了它就把私有候选**排在公共候选之前**——先花用户自己的额度，
     全用尽了才动本机的公共链。私有链为空 = 行为与从前完全一致。
+
+    两道剔除（2026-10-05 加 token 上限后）：一条私有渠道被跳过，可能是
+    (a) 已被失效记忆拉黑（额度耗尽拉黑一小时 / 429 拉黑一天 / 其余 600s），
+    或 (b) 本地账本显示它**已经用满 token 上限**。两种都整个丢掉，
+    直接走后面的候选——这正是「用完一个自动切下一个」的落点。
     """
     priv = _private_targets(private_chain)
-    # 已被私有失效记忆拉黑的直接**整个丢掉**（不是「留一个硬试」）：
-    # 用户 key 用尽的典型失败是 429，重试它每轮都要白等一次超时，而公共链
-    # 就在后面等着——「全用完就回落公共链」是用户拍板的兜底策略，这里必须
-    # 让位。TTL 到期自动恢复（用户充了值就又能用），不用重启或改配置。
+    all_priv = list(priv)
+    # 已被私有失效记忆拉黑、或本地账本已判耗尽的，直接**整个丢掉**（不是
+    # 「留一个硬试」）：用户 key 用尽的典型失败是 429，重试它每轮都要白等
+    # 一次超时，而公共链就在后面等着——「全用完就回落公共链」是用户拍板的
+    # 兜底策略，这里必须让位。TTL 到期自动恢复（用户充了值就又能用）。
     if priv:
-        priv = [t for t in priv if _priv_alive(_priv_key(t[2], t[0], t[1]))]
+        priv = [t for t in priv if _priv_usable(t)]
+    if all_priv:
+        _emit_switch_events(all_priv, priv)
     pub = candidates(provider, model)
     if priv:
         # 私有项去重后接上公共项；公共项里与私有同 (provider, model) 的会被
@@ -398,6 +545,82 @@ def _chain_targets(provider, model, private_chain=None):
         return pub
     eff = get_effective_config(provider, model)
     return [(eff["provider"], eff["model"])]
+
+
+# 已经播报过「耗尽」的渠道键，避免每轮重复通知同一件事。
+# key = (label, 上限万) 之类能代表「这条渠道」的东西，进程内有效即可——
+# 重启后重播一次无伤大雅（用户至多看到一次重复）。
+_NOTIFIED = set()
+_NOTIFIED_LOCK = threading.Lock()
+
+
+def _emit_switch_events(before, after):
+    """对比「剔除前 / 剔除后」的私有链，决定要不要发切换通知。
+
+    before/after 都是 [(pid, model, override), ...]。被剔除的每一条，如果是
+    **因为额度耗尽**（不是单纯 429 拉黑），且还没播报过，就记一条
+    "channel_exhausted" 事件。全部被剔除（after 为空）再补一条
+    "all_exhausted"（汇总所有渠道的上限万数）。
+
+    只记录、不发送——发送在 qq_bot（见 record_event 的模块注释）。
+    """
+    after_keys = {_priv_key(t[2], t[0], t[1]) for t in after}
+    dropped = [t for t in before if _priv_key(t[2], t[0], t[1]) not in after_keys]
+    if not dropped:
+        return
+    try:
+        from app import channel_quota
+    except Exception:
+        return
+    exhausted = []
+    for t in dropped:
+        ch, pid, model = t[2], t[0], t[1]
+        try:
+            if channel_quota.is_exhausted(pid, model, ch.get("api_key"),
+                                          ch.get("token_limit")):
+                exhausted.append(t)
+        except Exception:
+            continue
+    if not exhausted:
+        return
+    for t in exhausted:
+        ch = t[2]
+        label = "%s / %s" % (t[0], t[1])
+        limit = ch.get("token_limit") or 0
+        nk = (label, limit)
+        with _NOTIFIED_LOCK:
+            if nk in _NOTIFIED:
+                continue
+            _NOTIFIED.add(nk)
+        record_event("channel_exhausted", label=label,
+                     limit_wan=limit // 10000)
+        log.info("[chain] 私有渠道额度耗尽：%s（上限 %d 万 token）", label,
+                 limit // 10000)
+    # 全部私有渠道都不可用了 → 回落公共链，也要通知一句
+    if before and not after:
+        total_wan = sum((t[2].get("token_limit") or 0) // 10000 for t in before)
+        nk = ("__all__", total_wan)
+        with _NOTIFIED_LOCK:
+            if nk not in _NOTIFIED:
+                _NOTIFIED.add(nk)
+                record_event("all_exhausted", total_wan=total_wan)
+                log.info("[chain] 全部私有渠道耗尽（共 %d 万），回落公共链",
+                         total_wan)
+
+
+def _priv_usable(tgt):
+    """一条私有候选现在还能不能试：未被拉黑 且 额度没耗尽。"""
+    ch, pid, model = tgt[2], tgt[0], tgt[1]
+    if not _priv_alive(_priv_key(ch, pid, model)):
+        return False
+    try:
+        from app import channel_quota
+        if channel_quota.is_exhausted(pid, model, ch.get("api_key"),
+                                      ch.get("token_limit")):
+            return False
+    except Exception:                # 账本读挂了就当没耗尽，让请求照常走
+        pass
+    return True
 
 
 def _private_targets(private_chain):
@@ -422,8 +645,12 @@ def _private_targets(private_chain):
     return out
 
 
-def _call_provider(eff, body, timeout):
-    """按 provider 分派请求。返回回复文本（用了谁由调用方打日志）。"""
+def _call_provider(eff, body, timeout, channel=None):
+    """按 provider 分派请求。返回回复文本（用了谁由调用方打日志）。
+
+    channel：非 None = 这次走的是用户私有渠道（override dict）。透传给
+    _record_usage，让私有调用额外汇总到 app.channel_quota（额度判断用）。
+    """
     if eff["provider"] == "ollama":
         return _call_ollama(eff["base_url"], body, timeout)
 
@@ -445,7 +672,8 @@ def _call_provider(eff, body, timeout):
     data = resp.json()
 
     _record_usage(data.get("usage"), resp.elapsed.total_seconds(),
-                  provider=eff["provider"], model=eff["model"])
+                  provider=eff["provider"], model=eff["model"],
+                  channel=channel)
 
     message = (data.get("choices") or [{}])[0].get("message") or {}
     return message.get("content") or ""
@@ -524,11 +752,14 @@ def _iter_sse_lines(resp):
         yield buf
 
 
-def _parse_sse_line(line, provider="", model=""):
+def _parse_sse_line(line, provider="", model="", channel=None):
     """解析一行 SSE，返回 [(kind, text)]，kind ∈ {"reasoning", "content"}。
 
     非 data 行、坏 JSON、空 delta、[DONE] 一律返回空列表——流里出现噪声
     不应该中断整次回答。
+
+    channel（2026-10-05）：非 None = 这次流式调用走的是用户私有渠道；
+    末帧带 usage 时透传给 _record_usage，额外汇总到 app.channel_quota。
     """
     line = (line or "").strip()
     if not line or not line.startswith("data:"):
@@ -542,7 +773,8 @@ def _parse_sse_line(line, provider="", model=""):
         return []
     if not isinstance(chunk, dict):
         return []
-    _record_usage(chunk.get("usage"), provider=provider, model=model)
+    _record_usage(chunk.get("usage"), provider=provider, model=model,
+                  channel=channel)
 
     meta = _stream_meta()
     out = []
@@ -560,8 +792,11 @@ def _parse_sse_line(line, provider="", model=""):
     return out
 
 
-def _stream_once(eff, messages, timeout, cancel_event):
-    """对固定的 (provider, model) 发一次流式请求，逐块产出 (kind, text)。"""
+def _stream_once(eff, messages, timeout, cancel_event, channel=None):
+    """对固定的 (provider, model) 发一次流式请求，逐块产出 (kind, text)。
+
+    channel：非 None = 用户私有渠道，透传到 _parse_sse_line 做按渠道记账。
+    """
     if eff["provider"] == "ollama":
         yield "content", _call_ollama(
             eff["base_url"], {"model": eff["model"], "messages": messages}, timeout)
@@ -589,7 +824,7 @@ def _stream_once(eff, messages, timeout, cancel_event):
             if is_cancelled(cancel_event):
                 return
             for kind, text in _parse_sse_line(line, eff["provider"],
-                                              eff["model"]):
+                                              eff["model"], channel=channel):
                 yield kind, text
     finally:
         resp.close()
@@ -636,7 +871,8 @@ def call_llm_stream(messages, timeout=None, provider=None, model=None,
         _log_effective(eff, stream=True, attempt=(i + 1, len(targets)))
         spoke = False
         try:
-            for kind, text in _stream_once(eff, messages, timeout, cancel_event):
+            for kind, text in _stream_once(eff, messages, timeout, cancel_event,
+                                           channel=override):
                 if kind == "content":
                     spoke = True
                 yield kind, text
@@ -646,8 +882,7 @@ def call_llm_stream(messages, timeout=None, provider=None, model=None,
                 raise
             last_err = e
             if override is not None:
-                _priv_mark_dead(_priv_key(override, pid, mname), _brief(e),
-                                ttl=_ttl_for(e))
+                _private_failure(override, pid, mname, e)
             else:
                 _mark_dead((pid, mname), _brief(e), ttl=_ttl_for(e))
     raise last_err

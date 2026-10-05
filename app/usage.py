@@ -168,4 +168,31 @@ def _load_from_disk_into_memory():
                 cur[k] = cur.get(k, 0) + int(slot.get(k, 0) or 0)
 
 
+def user_totals(qq, date=None):
+    """某一个 QQ 用户（私聊线 `private_<QQ>`）当天的用量汇总。
+
+    给状态栏那一行用（2026-10-05 用户要求：把单个用户的 token 情况挂到
+    小小怪的状态里）。返回 dict：total / hit / miss / output / hit_rate
+    （hit_rate 按 hit/(hit+miss) 算，即 prompt 命中率；没有输入时是 0）。
+
+    **只算 `private_<QQ>` 这一条会话线**——它就是这个用户的对话消耗。
+    群里说话不算（群是多人的线，归不到某个人头上），识图/摘要等隐形调用
+    也不算（那是系统的开销）。这样口径跟管理页「该用户的会话行」对得上。
+    """
+    slot = (daily(date).get("sessions") or {}).get("private_%s" % qq) or {}
+    hit = int(slot.get("hit") or 0)
+    miss = int(slot.get("miss") or 0)
+    out = int(slot.get("output") or 0)
+    total_in = hit + miss
+    return {
+        "calls": int(slot.get("calls") or 0),
+        "hit": hit,
+        "miss": miss,
+        "output": out,
+        "total": total_in + out,          # 总消耗（输入命中 + 输入未命中 + 输出）
+        "input": total_in,
+        "hit_rate": round(hit / total_in, 4) if total_in else 0.0,
+    }
+
+
 _load_from_disk_into_memory()

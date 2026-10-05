@@ -707,7 +707,7 @@ def _error_reply(exc):
     return "❌ 执行出错：" + text
 
 
-def _status_message(history, extra_context=None):
+def _status_message(history, extra_context=None, session_key=None):
     """构造状态栏消息，追加在请求消息数组的末尾。
 
     动态内容只出现在尾部：状态栏每轮变化只 miss 它自己那几十 token，
@@ -718,6 +718,11 @@ def _status_message(history, extra_context=None):
     挂在状态栏同一条消息里，出流即弃，**不写回 history**。写回去的话，这类
     内容每轮都要重新注入一遍，十几轮下来历史里堆着十几份重复的背景，既占
     预算、又让摘要越压越浑。
+
+    session_key（2026-10-05）：可选的会话线 key（`private_<QQ>` / `group_<群号>`）。
+    只在私聊时用来把「这个用户今天的 token 用量」追加成一行（见
+    usage.user_totals）——用户要求把单个用户的 token 情况挂到小小怪的状态里。
+    群聊不追加（群是多人的线，归不到某个人）。None = 不追加（网页端/老行为）。
     """
     from app.agent_prompt import build_status_bar
 
@@ -729,23 +734,55 @@ def _status_message(history, extra_context=None):
 
     msg_count = len([m for m in history if m.get("role") != "system"])
     status = build_status_bar(message_count=msg_count, last_tool=last_tool)
+    user_line = _user_usage_line(session_key)
+    if user_line:
+        status = status + "\n" + user_line
     # 空串和纯空白都不拼——否则会多出一段空行，白占位置还让前缀比对失准
     extra = (extra_context or "").strip()
     content = (extra + "\n\n" + status) if extra else status
     return {"role": "system", "content": content}
 
 
-def tail_tokens(history, extra_context=None):
+def _user_usage_line(session_key):
+    """私聊会话的「该用户今日 token 用量」一行；群聊/网页端返回空串。
+
+    用户 2026-10-05 要求：管理界面能看到的那些数字（总消耗 / 未命中 / 命中 /
+    输出 / 命中率）也挂到小小怪自己的状态里，且必须是**动态、放后面**。
+    放在状态栏末尾正合适——它每轮都在变，只 miss 自己这一行，不影响前缀缓存。
+    """
+    key = session_key or ""
+    if not key.startswith("private_"):
+        return ""
+    qq = key[len("private_"):]
+    if not qq.isdigit():
+        return ""
+    try:
+        from app import usage as usage_stats
+        t = usage_stats.user_totals(qq)
+    except Exception:                # 统计挂了不能影响主链路
+        return ""
+    if not t.get("calls"):
+        return ""                    # 今天还没聊过，不必挂一行空账
+    return ("user_tokens_today: 总消耗 %d / 命中 %d / 未命中 %d / 输出 %d / "
+            "命中率 %.1f%%" % (t["total"], t["hit"], t["miss"], t["output"],
+                               t["hit_rate"] * 100))
+
+
+def tail_tokens(history, extra_context=None, session_key=None):
     """估算尾部那条状态栏（含 extra_context）占多少 token。
 
     给 memory.save_history 的 reserve 用。这条消息每轮都拼进 prompt、每轮都
     按未命中计费，却从不写回 history，所以本地估算（estimate_messages）看不见
     它——不预留的话，压缩后真实 prompt 会比预算高出一整条尾巴。详见
     memory.trim_window 的 reserve 参数。
+
+    session_key 一并传进来：私聊时状态栏会多挂一行「该用户今日用量」
+    （见 _user_usage_line），也算进这条尾巴，否则预留量会偏小。
     """
     from app.memory import estimate_messages
 
-    return estimate_messages([_status_message(history, extra_context)])
+    return estimate_messages([_status_message(history, extra_context,
+                                              session_key=session_key)])
 
 
 # 用户手动中断后写进历史的一条说明。必须留——否则下一轮模型看到自己那条半截
@@ -899,13 +936,15 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
             if attach_mode and turn_count == 1:
                 _attach_images(llm_history, images)
             # 状态栏追加在尾部，动态变化不毒化前缀缓存
-            llm_history.append(_status_message(history, extra_context))
+            llm_history.append(_status_message(history, extra_context,
+                                               session_key=session_key))
             # 把这条尾巴的大小记到当前线程，供 llm._record_usage 在 [cache]
             # 行里打出来（`尾巴≈N`）。它是每轮必 miss 的部分，等于命中率的
             # 天花板——不记下来，「这轮为什么这么贵」在日志里看不出来。
             try:
                 from app import usage as _usage_stats
-                _usage_stats.set_tail(tail_tokens(history, extra_context))
+                _usage_stats.set_tail(tail_tokens(history, extra_context,
+                                                  session_key=session_key))
             except Exception:        # 纯展示，绝不能影响主链路
                 pass
             # 流式调用：

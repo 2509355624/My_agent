@@ -42,6 +42,10 @@ __pycache__/
 .idea/
 usage/
 
+# 用户私有渠道的 token 用量账本（channel_quota.py 写）：跨重启保留的运行时状态，
+# 里面按 key 尾部记「这条渠道用了多少」，不该进仓库。
+channel_used.json
+
 # 状态后台心跳（state/qq_status.json）：qq_bot 每秒写的运行时快照
 state/
 

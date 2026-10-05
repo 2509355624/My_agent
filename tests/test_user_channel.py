@@ -371,5 +371,305 @@ class UserChannelApiTest(_TempAgents):
                          "mimo")
 
 
+# ─── Token 上限（2026-10-05 第二批）────────────────────
+#
+# 用户要求：每个渠道能设 token 上限（以**万**为单位），用完之后
+#   ① 发通知给用户「该渠道 X 万已耗尽，已切换到下一个渠道」；
+#   ② 默认把该渠道拉黑一小时，防止反复撞报错；
+#   ③ 全部耗尽 → 通知「所有渠道共 Y 万耗尽，已切换到公共渠道」。
+# 另要求：一键测连通性；把单个用户的 token 统计挂到状态栏。
+
+import app.channel_quota as channel_quota
+
+
+class _TempQuota(unittest.TestCase):
+    """把渠道用量账本拨到内存干净态（模块级全局，测试间不能互串）。"""
+
+    def setUp(self):
+        channel_quota.reset_all()
+        self.addCleanup(channel_quota.reset_all)
+        llm.reset_chain_state()
+        self.addCleanup(llm.reset_chain_state)
+
+
+class TokenLimitNormalizeTest(unittest.TestCase):
+    def test_wan_is_converted_to_tokens(self):
+        ch, err = agents.normalize_channel(
+            {"platform": "scnet", "api_key": "sk-x", "token_limit_wan": "1000"})
+        self.assertEqual(err, "")
+        self.assertEqual(ch["token_limit"], 10_000_000)
+
+    def test_blank_means_unlimited(self):
+        for v in ("", None, 0, "0", -5, "abc"):
+            ch, _ = agents.normalize_channel(
+                {"platform": "scnet", "api_key": "sk-x", "token_limit_wan": v})
+            self.assertIsNone(ch["token_limit"], "值 %r 应当是不限" % v)
+
+
+class ChannelQuotaTest(_TempQuota):
+    def test_accumulates_across_calls(self):
+        channel_quota.add_usage("scnet", "m", "sk-abcdef", 100)
+        channel_quota.add_usage("scnet", "m", "sk-abcdef", 250)
+        self.assertEqual(channel_quota.get_used("scnet", "m", "sk-abcdef"), 350)
+
+    def test_different_keys_are_separate(self):
+        channel_quota.add_usage("scnet", "m", "sk-aaaaaa", 100)
+        self.assertEqual(channel_quota.get_used("scnet", "m", "sk-bbbbbb"), 0)
+
+    def test_exhausted_when_over_limit(self):
+        channel_quota.add_usage("scnet", "m", "sk-abcdef", 10_000_000)
+        self.assertTrue(channel_quota.is_exhausted(
+            "scnet", "m", "sk-abcdef", 10_000_000))
+        self.assertFalse(channel_quota.is_exhausted(
+            "scnet", "m", "sk-abcdef", 20_000_000))
+
+    def test_no_limit_never_exhausted(self):
+        channel_quota.add_usage("scnet", "m", "sk-abcdef", 999_999_999)
+        self.assertFalse(channel_quota.is_exhausted("scnet", "m", "sk-abcdef",
+                                                    None))
+        self.assertFalse(channel_quota.is_exhausted("scnet", "m", "sk-abcdef", 0))
+
+    def test_remaining(self):
+        channel_quota.add_usage("scnet", "m", "sk-abcdef", 3_000_000)
+        self.assertEqual(channel_quota.remaining("scnet", "m", "sk-abcdef",
+                                                 10_000_000), 7_000_000)
+        # 用超了也不会算出负数
+        self.assertEqual(channel_quota.remaining("scnet", "m", "sk-abcdef",
+                                                 1_000_000), 0)
+
+
+class ExhaustedChainTest(_TempQuota):
+    def _chain(self, limit_wan=1000):
+        return [{"platform": "scnet", "api_key": "sk-aaaaaa", "model": "m1",
+                 "base_url": "https://priv.example/v1", "vision": False,
+                 "token_limit": limit_wan * 10000},
+                {"platform": "scnet", "api_key": "sk-bbbbbb", "model": "m2",
+                 "base_url": "https://priv.example/v1", "vision": False,
+                 "token_limit": limit_wan * 10000}]
+
+    def test_exhausted_channel_is_dropped(self):
+        """第 1 条用满 → 链上只剩第 2 条 + 公共项。"""
+        ch = self._chain()
+        channel_quota.add_usage("scnet", "m1", "sk-aaaaaa", 10_000_000)
+        targets = llm._chain_targets(None, None, ch)
+        privs = [t for t in targets if len(t) > 2]
+        self.assertEqual([t[1] for t in privs], ["m2"])
+
+    def test_all_exhausted_falls_back_to_public(self):
+        """两条都用满 → 私有全丢，只剩公共候选（二元组）。"""
+        ch = self._chain()
+        channel_quota.add_usage("scnet", "m1", "sk-aaaaaa", 10_000_000)
+        channel_quota.add_usage("scnet", "m2", "sk-bbbbbb", 10_000_000)
+        targets = llm._chain_targets(None, None, ch)
+        self.assertTrue(all(len(t) == 2 for t in targets))
+        self.assertTrue(targets)                # 至少留了公共兜底
+
+    def test_exhausted_does_not_blacklist_public(self):
+        """用户耗尽私有 key，绝不能把公共候选也拉黑。"""
+        ch = self._chain()
+        channel_quota.add_usage("scnet", "m1", "sk-aaaaaa", 10_000_000)
+        llm._chain_targets(None, None, ch)
+        self.assertEqual(llm._DEAD, {})
+
+    def test_event_on_exhaustion(self):
+        ch = self._chain()
+        channel_quota.add_usage("scnet", "m1", "sk-aaaaaa", 10_000_000)
+        llm.take_events()                        # 清一下
+        llm._chain_targets(None, None, ch)
+        evs = llm.take_events()
+        kinds = [e["kind"] for e in evs]
+        self.assertIn("channel_exhausted", kinds)
+        ex = [e for e in evs if e["kind"] == "channel_exhausted"][0]
+        self.assertEqual(ex["limit_wan"], 1000)
+
+    def test_all_exhausted_event(self):
+        ch = self._chain()
+        channel_quota.add_usage("scnet", "m1", "sk-aaaaaa", 10_000_000)
+        channel_quota.add_usage("scnet", "m2", "sk-bbbbbb", 10_000_000)
+        llm.take_events()
+        llm._chain_targets(None, None, ch)
+        evs = llm.take_events()
+        alls = [e for e in evs if e["kind"] == "all_exhausted"]
+        self.assertEqual(len(alls), 1)
+        self.assertEqual(alls[0]["total_wan"], 2000)
+
+    def test_event_not_repeated(self):
+        """同一件事不该每轮重复播报。"""
+        ch = self._chain()
+        channel_quota.add_usage("scnet", "m1", "sk-aaaaaa", 10_000_000)
+        llm.take_events()
+        llm._chain_targets(None, None, ch)
+        first = llm.take_events()
+        llm._chain_targets(None, None, ch)
+        second = llm.take_events()
+        self.assertTrue(first)
+        self.assertEqual(second, [])
+
+
+class ProbeChannelTest(unittest.TestCase):
+    def test_missing_base_url_is_reported(self):
+        ok, detail, ms = llm.probe_channel({"platform": "custom"})
+        self.assertFalse(ok)
+        self.assertIn("base_url", detail)
+
+    def test_ok_response_reports_success(self):
+        class _Resp:
+            status_code = 200
+            def json(self):
+                return {"choices": [{"message": {"content": "hi"}}]}
+        with mock.patch.object(llm._session, "post", return_value=_Resp()):
+            ok, detail, ms = llm.probe_channel(
+                {"platform": "custom", "base_url": "https://x.example/v1",
+                 "model": "m", "api_key": "sk-x"})
+        self.assertTrue(ok)
+        self.assertIn("通了", detail)
+
+    def test_http_error_is_reported(self):
+        class _Resp:
+            status_code = 401
+            text = "unauthorized"
+            request = type("R", (), {"url": "https://x"})()
+            def json(self):
+                return {"error": {"message": "bad key"}}
+        with mock.patch.object(llm._session, "post", return_value=_Resp()):
+            ok, detail, ms = llm.probe_channel(
+                {"platform": "custom", "base_url": "https://x.example/v1",
+                 "model": "m", "api_key": "sk-x"})
+        self.assertFalse(ok)
+        self.assertIn("401", detail)
+        self.assertIn("bad key", detail)
+
+
+class ProbeApiTest(_TempAgents):
+    def test_test_endpoint_empty_chain(self):
+        r = self.client.post(self.url("123") + "/test", json={})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["results"], [])
+
+    def test_test_endpoint_probes_each(self):
+        self.client.put(self.url("123"), json={"channels": [
+            {"platform": "scnet", "api_key": "sk-x", "model": "m"}]})
+        calls = []
+        def fake(ch):
+            calls.append(ch)
+            return True, "通了", 5
+        import app.llm as _llm
+        with mock.patch.object(_llm, "probe_channel", side_effect=fake):
+            r = self.client.post(self.url("123") + "/test", json={})
+        self.assertEqual(r.status_code, 200)
+        res = r.get_json()["results"]
+        self.assertEqual(len(res), 1)
+        self.assertTrue(res[0]["ok"])
+        self.assertEqual(len(calls), 1)
+
+
+class UserUsageLineTest(unittest.TestCase):
+    def test_group_session_has_no_line(self):
+        from app.agent import _user_usage_line
+        self.assertEqual(_user_usage_line("group_123"), "")
+        self.assertEqual(_user_usage_line(None), "")
+
+    def test_private_line_includes_stats(self):
+        from app.agent import _user_usage_line
+        from app import usage as usage_stats
+        with mock.patch.object(usage_stats, "user_totals",
+                               return_value={"calls": 3, "hit": 100,
+                                             "miss": 20, "output": 30,
+                                             "total": 150, "input": 120,
+                                             "hit_rate": 0.8333}):
+            line = _user_usage_line("private_546587874")
+        self.assertIn("总消耗 150", line)
+        self.assertIn("命中 100", line)
+        self.assertIn("未命中 20", line)
+        self.assertIn("输出 30", line)
+        self.assertIn("83.3%", line)
+
+    def test_no_calls_no_line(self):
+        from app.agent import _user_usage_line
+        from app import usage as usage_stats
+        with mock.patch.object(usage_stats, "user_totals",
+                               return_value={"calls": 0, "hit": 0, "miss": 0,
+                                             "output": 0, "total": 0,
+                                             "input": 0, "hit_rate": 0.0}):
+            self.assertEqual(_user_usage_line("private_1"), "")
+
+
+class NotifyEventTest(unittest.TestCase):
+    """qq_bot 把 llm 记下的事件翻译成发给用户的一句话。"""
+
+    def _runner(self, target="private", tid="546587874"):
+        import app.qq_bot as qq_bot
+        return qq_bot.SessionRunner(None, "%s_%s" % (target, tid),
+                                    target, tid)
+
+    def setUp(self):
+        llm.reset_chain_state()
+        self.addCleanup(llm.reset_chain_state)
+
+    def test_private_exhausted_message(self):
+        sent = []
+        import app.qq_bot as qq_bot
+        import app.qq_api as qq_api
+        runner = self._runner()
+        llm.record_event("channel_exhausted", label="scnet / m1", limit_wan=1000)
+        with mock.patch.object(qq_api, "send_private",
+                               side_effect=lambda t, m: sent.append((t, m))):
+            runner._notify_channel_events()
+        self.assertEqual(len(sent), 1)
+        self.assertIn("1000 万", sent[0][1])
+        self.assertIn("已切换到下一个渠道", sent[0][1])
+
+    def test_all_exhausted_message(self):
+        sent = []
+        import app.qq_bot as qq_bot
+        import app.qq_api as qq_api
+        runner = self._runner()
+        llm.record_event("all_exhausted", total_wan=2000)
+        with mock.patch.object(qq_api, "send_private",
+                               side_effect=lambda t, m: sent.append((t, m))):
+            runner._notify_channel_events()
+        self.assertEqual(len(sent), 1)
+        self.assertIn("2000 万", sent[0][1])
+        self.assertIn("公共渠道", sent[0][1])
+
+    def test_group_never_notified(self):
+        sent = []
+        import app.qq_bot as qq_bot
+        import app.qq_api as qq_api
+        runner = self._runner(target="group", tid="9")
+        llm.record_event("all_exhausted", total_wan=2000)
+        with mock.patch.object(qq_api, "send_private",
+                               side_effect=lambda t, m: sent.append((t, m))):
+            runner._notify_channel_events()
+        self.assertEqual(sent, [])
+
+    def test_no_events_no_message(self):
+        sent = []
+        import app.qq_bot as qq_bot
+        import app.qq_api as qq_api
+        runner = self._runner()
+        with mock.patch.object(qq_api, "send_private",
+                               side_effect=lambda t, m: sent.append((t, m))):
+            runner._notify_channel_events()
+        self.assertEqual(sent, [])
+
+
+class UserTotalsTest(unittest.TestCase):
+    def test_totals_only_count_private_line(self):
+        from app import usage as usage_stats
+        fake = {"sessions": {
+            "private_546587874": {"calls": 2, "hit": 80, "miss": 20,
+                                  "output": 30},
+            "group_999": {"calls": 5, "hit": 1, "miss": 1, "output": 1},
+        }}
+        with mock.patch.object(usage_stats, "daily", return_value=fake):
+            t = usage_stats.user_totals("546587874")
+        self.assertEqual(t["hit"], 80)
+        self.assertEqual(t["miss"], 20)
+        self.assertEqual(t["output"], 30)
+        self.assertEqual(t["total"], 130)
+        self.assertAlmostEqual(t["hit_rate"], 0.8)
+
+
 if __name__ == "__main__":
     unittest.main()

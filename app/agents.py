@@ -503,17 +503,47 @@ def normalize_channel(channel):
     vis = channel.get("vision")
     vis = bool(vis) if isinstance(vis, bool) else bool(preset["vision"])
 
+    # token_limit：**以「万」为单位**提交（用户嘴里说的「1000万」），这里统一
+    # 折算成 token 数存储（1000 万 → 10_000_000）。管理页传的是字符串/数字的
+    # 万数；空 / 0 / 负数 = 不限（None）。
+    #
+    # **为什么用户侧用万而不是 token 原值**：量级动辄千万，让用户填
+    # "10000000" 既难数又容易多打一个零；填 "1000" 一眼就是 1000 万。
+    limit_wan = _parse_wan(channel.get("token_limit_wan"))
+    token_limit = limit_wan * 10000 if limit_wan else None
+
     return {
         "platform": pf,
         "api_key": key,
         "model": model,
         "base_url": base,
         "vision": vis,
+        "token_limit": token_limit,
     }, ""
 
 
+def _parse_wan(raw):
+    """把「万」数解析成正整数；空 / 0 / 负数 / 非数字 → 0（表示不限）。
+
+    容忍字符串（管理页 input 传的是 str）与小数（"1.5" → 1，向下取整到万）。
+    """
+    if raw is None or raw == "":
+        return 0
+    try:
+        n = int(float(str(raw).strip()))
+    except (TypeError, ValueError):
+        return 0
+    return n if n > 0 else 0
+
+
 def user_channel_summary(channel):
-    """给管理页回显用的**脱敏**摘要（绝不在响应里回明文 key）。"""
+    """给管理页回显用的**脱敏**摘要（绝不在响应里回明文 key）。
+
+    带 token 用量（2026-10-05）：token_limit（token 原值，None=不限）、
+    token_limit_wan（万，回填输入框用）、used_tokens（本渠道累计已用）、
+    remaining_wan（剩余万，None=不限）。用量由 app.channel_quota 独立记账，
+    按 (平台, 模型, key 尾部) 定位——所以这里顺手算出该键。
+    """
     from app.config import USER_CHANNEL_PRESETS
     pf = str(channel.get("platform") or "")
     label = (USER_CHANNEL_PRESETS.get(pf) or {}).get("label") or pf or "?"
@@ -521,6 +551,19 @@ def user_channel_summary(channel):
     masked = ""
     if key:
         masked = key[:6] + "…" + key[-4:] if len(key) > 12 else "已配置"
+
+    limit = channel.get("token_limit")
+    limit = int(limit) if isinstance(limit, int) and limit > 0 else None
+    used = 0
+    try:
+        from app import channel_quota
+        used = channel_quota.get_used(
+            pf, str(channel.get("model") or ""), key)
+    except Exception:                # 用量统计挂了不影响回显
+        used = 0
+    remaining_wan = None
+    if limit is not None:
+        remaining_wan = max(0, (limit - used)) // 10000
     return {
         "platform": pf,
         "label": label,
@@ -529,6 +572,11 @@ def user_channel_summary(channel):
         "vision": bool(channel.get("vision")),
         "key_masked": masked,
         "has_key": bool(key),
+        "token_limit": limit,
+        "token_limit_wan": (limit // 10000) if limit else 0,
+        "used_tokens": used,
+        "used_wan": used // 10000,
+        "remaining_wan": remaining_wan,
     }
 
 

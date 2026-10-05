@@ -1107,7 +1107,8 @@ class SessionRunner:
                 # 里、每轮都进 prompt，不预留的话压缩后真实 prompt 会超预算
                 # 一整条尾巴（实测群聊 ~2.5K token）。见 memory.trim_window。
                 save_history(history, run_agent, self.session_key,
-                             reserve=tail_tokens(history, extra_context))
+                             reserve=tail_tokens(history, extra_context,
+                                                 session_key=self.session_key))
             except Exception:
                 log.exception("收尾落盘失败 %s", self.session_key)
 
@@ -1115,6 +1116,54 @@ class SessionRunner:
         # 「你要的图来了」黏成一行，群里看着像说错了话。
         reply = "\n".join(p for p in reply_parts if p.strip())
         self._deliver(sent_by_tool, reply, images)
+        # 渠道额度/降级通知（2026-10-05）：私有渠道用尽切换时告知用户一句。
+        # 放在 _deliver 之后——先让正常回复出去，通知再补一句，避免通知把
+        # 正文挤到后面看起来像答非所问。只在私聊发（群聊没有私有渠道）。
+        self._notify_channel_events()
+
+    def _notify_channel_events(self, private_chain=None):
+        """把本轮 llm 层记下的「渠道耗尽/回落公共」事件发给用户（私聊）。
+
+        用户 2026-10-05 明确要求的两句话：
+          - 单条渠道：「该渠道额度 X 万 token 已耗尽，已切换到下一个渠道」
+          - 全部耗尽：「所有渠道共 Y 万 token 耗尽，已切换到公共渠道」
+
+        事件由 app.llm.record_event 记在线程本地（取走即清，见 take_events），
+        本函数在轮次末尾统一取走并发送——同一件事不会被两轮重复播报。
+        只对私聊生效：群聊是多人共用的线，且本就查不到用户私有渠道。
+        发送失败绝不抛（通知是锦上添花，挂了不能影响主链路）。
+        """
+        if self.target != "private":
+            return
+        try:
+            from app import llm as _llm
+            events = _llm.take_events()
+        except Exception:
+            return
+        if not events:
+            return
+        # 一轮里可能有「渠道 1 耗尽」+「全部耗尽」两条，按顺序拼成一整段，
+        # 用换行分隔，用户一眼看清发生了什么。
+        lines = []
+        for ev in events:
+            kind = ev.get("kind")
+            if kind == "channel_exhausted":
+                lines.append("你配置的渠道「%s」额度 %d 万 token 已耗尽，"
+                             "已切换到下一个渠道。"
+                             % (ev.get("label", "?"), ev.get("limit_wan", 0)))
+            elif kind == "all_exhausted":
+                lines.append("你配置的所有渠道共 %d 万 token 已达上限，"
+                             "已切换到公共渠道（由我这边兜底，你照常聊即可）。"
+                             % ev.get("total_wan", 0))
+        if not lines:
+            return
+        try:
+            qq_api.send_private(self.target_id, "\n".join(lines))
+            log.info("← private %s 已发渠道耗尽通知 %d 条",
+                     self.target_id, len(lines))
+        except Exception as exc:
+            if not _note_private_send_failure(self.target, self.target_id, exc):
+                log.warning("发渠道耗尽通知失败 %s：%s", self.target_id, exc)
 
     def _deliver(self, sent_by_tool, reply, images):
         """把结果发回 QQ。图片过一遍 image_out（甩掉工作流元数据），格式看管理页开关。"""
