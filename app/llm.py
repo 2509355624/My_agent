@@ -83,8 +83,22 @@ LAST_USAGE = _usage()
 CURRENT_PROVIDER = LLM_PROVIDER
 
 
-def get_effective_config(provider=None, model=None):
-    """解析出一次请求要用的 (base_url, model, api_key, provider)"""
+def get_effective_config(provider=None, model=None, override=None):
+    """解析出一次请求要用的 (base_url, model, api_key, provider)
+
+    override（2026-10-05）：一条**用户私有渠道** dict（自带 api_key/base_url/
+    vision）。给了它就用它整条覆盖——这是「用户自带 key 玩」的落点：请求带着
+    用户自己的 key 出去，账记在他头上。override 里的 provider 只是标签（给
+    日志和 vision 判断用），不查 PROVIDERS（因为平台可能不在本机家底表里）。
+    """
+    if isinstance(override, dict):
+        pid = str(override.get("platform") or "").strip().lower()
+        return {
+            "provider": pid or "custom",
+            "base_url": str(override.get("base_url") or ""),
+            "model": model or str(override.get("model") or ""),
+            "api_key": str(override.get("api_key") or ""),
+        }
     provider = (provider or CURRENT_PROVIDER or LLM_PROVIDER).lower()
     if provider not in PROVIDERS:
         provider = LLM_PROVIDER
@@ -97,26 +111,35 @@ def get_effective_config(provider=None, model=None):
     }
 
 
-def call_llm(messages, timeout=None, provider=None, model=None):
+def call_llm(messages, timeout=None, provider=None, model=None,
+             private_chain=None):
     """调用 LLM，返回回复文本（失败时按降级链依次往下试）。
 
     - provider: 'volc' / 'doubao' / 'deepseek' / 'scnet' / 'scnet2' / 'mimo' / 'ollama'
     - model: 覆盖该 provider 的默认模型
     - timeout: 单次尝试的超时；不传用 LLM_REQUEST_TIMEOUT
+    - private_chain: 用户私有渠道链（见 app.agents.user_llm_channel）。给了它
+      就**先花用户自己的额度**，全失败再回落本机公共链。不传 = 老行为。
     兼容旧调用 call_llm(messages)：用当前生效配置。
     """
     timeout = timeout or LLM_REQUEST_TIMEOUT
-    targets = _chain_targets(provider, model)
+    targets = _chain_targets(provider, model, private_chain)
     last_err = None
-    for i, (pid, mname) in enumerate(targets):
-        eff = get_effective_config(pid, mname)
+    for i, tgt in enumerate(targets):
+        pid, mname = tgt[0], tgt[1]
+        override = tgt[2] if len(tgt) > 2 else None
+        eff = get_effective_config(pid, mname, override)
         _log_effective(eff, stream=False, attempt=(i + 1, len(targets)))
         body = {"messages": messages, "stream": False, "model": eff["model"]}
         try:
             return _call_provider(eff, body, timeout)
         except Exception as e:
             last_err = e
-            _mark_dead((pid, mname), _brief(e), ttl=_ttl_for(e))
+            if override is not None:
+                _priv_mark_dead(_priv_key(override, pid, mname), _brief(e),
+                                ttl=_ttl_for(e))
+            else:
+                _mark_dead((pid, mname), _brief(e), ttl=_ttl_for(e))
     raise last_err
 
 
@@ -268,6 +291,36 @@ def _ttl_for(err):
     return LLM_FALLBACK_TTL
 
 
+# 用户私有渠道的失效记忆：{(平台, 模型, key尾部): 到期时间}。
+#
+# 跟 _DEAD 分开存，理由：_DEAD 是「本机这些家底坏了」的名单，是**跨用户共享**
+# 的（同一个本机模型对所有会话都是好的/坏的）；而私有渠道的失效是**某个用户
+# 自己的 key** 的问题——他的额度用完不代表本机家底坏了，写进 _DEAD 会误伤
+# 所有其他会话。用 key 尾部做区分，保证同一平台的不同用户互不干扰。
+#
+# 到期自动恢复（用户充值后不用重启/改配置）。
+_PRIVATE_DEAD = {}
+_PRIVATE_DEAD_LOCK = threading.Lock()
+
+
+def _priv_key(override, pid, model):
+    """私有渠道的失效键：平台 + 模型 + key 尾部六位（区分同平台的不同 key）。"""
+    k = str((override or {}).get("api_key") or "")
+    return (pid, model, k[-6:])
+
+
+def _priv_mark_dead(key, reason, ttl=None):
+    ttl = LLM_FALLBACK_TTL if ttl is None else ttl
+    with _PRIVATE_DEAD_LOCK:
+        _PRIVATE_DEAD[key] = time.time() + ttl
+    log.info("[chain] 私有 %s / %s 暂时跳过 %.0fs（%s）", key[0], key[1], ttl, reason)
+
+
+def _priv_alive(key):
+    with _PRIVATE_DEAD_LOCK:
+        return _PRIVATE_DEAD.get(key, 0) <= time.time()
+
+
 def _mark_dead(key, reason, ttl=None):
     """把这个候选拉黑一段时间。失败是常态（额度用完、模型退役），只记日志。"""
     ttl = LLM_FALLBACK_TTL if ttl is None else ttl
@@ -280,6 +333,8 @@ def reset_chain_state():
     """清空失效记忆（测试用，也可在管理页做「立刻重试主模型」）。"""
     with _DEAD_LOCK:
         _DEAD.clear()
+    with _PRIVATE_DEAD_LOCK:
+        _PRIVATE_DEAD.clear()
 
 
 def candidates(provider=None, model=None):
@@ -311,14 +366,60 @@ def candidates(provider=None, model=None):
     return alive or ordered
 
 
-def _chain_targets(provider, model):
+def _chain_targets(provider, model, private_chain=None):
     """把候选列表兜到「至少有一个」——链关掉且调用方也没指定时，仍按老路走
-    get_effective_config 的默认 provider。"""
-    cands = candidates(provider, model)
-    if cands:
-        return cands
+    get_effective_config 的默认 provider。
+
+    private_chain（2026-10-05）：用户私有渠道链（app.agents.user_llm_channel
+    的产物）。给了它就把私有候选**排在公共候选之前**——先花用户自己的额度，
+    全用尽了才动本机的公共链。私有链为空 = 行为与从前完全一致。
+    """
+    priv = _private_targets(private_chain)
+    # 已被私有失效记忆拉黑的直接**整个丢掉**（不是「留一个硬试」）：
+    # 用户 key 用尽的典型失败是 429，重试它每轮都要白等一次超时，而公共链
+    # 就在后面等着——「全用完就回落公共链」是用户拍板的兜底策略，这里必须
+    # 让位。TTL 到期自动恢复（用户充了值就又能用），不用重启或改配置。
+    if priv:
+        priv = [t for t in priv if _priv_alive(_priv_key(t[2], t[0], t[1]))]
+    pub = candidates(provider, model)
+    if priv:
+        # 私有项去重后接上公共项；公共项里与私有同 (provider, model) 的会被
+        # 去掉——避免「用户自带 key 跑失败 → 又拿本机 key 重试同一个模型」，
+        # 那种重试大概率同样失败，白等一轮。
+        ordered, seen = [], set()
+        for item in priv + pub:
+            key = item[:2]           # (pid, model)
+            if key in seen:
+                continue
+            seen.add(key)
+            ordered.append(item)
+        return ordered
+    if pub:
+        return pub
     eff = get_effective_config(provider, model)
     return [(eff["provider"], eff["model"])]
+
+
+def _private_targets(private_chain):
+    """把用户私有渠道链转成候选元组列表 [(pid, model, override), ...]。
+
+    用三元组而非二元组，是为了跟公共候选（二元组）区分标记——见
+    candidates()/get_effective_config 的 override 参数。
+
+    **私有候选不参与公共的失效记忆 _DEAD**：那是「本机这些家底坏了」的名单，
+    用户自己 key 的额度耗尽不该写进本机名单（换了别的用户、或他充了值，
+    结论都不同）。私有链自己的失败记录见 _PRIVATE_DEAD。
+    """
+    out = []
+    for ch in (private_chain or []):
+        if not isinstance(ch, dict):
+            continue
+        pid = str(ch.get("platform") or "").strip().lower()
+        model = str(ch.get("model") or "").strip()
+        if not pid or not model:
+            continue
+        out.append((pid, model, ch))
+    return out
 
 
 def _call_provider(eff, body, timeout):
@@ -495,7 +596,7 @@ def _stream_once(eff, messages, timeout, cancel_event):
 
 
 def call_llm_stream(messages, timeout=None, provider=None, model=None,
-                    cancel_event=None):
+                    cancel_event=None, private_chain=None):
     """流式调用 LLM，逐块产出 (kind, text)；失败时按降级链依次往下试。
 
     kind 只有两种：
@@ -513,6 +614,9 @@ def call_llm_stream(messages, timeout=None, provider=None, model=None,
     （reasoning）不算开工，它只是展示，切了重想不影响正确性。用户点了停止
     也不再尝试下一个（没人等着看，没必要花这笔钱）。
 
+    private_chain（2026-10-05）：用户私有渠道链。给了它就先花用户自己 key 的
+    额度，全失败再回落本机公共链（用户拍板：兜底体验优先于省钱）。
+
     Ollama 走非流式，整体作为单个 content 块产出（行为与 call_llm 一致），
     该分支无法中断。
     timeout 在流式下是"两次数据块之间的最大间隔"，而非整次响应上限。
@@ -521,12 +625,14 @@ def call_llm_stream(messages, timeout=None, provider=None, model=None,
     # 元信息按「一次 call_llm_stream」清零：降级链换模型重试后，读到的是
     # 最后一次（也就是最终成功那次）的数字，正是诊断想要的口径。
     _stream_meta().update(finish_reason=None, reasoning_chars=0, content_chars=0)
-    targets = _chain_targets(provider, model)
+    targets = _chain_targets(provider, model, private_chain)
     last_err = None
-    for i, (pid, mname) in enumerate(targets):
+    for i, tgt in enumerate(targets):
         if is_cancelled(cancel_event):
             return
-        eff = get_effective_config(pid, mname)
+        pid, mname = tgt[0], tgt[1]
+        override = tgt[2] if len(tgt) > 2 else None
+        eff = get_effective_config(pid, mname, override)
         _log_effective(eff, stream=True, attempt=(i + 1, len(targets)))
         spoke = False
         try:
@@ -539,5 +645,9 @@ def call_llm_stream(messages, timeout=None, provider=None, model=None,
             if spoke:
                 raise
             last_err = e
-            _mark_dead((pid, mname), _brief(e), ttl=_ttl_for(e))
+            if override is not None:
+                _priv_mark_dead(_priv_key(override, pid, mname), _brief(e),
+                                ttl=_ttl_for(e))
+            else:
+                _mark_dead((pid, mname), _brief(e), ttl=_ttl_for(e))
     raise last_err

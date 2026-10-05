@@ -309,18 +309,76 @@ def fetch_image(url, timeout=None, max_bytes=None):
 
 # ─── 识图 ────────────────────────────────────────────
 
-def describe(data_url, timeout=None, prompt=None):
-    """调 VISION_PROVIDER 识图，返回文字。失败抛 RuntimeError。
+def describe(data_url, timeout=None, prompt=None, private_chain=None):
+    """识图，返回文字。失败抛 RuntimeError。
 
     prompt 不传用默认的「描述画面+原样提取文字」；表情包打标签等场景
     传自己的。只暴露"成功拿到文字"和"失败"两种结果，让调用方能用一句
     try/except 覆盖全部异常——识图失败不该让整轮对话挂掉。
+
+    private_chain（2026-10-05）：用户私有渠道链。**只挑其中「可读图」的项**
+    （见 config.user_channel_vision）来试——纯文本渠道塞 base64 会整条挂死，
+    绝不能拿来识图。私有可读图渠道优先，全失败再回落公共 VISION_PROVIDER。
+    用户拍板：识图也要走他自己的 key，别烧公共额度。
     """
+    last_err = None
+    for ch in _private_vision_channels(private_chain):
+        try:
+            return _describe_with(ch, data_url, timeout, prompt)
+        except Exception as exc:        # 私有渠道失败 → 换下一条，不中断
+            last_err = exc
+            log.warning("识图走私有渠道失败（%s/%s）：%s",
+                        ch.get("platform"), ch.get("model"), exc)
+
     pid = (VISION_PROVIDER or "").lower()
     cfg = PROVIDERS.get(pid)
     if not cfg:
+        if last_err is not None:
+            raise last_err
         raise RuntimeError("识图 provider 未配置：%r" % VISION_PROVIDER)
+    try:
+        return _describe_public(cfg, pid, data_url, timeout, prompt)
+    except Exception:
+        # 公共也挂了：把私有的失败原因优先抛出去（更可能是用户关心的那条）
+        if last_err is not None:
+            raise last_err
+        raise
 
+
+def _private_vision_channels(private_chain):
+    """从用户私有链里挑出「可读图」的渠道，保持原顺序。"""
+    from app.config import user_channel_vision
+    out = []
+    for ch in (private_chain or []):
+        if isinstance(ch, dict) and user_channel_vision(ch):
+            out.append(ch)
+    return out
+
+
+def _describe_with(ch, data_url, timeout=None, prompt=None):
+    """用一条用户私有渠道识图（自带 key/base_url/model）。"""
+    url = str(ch.get("base_url") or "").rstrip("/") + "/chat/completions"
+    model = str(ch.get("model") or "")
+    payload = {
+        "model": model,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt or _PROMPT},
+                {"type": "image_url", "image_url": {"url": data_url}},
+            ],
+        }],
+    }
+    headers = {
+        "Authorization": "Bearer " + str(ch.get("api_key") or ""),
+        "Content-Type": "application/json",
+    }
+    return _vision_post(url, headers, payload, timeout,
+                        pid=str(ch.get("platform") or "custom"), model=model)
+
+
+def _describe_public(cfg, pid, data_url, timeout=None, prompt=None):
+    """用本机公共 VISION_PROVIDER 识图（老路径）。"""
     model = VISION_MODEL or cfg["model"]
     url = cfg["base_url"].rstrip("/") + "/chat/completions"
     payload = {
@@ -337,12 +395,17 @@ def describe(data_url, timeout=None, prompt=None):
         "Authorization": "Bearer " + cfg["api_key"],
         "Content-Type": "application/json",
     }
+    return _vision_post(url, headers, payload, timeout, pid=pid, model=model)
 
-    # 识图是**隐形调用**（每张图都要跑一次，请求数远多于对话轮数），但它自己
-    # 发 HTTP、不经过 app/llm.py，所以从前完全不产生 `[llm]` 行——排查「哪家
-    # 模型在拖时间」时会漏掉这一大块。打同一个前缀，`grep '\[llm\]'` 就能捞全。
+
+def _vision_post(url, headers, payload, timeout, pid="", model=""):
+    """识图请求的公共下半段：发请求 → 归账 → 取正文。私有/公共两条路共用。
+
+    识图是**隐形调用**（每张图都要跑一次，请求数远多于对话轮数），但它自己
+    发 HTTP、不经过 app/llm.py，所以从前完全不产生 `[llm]` 行——排查「哪家
+    模型在拖时间」时会漏掉这一大块。打同一个前缀，`grep '\[llm\]'` 就能捞全。
+    """
     log.info("[llm] %s / %s vision", pid, model)
-
     started = time.monotonic()
     try:
         resp = _session.post(url, json=payload, headers=headers,

@@ -993,6 +993,20 @@ class SessionRunner:
         # 默认人设时，小小怪原来的历史原样还在）。
         run_agent = _effective_agent(self.session_key)
         history = load_history(run_agent, self.session_key)
+
+        # 用户私有渠道链（2026-10-05）：这个私聊用户自带 key 的降级链。取不到
+        # 就是 []，整条链路行为与从前完全一致；取到就让他这轮对话/识图/摘要
+        # 都优先走他自己的账本（llm/vision 层负责「全失败再回落公共链」）。
+        # **只在私聊生效**：群聊是多人共用的会话线，一条群消息不该花某个群友
+        # 私人的额度；而且群会话的 target_id 是群号，本来就查不到用户渠道。
+        private_chain = []
+        if self.target == "private":
+            try:
+                private_chain = agent_store.user_llm_channel(
+                    run_agent, self.target_id)
+            except Exception:
+                log.exception("取用户私有渠道失败 %s", self.session_key)
+
         if not history or history[0].get("role") != "system":
             _ensure_system_prompt(self.session_key)
             history = load_history(run_agent, self.session_key)
@@ -1058,7 +1072,8 @@ class SessionRunner:
                                        image=data_urls or None,
                                        image_owners=image_owners or None,
                                        extra_context=extra_context or None,
-                                       session_key=self.session_key):
+                                       session_key=self.session_key,
+                                       private_chain=private_chain or None):
                 etype = ev.get("type")
                 # 先落盘再处理（与 main.py 的契约一致）
                 if etype in SESSION_EVENTS:
@@ -1127,7 +1142,8 @@ class SessionRunner:
                 # 审核闸门：跟 image_jobs 那两个出口共用同一个函数。
                 # 审的是 prepare_for_send 的产物，也就是真正要发出去的那份字节。
                 if not image_audit.allow_send(path, QQ_AGENT_ID,
-                                              self.target, self.target_id):
+                                              self.target, self.target_id,
+                                              private_chain=private_chain or None):
                     blocked += 1
                     continue
                 qq_api.send_image(self.target, self.target_id, path)

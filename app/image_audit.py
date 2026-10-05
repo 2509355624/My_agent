@@ -212,10 +212,12 @@ def resolve_prompt(agent_id):
         return _PROMPT
 
 
-def check(path, timeout=None, prompt=None):
+def check(path, timeout=None, prompt=None, private_chain=None):
     """审一张本地图（`image_out.prepare_for_send` 的产物）。
 
     prompt 不传 = 用内置默认；`allow_send` 会把自定义的那份传进来。
+    private_chain：用户私有渠道链（2026-10-05）——审核也是识图调用，一并走
+      用户自己「可读图」的 key，不烧公共额度。None = 用公共 VISION_PROVIDER。
 
     **不抛异常**：读不到文件、识图失败、解析不出来，一律返回**拦截**的 Verdict
     （allow=False，failed=True）。调用方不需要 try/except。
@@ -236,8 +238,9 @@ def check(path, timeout=None, prompt=None):
         return _fail_closed("压缩失败：%s" % exc)
 
     try:
+        kw = {"private_chain": private_chain} if private_chain else {}
         text = vision.describe(data_url, timeout=timeout,
-                               prompt=prompt or _PROMPT)
+                               prompt=prompt or _PROMPT, **kw)
     except Exception as exc:
         return _fail_closed("识图失败：%s" % exc)
 
@@ -264,7 +267,7 @@ def _notify_blocked(target, target_id, verdict):
         log.warning("审核拦截后通知失败 %s %s：%s", target, target_id, exc)
 
 
-def allow_send(path, agent_id, target, target_id):
+def allow_send(path, agent_id, target, target_id, private_chain=None):
     """发图前的总闸。**True = 可以发**。
 
     这是三个发图点唯一需要调用的函数：
@@ -274,6 +277,9 @@ def allow_send(path, agent_id, target, target_id):
 
     target 传 None（网页端）时按「没开会话」处理——审核只管 QQ 外发那一步，
     网页端是自己在本地看的。
+
+    private_chain（2026-10-05）：用户私有渠道链。审核的识图调用也走用户自己
+    可读图的 key，省公共额度。None = 老行为。
     """
     from app.agents import image_audit_enabled
 
@@ -289,7 +295,8 @@ def allow_send(path, agent_id, target, target_id):
         log.warning("读审核开关失败，按放行处理：%s", exc)
         return True
 
-    verdict = check(path, prompt=resolve_prompt(agent_id))
+    verdict = check(path, prompt=resolve_prompt(agent_id),
+                    private_chain=private_chain)
     if verdict.allow:
         return True
 

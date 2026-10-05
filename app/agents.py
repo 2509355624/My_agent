@@ -403,6 +403,135 @@ def group_mute_minutes(agent_id):
     return max(1, int(v))
 
 
+# ─── 用户私有 LLM 渠道（2026-10-05）────────────────────
+#
+# 让某个私聊用户拿**自己的 API Key** 来玩：管理页给他配一条渠道链，他的
+# 对话与识图都优先走他自己的账本，用完一个自动切下一个（降级链），全用完
+# 再回落本机公共链（用户 2026-10-05 拍板：兜底体验优先于省钱）。
+#
+# 存储：settings.json 的 `user_llm_channels`，形如：
+#   {"546587874": [
+#       {"platform": "scnet", "api_key": "sk-…", "model": "…",
+#        "base_url": "", "vision": false},
+#       {"platform": "custom", "api_key": "sk-…", "model": "gpt-x",
+#        "base_url": "https://api.x.com/v1", "vision": true}
+#   ]}
+#
+# **为什么 key 存 settings.json 而不是 .env**：.env 是「本机家底」，一份 key
+# 只能有一个值，装不下「每个用户一把 key」；settings.json 在 agents/<id>/
+# 下、已是 gitignore 覆盖的运行时目录，正好。
+#
+# **为什么是一个 dict 而不是列表套列表**：以 QQ 号为键，管理页搜号直接命中，
+# 用户被删/加白名单时是 O(1) 增删，也天然去重（一个用户只能有一条链）。
+
+
+def user_llm_channels(agent_id):
+    """读出所有用户的私有渠道链：{QQ号(str): [渠道 dict, ...]}。
+
+    刻意**只做温和清洗、不做平台校验**（校验放在写入端 `normalize_channel`）：
+    这个函数在每轮消息的热路径上被调用，跑一次完整校验既慢又可能因为一条
+    坏数据把整条链丢掉。这里只保证结构可迭代——不是 dict 就当归零、每条
+    不是 dict 就跳过，坏数据绝不透给 llm 层。
+
+    空链（[]）保留：它和「没配过」在管理页语义不同（前者是「配过但删空了」），
+    但在路由层等价于「没配」。
+    """
+    s = load_settings(agent_id)
+    raw = s.get("user_llm_channels")
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for uid, chain in raw.items():
+        if not isinstance(chain, list):
+            continue
+        items = [dict(c) for c in chain if isinstance(c, dict)]
+        if items:
+            out[str(uid)] = items
+    return out
+
+
+def user_llm_channel(agent_id, target_id):
+    """某个用户的私有渠道链（列表）；没配过返回 []。热路径用。"""
+    return user_llm_channels(agent_id).get(str(target_id), [])
+
+
+def normalize_channel(channel):
+    """把管理页传来的一条渠道**校验并归一**成可存储的 dict。
+
+    返回 (clean_dict, error)。校验不过时 clean_dict 为 None、error 是一句
+    能直接显示给管理员的话。
+
+    **校验从严**（这层是唯一入口，写坏了会直接影响出网请求）：
+    - platform 必须命中 USER_CHANNEL_PRESETS；
+    - api_key：ollama 可空，其余平台非空、且必须是字符串；
+    - base_url：只有 custom（或平台没带 base_url 的兜底）才允许/要求手填，
+      且必须以 http(s):// 开头——写错协议会让 requests 抛一句看不懂的错；
+    - model：非空字符串（用户可覆盖预设默认）；
+    - vision：布尔（缺省按该平台的预设 vision）。
+    """
+    from app.config import USER_CHANNEL_PRESETS
+    if not isinstance(channel, dict):
+        return None, "渠道项格式不对"
+
+    pf = str(channel.get("platform") or "").strip().lower()
+    preset = USER_CHANNEL_PRESETS.get(pf)
+    if preset is None:
+        return None, "未知平台：%s" % (pf or "（空）")
+
+    key = channel.get("api_key")
+    key = key.strip() if isinstance(key, str) else ""
+    if pf != "ollama" and not key:
+        return None, "%s 需要填 API Key" % preset["label"]
+
+    # base_url：预设自带的直接用预设值；预设为空（custom）时才要手填。
+    base = preset["base_url"]
+    if not base:
+        raw_base = channel.get("base_url")
+        base = raw_base.strip() if isinstance(raw_base, str) else ""
+        if not base:
+            return None, "该平台需要填 base_url"
+        if not base.lower().startswith(("http://", "https://")):
+            return None, "base_url 需要以 http:// 或 https:// 开头"
+        base = base.rstrip("/")
+
+    model = channel.get("model")
+    model = model.strip() if isinstance(model, str) else ""
+    model = model or preset["model"]
+    if not model:
+        return None, "需要填模型名"
+
+    vis = channel.get("vision")
+    vis = bool(vis) if isinstance(vis, bool) else bool(preset["vision"])
+
+    return {
+        "platform": pf,
+        "api_key": key,
+        "model": model,
+        "base_url": base,
+        "vision": vis,
+    }, ""
+
+
+def user_channel_summary(channel):
+    """给管理页回显用的**脱敏**摘要（绝不在响应里回明文 key）。"""
+    from app.config import USER_CHANNEL_PRESETS
+    pf = str(channel.get("platform") or "")
+    label = (USER_CHANNEL_PRESETS.get(pf) or {}).get("label") or pf or "?"
+    key = str(channel.get("api_key") or "")
+    masked = ""
+    if key:
+        masked = key[:6] + "…" + key[-4:] if len(key) > 12 else "已配置"
+    return {
+        "platform": pf,
+        "label": label,
+        "model": str(channel.get("model") or ""),
+        "base_url": str(channel.get("base_url") or ""),
+        "vision": bool(channel.get("vision")),
+        "key_masked": masked,
+        "has_key": bool(key),
+    }
+
+
 def nai_allowed(agent_id, target, target_id):
     """NAI（NovelAI，群主独立 token）能不能用。返回 (True, "") 或 (False, 理由)。
 

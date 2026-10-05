@@ -226,7 +226,8 @@ def _split_turns(messages):
     return turns
 
 
-def _summarize_old_turns(old_msgs, provider=None, model=None):
+def _summarize_old_turns(old_msgs, provider=None, model=None,
+                         private_chain=None):
     """把旧交互消息（不含 system）交给 LLM 生成一段摘要。
 
     用独立一次 LLM 调用，把整段旧历史压缩成一句 / 若干句要点，
@@ -236,6 +237,9 @@ def _summarize_old_turns(old_msgs, provider=None, model=None):
     "隐形"调用，不传就会回退 .env 的全局默认，于是同一轮对话里主流程用
     agent 配的模型、压缩却打另一家的额度——实测症状是 agent 早已切到
     deepseek，一压缩就报火山的额度错误。
+
+    private_chain（2026-10-05）：用户私有渠道链。摘要也是为用户服务的调用，
+    一并走他自己的 key，别让压缩偷偷烧公共额度。None = 老行为。
     """
     from app.llm import call_llm
 
@@ -254,7 +258,11 @@ def _summarize_old_turns(old_msgs, provider=None, model=None):
         "content": "以下是旧对话记录：\n\n" + _dump_messages(old_msgs)
     }]
 
-    summary = call_llm(payload, provider=provider, model=model)
+    # private_chain 只在真配了渠道时才作为 kwarg 传下去：老调用方（含测试
+    # fake_call_llm）签名是 call_llm(msgs, provider=, model=)，多传一个 kwarg
+    # 会 TypeError。空链 = 与从前完全一致。
+    kw = {"private_chain": private_chain} if private_chain else {}
+    summary = call_llm(payload, provider=provider, model=model, **kw)
     summary = summary.strip()
     if not summary:
         summary = "（旧对话无需要保留的长期信息）"
@@ -277,7 +285,8 @@ def _dump_messages(msgs):
 
 
 def trim_history(history, agent_id=None, usage=None, budget=None,
-                 provider=None, model=None, session_key=None):
+                 provider=None, model=None, session_key=None,
+                 private_chain=None):
     """
     缓存感知的上下文压缩。
 
@@ -299,6 +308,7 @@ def trim_history(history, agent_id=None, usage=None, budget=None,
     agent_id 只用于隔离压缩冷却水位（每个 agent 各记一份）。
     session_key: 可选，`private_<QQ>` / `group_<群号>`。**只用于群会话**：压缩掉
       的老轮次顺带转交长期记忆（见 _compact 里的说明）。不传 → 不转交。
+    private_chain: 可选，用户私有渠道链。摘要调用一并走用户自己的 key（2026-10-05）。
     """
     key = agent_id or "_default"
     budget = budget or CONTEXT_BUDGET
@@ -332,7 +342,8 @@ def trim_history(history, agent_id=None, usage=None, budget=None,
     if should:
         result = _compact(history, system_msgs, other_msgs, budget,
                           provider=provider, model=model,
-                          agent_id=agent_id, session_key=session_key)
+                          agent_id=agent_id, session_key=session_key,
+                          private_chain=private_chain)
         if result is not history:
             # 只有真压下去了才记水位。摘要失败不能占住冷却位——不然之后的
             # 每次触发都被冷却挡住，历史永远压不动，只能干等强制线。
@@ -344,7 +355,7 @@ def trim_history(history, agent_id=None, usage=None, budget=None,
 
 
 def _compact(history, system_msgs, other_msgs, budget, provider=None, model=None,
-             agent_id=None, session_key=None):
+             agent_id=None, session_key=None, private_chain=None):
     """执行整段摘要替换：保留最近若干轮完整，旧区交给 LLM 一次性摘要。
 
     **保留几轮不是固定的**：先估一次体积，若「摘要 + 最近 FULL_RECENT_TURNS
@@ -385,7 +396,13 @@ def _compact(history, system_msgs, other_msgs, budget, provider=None, model=None
         old_msgs.extend(t)
 
     try:
-        summary = _summarize_old_turns(old_msgs, provider=provider, model=model)
+        # private_chain 只在真配了渠道时才作为 kwarg 传下去：老调用方（含测试
+        # 里的 fake）签名是 _summarize_old_turns(msgs, provider=, model=)，
+        # 多传一个 kwarg 会 TypeError，而这里的 except 会把它降级成「不压缩」——
+        # 结果是静默地从不压缩，比报错还糟。空链 = 与从前完全一致。
+        kw = {"private_chain": private_chain} if private_chain else {}
+        summary = _summarize_old_turns(old_msgs, provider=provider, model=model,
+                                       **kw)
     except Exception as e:
         # 降级：不压缩，原样把历史交回去。下一轮若仍超预算会再试一次
         # （强制压缩不受冷却水位限制），所以这里不必重试或补压。

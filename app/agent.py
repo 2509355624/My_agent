@@ -592,7 +592,8 @@ def _vision_head(owners):
     return "[%s 发来图片，以下是识别结果]" % "、".join(uniq)
 
 
-def _vision_notes(images, owners=None, question="", base=None):
+def _vision_notes(images, owners=None, question="", base=None,
+                  private_chain=None):
     """逐张识图，返回可拼进用户输入的文本行。失败的项也占一行。
 
     owners 与 images 一一对应（可短可缺）；多张图时每张标出是谁发的。
@@ -620,9 +621,14 @@ def _vision_notes(images, owners=None, question="", base=None):
     total = len(images)
     for i, data_url in enumerate(images, 1):
         try:
+            # private_chain 只在真配了渠道时才作为 kwarg 传下去：老调用方
+            # （含测试里的 fake_describe）签名是 describe(data_url, timeout,
+            # prompt)，多传一个 kwarg 会 TypeError。空链 = 与从前完全一致。
+            kw = {"private_chain": private_chain} if private_chain else {}
             text = describe(data_url,
                             prompt=build_prompt(question, i, total,
-                                                base=base)).strip()
+                                                base=base),
+                            **kw).strip()
         except Exception as exc:
             log.warning("识图失败（第 %d/%d 张）：%s", i, total, exc)
             text = ""
@@ -649,7 +655,8 @@ def _vision_notes(images, owners=None, question="", base=None):
     return notes
 
 
-def _with_vision(user_input, images, owners=None, agent_id=None):
+def _with_vision(user_input, images, owners=None, agent_id=None,
+                 private_chain=None):
     """把识图结果并入用户输入文本（图片本体不进 history，只留这段文字）。
 
     加这段头是必要的：识别出来的文字混在用户的话里，多轮之后模型分不清
@@ -664,7 +671,8 @@ def _with_vision(user_input, images, owners=None, agent_id=None):
     一份 settings，不在每张图上重复取。
     """
     base = agent_store.vision_prompt(agent_id) if agent_id else ""
-    notes = _vision_notes(images, owners, question=user_input, base=base)
+    notes = _vision_notes(images, owners, question=user_input, base=base,
+                          private_chain=private_chain)
     if not notes:
         return user_input
     block = _vision_head(owners) + "\n" + "\n".join(notes)
@@ -748,7 +756,7 @@ _ABORT_NOTE = "⚠️ 用户手动中断了上一条回复，其内容可能不�
 
 def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_results=None,
                      agent_id=None, image=None, cancel_event=None, extra_context=None,
-                     image_owners=None, session_key=None):
+                     image_owners=None, session_key=None, private_chain=None):
     """
     Agent Loop: 生成器版本，逐事件返回
     事件类型: user / assistant / tool_call / tool_result / aborted
@@ -790,6 +798,9 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
       **只给上下文压缩用**：压缩掉的老轮次对群会话要顺带转交长期记忆（不然
       群里「以前聊过什么」会越来越薄），而长期记忆是按群存的，得先知道群号。
       网页端不传 → None → 行为与从前一致（不做转交）。
+    private_chain: 可选，**用户私有 LLM 渠道链**（2026-10-05）。QQ 侧按私聊号
+      取出该用户自己的渠道（见 agents.user_llm_channel）后透传进来：本轮对话
+      与识图都优先走他自己的 key，全失败再回落本机公共链。None/[] = 老行为。
     """
     from app.config import MAX_TURNS, provider_vision
 
@@ -821,7 +832,7 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
             attach_mode = True
         else:
             user_input = _with_vision(user_input, images, image_owners,
-                                      agent_id)
+                                      agent_id, private_chain=private_chain)
 
     history.append({"role": "user", "content": user_input})
     yield {"type": "user", "content": user_input}
@@ -869,7 +880,8 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
             trimmed = trim_history(history, agent_id, usage=last_usage,
                                    budget=context_budget,
                                    provider=provider, model=model,
-                                   session_key=session_key)
+                                   session_key=session_key,
+                                   private_chain=private_chain)
             # 压缩结果必须**原地写回** history（2026-09-30）。
             # trim_history 返回的是新列表；不写回的话它只活在这一轮的局部变量
             # 里，落盘时写的还是压缩前的胖历史 → 下一轮重新压一遍。实测症状：
@@ -904,7 +916,8 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
             reply_parts = []
             reasoning_chars = 0
             for kind, text in call_llm_stream(llm_history, provider=provider,
-                                              model=model, cancel_event=cancel_event):
+                                              model=model, cancel_event=cancel_event,
+                                              private_chain=private_chain):
                 if kind == "reasoning":
                     reasoning_chars += len(text)
                     yield {"type": "reasoning", "content": text}

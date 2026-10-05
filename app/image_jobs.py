@@ -892,7 +892,9 @@ def _process_nai(job):
         # 审核闸门。拦下时**不设 job.error**：图确实出出来了，只是没过审，
         # 而且 image_audit 已经回过一句提示了，再报错是重复。
         if not image_audit.allow_send(path, QQ_AGENT_ID,
-                                      job.target, job.target_id):
+                                      job.target, job.target_id,
+                                      private_chain=_audit_private_chain(
+                                          job.target, job.target_id)):
             log.info("NAI 生图被审核拦下，未发回 %s %s",
                      job.target, job.target_id)
             return
@@ -1369,6 +1371,22 @@ def _caption(tag, path, skill, image_out, seed=None):
     return " · ".join(bits)
 
 
+def _audit_private_chain(target, target_id):
+    """worker 侧取该用户私有渠道链（2026-10-05）。取不到 / 非私聊 → None。
+
+    生图是**后台线程**里跑的，拿不到 SessionRunner 那一层算好的 private_chain；
+    这里按 (target, target_id) 现查一次。失败一律 None——审核退回公共识图，
+    绝不因为查渠道失败就把图堵死。
+    """
+    if target != "private" or target_id in (None, ""):
+        return None
+    try:
+        from app import agents as agent_store
+        return agent_store.user_llm_channel(QQ_AGENT_ID, target_id) or None
+    except Exception:
+        return None
+
+
 def _send_image(target, target_id, filename, tag="", skill="", seed=None):
     """发回原会话。先过 image_out 甩掉 PNG 里的工作流元数据，编码格式看管理页开关。
 
@@ -1387,7 +1405,9 @@ def _send_image(target, target_id, filename, tag="", skill="", seed=None):
     from app.agents import image_send_format
     fmt = image_send_format(QQ_AGENT_ID, target, target_id)
     path = image_out.prepare_for_send(filename, fmt)
-    if not image_audit.allow_send(path, QQ_AGENT_ID, target, target_id):
+    if not image_audit.allow_send(path, QQ_AGENT_ID, target, target_id,
+                                  private_chain=_audit_private_chain(
+                                      target, target_id)):
         return False
     qq_api.send_image(target, target_id, path,
                       caption=_caption(tag, path, skill, image_out, seed))

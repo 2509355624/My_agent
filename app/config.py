@@ -205,6 +205,96 @@ def provider_vision(provider=None, model=None):
     return bool(cfg.get("vision"))
 
 
+# ─── 用户私有渠道预设（2026-10-05）─────────────────────
+#
+# 背景：用户想让**某个私聊用户拿自己的 API Key 来玩**——他填自己的 key，
+# 我们这边给配一条降级链（渠道 1 用完 → 渠道 2 → …），他的对话/识图都走
+# 他自己的账本，不烧公共额度。
+#
+# 管理页给一个「平台」下拉，选中后自动带出 base_url 与默认模型名，用户
+# 只需再填自己的 api_key（可选改模型名）。这里就是那份**平台档案**。
+#
+# 字段：
+#   label    下拉里显示的名字
+#   base_url OpenAI 兼容端点（会自动拼 /chat/completions）
+#   model    默认模型名（用户可覆盖）
+#   vision   该平台默认模型能不能直接读图（False → 走识图预处理）
+#   hint     给用户填 key 时的一句提示（去哪拿 key）
+#
+# **不是 PROVIDERS 的替代品**：PROVIDERS 是「本机自己用的家底」（key 在
+# .env），这里是「用户自带 key 的落脚点」，两者互不影响。用户私有渠道的
+# key 存在 settings.json（不在 .env，也不是 git 会碰的地方）。
+USER_CHANNEL_PRESETS = {
+    # 用户截图里那个 Token Plan（api.scnet.cn）。控制台写「专用地址
+    # /api/aim/v1」是错的，真正能用的是 /api/llm/v1（同 SCNET_BASE_URL）。
+    "scnet": {
+        "label": "SCNet 超算互联网",
+        "base_url": SCNET_BASE_URL,
+        "model": "DeepSeek-V4.1-Flash-Event",
+        "vision": False,
+        "hint": "控制台 → 套餐 → API Key（sk-…）",
+    },
+    "deepseek": {
+        "label": "DeepSeek 官方",
+        "base_url": DEEPSEEK_BASE_URL,
+        "model": DEEPSEEK_MODEL,
+        "vision": True,
+        "hint": "platform.deepseek.com → API Keys",
+    },
+    "volc": {
+        "label": "火山方舟（豆包/DeepSeek）",
+        "base_url": VOLC_BASE_URL,
+        "model": VOLC_CHAT_MODEL,
+        "vision": False,
+        "hint": "方舟控制台 → API Key（模型填接入点 ep-… 或模型 ID）",
+    },
+    "mimo": {
+        "label": "小米 MiMo",
+        "base_url": MIMO_BASE_URL,
+        "model": MIMO_MODEL,
+        "vision": True,
+        "hint": "小米开放平台 → API Key",
+    },
+    "ollama": {
+        "label": "Ollama 本地（无需 key）",
+        "base_url": OLLAMA_BASE_URL,
+        "model": OLLAMA_MODEL,
+        "vision": False,
+        "hint": "本机地址，不需要 key",
+    },
+    # 兜底档：用户手里是别的 OpenAI 兼容平台时自己填 base_url。
+    "custom": {
+        "label": "自定义（OpenAI 兼容）",
+        "base_url": "",
+        "model": "",
+        "vision": False,
+        "hint": "填 OpenAI 兼容的 base_url（到 /v1 结尾）",
+    },
+}
+
+# 「这个用户私有渠道能不能直接读图」——用户手填的渠道带 vision 布尔；
+# 模型名命中视觉关键字也直接放行（跟 provider_vision 同一套兜底规则）。
+def user_channel_vision(channel):
+    """判断一条**用户私有渠道**能不能直接读图。
+
+    channel 是 settings.json 里的一条 dict（见 agents.user_llm_channel）。
+    跟 provider_vision 一样的两级判断：模型名命中 vl/vision/omni/mimo 就当
+    有视觉（覆盖开关），否则看这条渠道自己的 vision 布尔。
+
+    **为什么还要这一层**：用户私有渠道的模型名是他自己填的，写死了
+    vision=False 但实际是个 VL 模型时，会白白多跑一道识图预处理（慢且贵）；
+    写死了 vision=True 但其实是纯文本模型（如 SCNet Flash-Event）时，把
+    base64 塞进去会整条请求挂死——两种错法代价都不对称，所以开关和名字
+    两条线索都用上。
+    """
+    if not isinstance(channel, dict):
+        return False
+    name = str(channel.get("model") or "")
+    if any(h in name.lower() for h in _VISION_MODEL_HINTS):
+        return True
+    return bool(channel.get("vision"))
+
+
 # ─── 图片识别（视觉预处理）───────────────────────────
 # 给没有视觉能力的模型用的：先把图交给这里识别成文字，再让 agent 接着跑。
 # 固定走 DeepSeek 官方——它是目前唯一稳定可用的视觉来源，且单次调用很便宜
