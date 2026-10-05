@@ -413,6 +413,34 @@
             「今日10次生图额度耗尽…」，之后到次日 00:00 对该人**一句话都不回**。
             关掉 = 回到从前（额度只管生图，聊天照常）。</span>
         </div>
+        <div class="hint" style="font-weight:600;margin:12px 0 4px;">用户自带 API（私有渠道链）</div>
+        <div class="hint" style="margin:0 0 8px 2px;">
+          给某个私聊用户配<b>他自己的 API Key</b>：他的对话、识图、审核都优先走
+          他自己的账本，<b>一条用完自动切下一条</b>（降级链），全用完再回落你的公共链。
+          群聊不受影响（群是多人共用的线，不该花某个群友私人的额度）。
+        </div>
+        <div class="sess-foot" style="margin-bottom:6px; flex-wrap:wrap;">
+          <input id="ucUser" placeholder="QQ 号，或搜昵称挑人" style="width:220px;"
+                 spellcheck="false" autocomplete="off">
+          <button class="ghost" id="ucLoad">读取该用户配置</button>
+          <button class="ghost" id="ucPickBtn">从联系人挑</button>
+          <span class="hint" id="ucWho"></span>
+        </div>
+        <div id="ucPickWrap" style="display:none; margin:0 0 8px 0;"></div>
+        <div id="ucEditor" style="display:none;">
+          <div id="ucList" class="wl-list"></div>
+          <div class="sess-foot" style="margin:8px 0;">
+            <button class="ghost" id="ucAdd">+ 加一条渠道</button>
+            <button class="primary" id="ucSave">保存该用户配置</button>
+            <span class="hint" id="ucMsg"></span>
+          </div>
+          <div class="hint" style="margin:0 0 10px 2px;">
+            链是<b>从上到下</b>依次尝试：第 1 条额度用完/报错 → 自动切第 2 条 → …。
+            勾了「可读图」的渠道会直接接手识图；没勾的只做文字对话。
+            保存时若某条没填 key，会<b>沿用该位置原有的 key</b>（改模型名不会弄丢 key）；
+            要删 key 就把整条删掉。留空 = 删掉这个用户的配置。
+          </div>
+        </div>
         <div class="hint" style="font-weight:600;margin:8px 0 4px;">群聊</div>
         <div class="sess-foot" style="margin-bottom: 8px;">
           <label class="hint" for="coolAll">主动发言间隔</label>
@@ -1627,6 +1655,257 @@ function _privMatches(uid, nick, needle) {
   return (String(uid) + ' ' + (nick || '')).toLowerCase().indexOf(needle) >= 0;
 }
 
+// ─── 用户自带 API（私有渠道链，2026-10-05）──────────────
+// 给某个私聊用户配他自己的 key 降级链。数据流：
+//   读：GET  /api/agent/<aid>/user_channel/<qq>  → {channels(脱敏), presets}
+//   写：PUT  同上，body {channels:[{platform,api_key,model,base_url,vision}]}
+// 前端本地维护一个可增删/排序的数组，点保存整链覆盖提交。
+let ucState = { qq: '', channels: [], presets: {}, dirty: false };
+
+function escHtml(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function _ucPresetOptions(sel) {
+  const keys = Object.keys(ucState.presets);
+  return keys.map((k) => {
+    const p = ucState.presets[k];
+    return '<option value="' + escHtml(k) + '"' + (k === sel ? ' selected' : '')
+      + '>' + escHtml(p.label) + '</option>';
+  }).join('');
+}
+
+function _ucRenderList() {
+  const box = $('ucList');
+  box.textContent = '';
+  if (!ucState.channels.length) {
+    const empty = document.createElement('div');
+    empty.className = 'hint';
+    empty.textContent = '还没有渠道。点下面「+ 加一条渠道」，选平台、填 key、'
+      + '填模型名（选平台后会自动带出默认模型）。';
+    box.appendChild(empty);
+    return;
+  }
+  ucState.channels.forEach((ch, i) => {
+    const row = document.createElement('div');
+    row.className = 'wl-item';
+    row.style.flexWrap = 'wrap';
+    row.style.gap = '6px';
+
+    // 序号 + 平台下拉
+    const ord = document.createElement('span');
+    ord.className = 'num';
+    ord.style.minWidth = '22px';
+    ord.textContent = '#' + (i + 1);
+    row.appendChild(ord);
+
+    const sel = document.createElement('select');
+    sel.className = 'ghost';
+    sel.style.minWidth = '150px';
+    sel.innerHTML = _ucPresetOptions(ch.platform);
+    sel.addEventListener('change', () => {
+      const p = ucState.presets[sel.value] || {};
+      ch.platform = sel.value;
+      // 换平台时带出默认模型与 vision（用户仍可改）；base_url 由后端按预设补。
+      if (p.model && !ch._modelTouched) ch.model = p.model;
+      ch.vision = !!p.vision;
+      ch.base_url = p.base_url || '';
+      _ucRenderList();
+    });
+    row.appendChild(sel);
+
+    // KEY（脱敏回显：留空 = 沿用原 key）
+    const keyInp = document.createElement('input');
+    keyInp.placeholder = ch.has_key
+      ? ('key: ' + (ch.key_masked || '已配置') + '（留空=不改）') : 'API Key';
+    keyInp.style.width = '200px';
+    keyInp.spellcheck = false;
+    keyInp.autocomplete = 'off';
+    keyInp.type = 'password';
+    keyInp.value = '';
+    keyInp.addEventListener('input', () => {
+      ch.api_key = keyInp.value;
+      if (keyInp.value) ch.has_key = true;
+    });
+    row.appendChild(keyInp);
+
+    // 模型名
+    const modelInp = document.createElement('input');
+    modelInp.placeholder = '模型名';
+    modelInp.style.width = '190px';
+    modelInp.spellcheck = false;
+    modelInp.autocomplete = 'off';
+    modelInp.value = ch.model || '';
+    modelInp.addEventListener('input', () => {
+      ch.model = modelInp.value;
+      ch._modelTouched = true;
+    });
+    row.appendChild(modelInp);
+
+    // 自定义平台：base_url 手填
+    if (ch.platform === 'custom') {
+      const baseInp = document.createElement('input');
+      baseInp.placeholder = 'base_url（https://…/v1）';
+      baseInp.style.width = '230px';
+      baseInp.spellcheck = false;
+      baseInp.autocomplete = 'off';
+      baseInp.value = ch.base_url || '';
+      baseInp.addEventListener('input', () => { ch.base_url = baseInp.value; });
+      row.appendChild(baseInp);
+    }
+
+    // 可读图开关
+    const visLbl = document.createElement('label');
+    visLbl.className = 'hint';
+    visLbl.style.whiteSpace = 'nowrap';
+    const visBox = document.createElement('input');
+    visBox.type = 'checkbox';
+    visBox.checked = !!ch.vision;
+    visBox.addEventListener('change', () => { ch.vision = visBox.checked; });
+    visLbl.appendChild(visBox);
+    visLbl.appendChild(document.createTextNode(' 可读图'));
+    row.appendChild(visLbl);
+
+    // 上移 / 下移 / 删
+    const up = document.createElement('button');
+    up.className = 'ghost'; up.textContent = '↑'; up.title = '上移（优先级更高）';
+    up.disabled = i === 0;
+    up.addEventListener('click', () => {
+      const t = ucState.channels;
+      [t[i - 1], t[i]] = [t[i], t[i - 1]];
+      _ucRenderList();
+    });
+    row.appendChild(up);
+    const dn = document.createElement('button');
+    dn.className = 'ghost'; dn.textContent = '↓'; dn.title = '下移';
+    dn.disabled = i === ucState.channels.length - 1;
+    dn.addEventListener('click', () => {
+      const t = ucState.channels;
+      [t[i + 1], t[i]] = [t[i], t[i + 1]];
+      _ucRenderList();
+    });
+    row.appendChild(dn);
+    const del = document.createElement('button');
+    del.className = 'ghost'; del.textContent = '删';
+    del.addEventListener('click', () => {
+      ucState.channels.splice(i, 1);
+      _ucRenderList();
+    });
+    row.appendChild(del);
+
+    box.appendChild(row);
+  });
+}
+
+async function ucLoad(qq) {
+  qq = String(qq || '').trim().replace(/[^0-9]/g, '');
+  if (!qq) { $('ucMsg').textContent = '先填一个 QQ 号'; return; }
+  try {
+    const d = await api('/api/agent/' + encodeURIComponent(cur)
+      + '/user_channel/' + encodeURIComponent(qq));
+    ucState.qq = qq;
+    ucState.presets = d.presets || {};
+    ucState.channels = (d.channels || []).map((c) => ({
+      platform: c.platform, api_key: '', model: c.model,
+      base_url: c.base_url, vision: c.vision, has_key: c.has_key,
+      key_masked: c.key_masked, _modelTouched: true,
+    }));
+    $('ucEditor').style.display = 'block';
+    const known = _privKnownMap();
+    $('ucWho').textContent = known[qq] ? ('当前：' + known[qq] + '（' + qq + '）')
+      : ('当前：' + qq);
+    $('ucMsg').textContent = ucState.channels.length
+      ? ('已配 ' + ucState.channels.length + ' 条渠道') : '这个用户还没配过（会走公共链）';
+    _ucRenderList();
+  } catch (e) {
+    $('ucMsg').textContent = '读取失败：' + e.message;
+  }
+}
+
+async function ucSave() {
+  if (!ucState.qq) { $('ucMsg').textContent = '先读取一个用户'; return; }
+  const payload = {
+    channels: ucState.channels.map((c) => ({
+      platform: c.platform, api_key: c.api_key || '', model: c.model || '',
+      base_url: c.base_url || '', vision: !!c.vision,
+    })),
+  };
+  try {
+    const d = await api('/api/agent/' + encodeURIComponent(cur)
+      + '/user_channel/' + encodeURIComponent(ucState.qq), {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    ucState.channels = (d.channels || []).map((c) => ({
+      platform: c.platform, api_key: '', model: c.model,
+      base_url: c.base_url, vision: c.vision, has_key: c.has_key,
+      key_masked: c.key_masked, _modelTouched: true,
+    }));
+    _ucRenderList();
+    $('ucMsg').textContent = ucState.channels.length
+      ? ('已保存 ' + ucState.channels.length + ' 条渠道，热生效') : '已清空该用户配置';
+  } catch (e) {
+    $('ucMsg').textContent = '保存失败：' + e.message;
+  }
+}
+
+function toggleUcPicker() {
+  const wrap = $('ucPickWrap');
+  if (wrap.style.display === 'none') {
+    wrap.style.display = 'block';
+    if (!$('ucPickList')) {
+      wrap.innerHTML = ''
+        + '<div class="hint" style="margin-bottom:4px;">从已知联系人里挑一个，'
+        + '点一下把他填进上面的 QQ 号框。</div>'
+        + '<input id="ucPickFilter" placeholder="搜昵称或号…" style="width:220px;" '
+        + 'spellcheck="false" autocomplete="off">'
+        + '<div class="wl-pick" id="ucPickList"></div>';
+      $('ucPickFilter').addEventListener('input', renderUcPicker);
+    }
+    renderUcPicker();
+  } else {
+    wrap.style.display = 'none';
+  }
+}
+
+function renderUcPicker() {
+  const known = _privKnownMap();
+  const ids = Object.keys(known).sort((a, b) =>
+    (known[a] || '').localeCompare(known[b] || ''));
+  const seen = new Set(ids);
+  sessions.forEach((s) => {
+    if (s.kind !== 'private') return;
+    const id = String(s.target_id || '');
+    if (id && !seen.has(id)) { seen.add(id); ids.push(id); }
+  });
+  const needle = String($('ucPickFilter').value || '').trim().toLowerCase();
+  const shown = ids.filter((u) => _privMatches(u, known[u], needle));
+  const box = $('ucPickList');
+  box.textContent = '';
+  if (!ids.length) {
+    box.textContent = '拿不到任何私聊号（协议端可能没连上）。直接填号也行。';
+    return;
+  }
+  if (!shown.length) { box.textContent = '没有匹配的联系人。'; return; }
+  shown.forEach((uid) => {
+    const it = document.createElement('div');
+    it.className = 'wl-pick-item';
+    const nm = document.createElement('span');
+    nm.textContent = (known[uid] || '（未知昵称）') + ' ';
+    const num = document.createElement('span');
+    num.className = 'num'; num.textContent = uid;
+    it.appendChild(nm); it.appendChild(num);
+    it.addEventListener('click', () => {
+      $('ucUser').value = uid;
+      $('ucPickWrap').style.display = 'none';
+      ucLoad(uid);
+    });
+    box.appendChild(it);
+  });
+}
+
 function renderWhitelist() {
   const box = $('privWl');
   box.textContent = '';
@@ -2301,6 +2580,22 @@ $('privQuotaOn').addEventListener('click', togglePrivateQuota);
 $('privQuotaSave').addEventListener('click', savePrivateQuotaLimit);
 $('privQuotaAdd').addEventListener('click', () => quotaWlEdit('add'));
 $('privQuotaHardstop').addEventListener('click', togglePrivateHardstop);
+$('ucLoad').addEventListener('click', () => ucLoad($('ucUser').value));
+$('ucPickBtn').addEventListener('click', toggleUcPicker);
+$('ucAdd').addEventListener('click', () => {
+  const first = Object.keys(ucState.presets)[0] || 'scnet';
+  const p = ucState.presets[first] || {};
+  ucState.channels.push({
+    platform: first, api_key: '', model: p.model || '',
+    base_url: p.base_url || '', vision: !!p.vision,
+    has_key: false, key_masked: '', _modelTouched: false,
+  });
+  _ucRenderList();
+});
+$('ucSave').addEventListener('click', ucSave);
+$('ucUser').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') ucLoad($('ucUser').value);
+});
 $('groupMuteOn').addEventListener('click', toggleGroupMute);
 $('groupMuteSave').addEventListener('click', saveGroupMute);
 $('privUser').addEventListener('keydown', (e) => {

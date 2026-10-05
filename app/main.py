@@ -25,7 +25,7 @@ from app.config import (AGENT_PORT, WEB_DIR, COMFYUI_URL, MODEL, DOCUMENTS_DIR,
                         ADMIN_ALLOW_REMOTE, CONTEXT_BUDGET, IMAGE_AUDIT_PROMPT_MAX,
                         QQ_PRIVATE_ENABLE, QQ_WHITELIST_USERS,
                         VISION_PROMPT_MAX, VISION_PROVIDER, VISION_MODEL,
-                        provider_vision)
+                        provider_vision, USER_CHANNEL_PRESETS)
 from app.skills import list_skills, load_skill
 from app import model_catalog
 from app.agent_prompt import build_stable_prompt, sync_session_system
@@ -790,7 +790,19 @@ def get_agent_sessions(agent_id):
                     "interject_chance":
                         agent_store.interject_chance(aid, ""),
                     "interject_min_gap":
-                        agent_store.interject_min_gap(aid, "")})
+                        agent_store.interject_min_gap(aid, ""),
+                    # 用户私有 LLM 渠道（2026-10-05）：每用户自带 key 的降级链。
+                    # **key 已脱敏**（key_masked），响应里绝不含明文 key。
+                    "user_llm_channels": {
+                        uid: [agent_store.user_channel_summary(c) for c in chain]
+                        for uid, chain in
+                        agent_store.user_llm_channels(aid).items()},
+                    # 平台预设档案：管理页「平台」下拉 + 自动带出 base_url/默认模型。
+                    "user_channel_presets": {
+                        k: {"label": v["label"], "base_url": v["base_url"],
+                            "model": v["model"], "vision": v["vision"],
+                            "hint": v["hint"]}
+                        for k, v in USER_CHANNEL_PRESETS.items()}})
 
 
 @app.route("/api/agent/<agent_id>/image_gen", methods=["PUT"])
@@ -1440,6 +1452,102 @@ def set_agent_private_image_quota_override(agent_id, qq_id):
     return jsonify({"ok": True, "agent": aid, "qq": qq, "cleared": cleared,
                     "override": None if cleared else ov.get(qq),
                     "quota": agent_store.private_image_quota_info(aid, qq)})
+
+
+# ─── 用户私有 LLM 渠道（2026-10-05）─────────────────────
+#
+# 用户需求：某个私聊用户可以拿**自己的 API Key** 来玩，管理页手动给他配一条
+# 降级链（渠道 1 用完 → 渠道 2 → …），他的对话/识图/审核都走他自己的账本。
+#
+# 两个接口：
+#   GET  .../user_channel/<qq_id>  —— 读该用户的链（key 脱敏）+ 平台预设
+#   PUT  .../user_channel/<qq_id>  —— 整链覆盖写（body {"channels": [...]}）；
+#                                    传空数组 = 删掉这个用户的配置
+#
+# **为什么是整链覆盖而不是逐项增删**：链的顺序即优先级，增删改排序揉成一次
+# 提交最不容易出错（前端本地拖动排序、点保存一次写盘）；逐项 REST 反而要处理
+# 「插入到第几位」这种状态同步，容易和前端显示不一致。
+
+
+@app.route("/api/agent/<agent_id>/user_channel/<qq_id>", methods=["GET"])
+def get_agent_user_channel(agent_id, qq_id):
+    """读某个用户的私有渠道链（key 已脱敏）。"""
+    if not _admin_allowed():
+        return jsonify({"error": "管理接口默认只允许本机访问，"
+                                 "如需远程改 .env 的 ADMIN_ALLOW_REMOTE"}), 403
+    aid, err = _agent_or_400(agent_id)
+    if err:
+        return err
+    qq = str(qq_id or "").strip()
+    chain = agent_store.user_llm_channel(aid, qq)
+    return jsonify({
+        "ok": True, "agent": aid, "qq": qq,
+        "channels": [agent_store.user_channel_summary(c) for c in chain],
+        "presets": {k: {"label": v["label"], "base_url": v["base_url"],
+                        "model": v["model"], "vision": v["vision"],
+                        "hint": v["hint"]}
+                    for k, v in USER_CHANNEL_PRESETS.items()},
+    })
+
+
+@app.route("/api/agent/<agent_id>/user_channel/<qq_id>", methods=["PUT"])
+def set_agent_user_channel(agent_id, qq_id):
+    """整链覆盖写某个用户的私有渠道链。热生效。
+
+    body: {"channels": [{"platform": "scnet", "api_key": "sk-…",
+                         "model": "…", "base_url": "…", "vision": false}, ...]}
+
+    **key 可选**：管理页回显的是脱敏 key，管理员只想改模型名/调顺序时会原样
+    提交一个空 api_key。这种情况下**沿用磁盘上已有的那把 key**（按位置对齐），
+    避免「改个模型名把 key 弄丢」。要真删 key 就把整条渠道删掉。
+
+    传空数组 = 删掉该用户的配置（回落公共链）。
+    """
+    if not _admin_allowed():
+        return jsonify({"error": "管理接口默认只允许本机访问，"
+                                 "如需远程改 .env 的 ADMIN_ALLOW_REMOTE"}), 403
+    aid, err = _agent_or_400(agent_id)
+    if err:
+        return err
+    qq = str(qq_id or "").strip()
+    if not qq.isdigit():
+        return jsonify({"error": "QQ 号需要是纯数字"}), 400
+    body = request.get_json(silent=True) or {}
+    raw = body.get("channels")
+    if not isinstance(raw, list):
+        return jsonify({"error": "需要 channels 数组"}), 400
+    if len(raw) > 8:
+        return jsonify({"error": "一个用户最多配 8 条渠道"}), 400
+
+    existing = agent_store.user_llm_channel(aid, qq)
+    clean = []
+    for i, item in enumerate(raw):
+        # key 空缺时按位置沿用旧 key（见上面 docstring）
+        if isinstance(item, dict) and not (item.get("api_key") or "").strip():
+            if i < len(existing):
+                item = dict(item)
+                item["api_key"] = existing[i].get("api_key") or ""
+        ch, msg = agent_store.normalize_channel(item)
+        if ch is None:
+            return jsonify({"error": "第 %d 条：%s" % (i + 1, msg)}), 400
+        clean.append(ch)
+
+    settings = agent_store.load_settings(aid)
+    all_ch = settings.get("user_llm_channels")
+    all_ch = dict(all_ch) if isinstance(all_ch, dict) else {}
+    if clean:
+        all_ch[qq] = clean
+    else:
+        all_ch.pop(qq, None)
+    if all_ch:
+        settings["user_llm_channels"] = all_ch
+    else:
+        settings.pop("user_llm_channels", None)
+    if not agent_store.save_settings(aid, settings):
+        return jsonify({"error": "写入 settings.json 失败"}), 500
+    return jsonify({"ok": True, "agent": aid, "qq": qq,
+                    "channels": [agent_store.user_channel_summary(c)
+                                 for c in clean]})
 
 
 @app.route("/api/agent/<agent_id>/private_whitelist", methods=["PUT"])
