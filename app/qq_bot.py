@@ -40,8 +40,9 @@ try:
 except ImportError:                    # 非 Windows 平台退化为不做检查
     msvcrt = None
 
-from app import (image_jobs, image_out, interject, logsetup, longterm, notify,
-                 qq_api, qq_status, recent, stickers, usage)
+from app import (agents as agent_store, image_jobs, image_out, interject,
+                 logsetup, longterm, notify, qq_api, qq_status, recent,
+                 usage)
 from app.agent import run_agent_stream, tail_tokens
 from app.agent_prompt import build_stable_prompt
 from app.config import (
@@ -178,33 +179,31 @@ def _session_env_note(session_key):
     # private（以及其它未知情况按私聊处理，最保守）
     who = ("对方 QQ %s（昵称 %s）" % (target_id, name)) if name else ("对方 QQ %s" % target_id)
     return ("【当前环境】你正和%s进行**私聊**（一对一，没有群友在旁边）。"
-            "私聊里你可以给这个人单独存记忆、存生图预设（memory_*/preset_* 工具），"
+            "私聊里你可以给这个人单独存长期记忆（memory_* 工具），"
             "这些只属于他一个人——别当成群聊，也绝不要把 A 的东西用在 B 身上。"
             % who)
 
 
 def _stable_blocks(session_key):
-    """会钉进系统头的「稳定参考块」：表情包清单 + 长期记忆（群聊才有）。
+    """会钉进系统头的「稳定参考块」：长期记忆（私聊 / 群聊都注入）。
 
-    这两块的内容在会话内基本不变（表情包库存已满、不再收藏；长期记忆一天
-    也就写几次），所以放进系统头 = 历史之前 = 前缀缓存里，只付一次钱。
-    它们原先挂在 extra_context（消息数组末尾、每轮都变）里，等于每轮全价
-    重付——2026-09-29 实测这两块占尾巴 ~1160 tokens。
+    2026-10-06 私有化改造时这里曾下线表情包清单；2026-10-08 回退恢复后，
+    清单改走 `_run_turn` 里的 extra_context 通道（每轮现取现用、出流即弃），
+    **不再钉系统头**——库有 50 张、900+ 字，钉进系统头等于把前缀缓存撑大，
+    而表情包是「想发才发」的锦上添花，不值得长期占位。
+    长期记忆维持「钉在历史之前」的做法——内容一天也就写几次，放系统头 =
+    前缀缓存里只付一次钱；两种会话都注入（用户明确要求「长期规范每轮注入」）。
 
     ⚠️ 必须逐字节稳定：每次调用输出不一样的话，系统头会每轮重写，反而把
-    整段前缀缓存打没。改动前先确认确定性（catalog 按索引行号、记忆按时间序）。
+    整段前缀缓存打没。改动前先确认确定性（记忆按时间序输出）。
     """
     parts = []
-    menu = stickers.catalog(QQ_AGENT_ID)
-    if menu:
-        parts.append(menu)
-    if session_key.startswith("group_"):
-        mem = longterm.format_memories(QQ_AGENT_ID,
-                                       session_key.split("_", 1)[1],
-                                       QQ_MEMORY_INJECT_LIMIT,
-                                       QQ_MEMORY_INJECT_MAX_CHARS)
-        if mem:
-            parts.append(mem)
+    mem = longterm.format_memories(QQ_AGENT_ID,
+                                   session_key.split("_", 1)[1],
+                                   QQ_MEMORY_INJECT_LIMIT,
+                                   QQ_MEMORY_INJECT_MAX_CHARS)
+    if mem:
+        parts.append(mem)
     return "\n\n".join(parts)
 
 
@@ -892,18 +891,6 @@ class SessionRunner:
 
     def _run_turn(self, batch):
         """在 worker 线程里跑一轮（run_agent_stream 是同步生成器）。"""
-        # 表情包收藏：群图趁链接活着赶紧落盘，跟「这轮回不回」无关——
-        # 接话被拒的轮次里出现的图也照收。下载是阻塞 IO，好在已经在
-        # worker 线程上。失败只记日志，别让它碰倒整轮对话。
-        if self.target == "group":
-            try:
-                stickers.collect(QQ_AGENT_ID,
-                                 [(u, it.get("sender") or "")
-                                  for it in batch
-                                  for u in (it.get("images") or [])])
-            except Exception:
-                log.exception("表情包收藏出错 %s", self.session_key)
-
         # 整批都是「没点名机器人」的消息时，先让判断模型决定要不要开口。只要
         # 混进一条 @ 或命中触发词的，就照常回，不必问。
         voluntary = all(it.get("tentative") for it in batch)
@@ -946,6 +933,9 @@ class SessionRunner:
             for u in (it.get("images") or []):
                 image_urls.append(u)
                 image_owners.append(who)
+        # 本条消息**自己带**的图有几张（不含引用里的）。后面「提取提示词」靠它
+        # 判断这轮是「顺手引了张图来问词」还是「真的要处理一张图」——见下文。
+        own_image_count = len(image_urls)
 
         # 引用/转发的正文不在这条消息里，得回头问协议端。放在这里而不是
         # _dispatch 里，是因为那时还没判定「这条要不要回」——否则群里每来
@@ -967,14 +957,6 @@ class SessionRunner:
         image_urls = quote_images + image_urls
         image_owners = [""] * len(quote_images) + image_owners
 
-        # 点收来源：本轮见过的图（消息本体的 + 引用块里的）记进「最近图片」
-        # 缓冲，模型调 collect_sticker 时按「最近第几张」取链。引用里的图
-        # 只走识图、不进自动收藏，这条缓冲是它唯一的落点。
-        for _u, _w in zip(image_urls, image_owners):
-            try:
-                stickers.note_image((self.target, self.target_id), _u, _w)
-            except Exception:
-                pass
         if quote_blocks:
             text = "\n\n".join(quote_blocks + ([text] if text else []))
 
@@ -1055,6 +1037,78 @@ class SessionRunner:
         except Exception:
             log.exception("额度状态注入失败 %s", self.session_key)
 
+        # 表情包清单：把整库目录亮给模型，看图挑编号自己发。
+        # 2026-10-06 私有化改造时随表情包一起下线，2026-10-08 回退恢复。
+        # 走 extra_context 这条「每轮现取现用、出流即弃」的通道，不写回
+        # history——库有 50 张，钉进历史等于每轮白背一遍。
+        # 私聊也注入：库是全 agent 共享的，私聊里照样可以甩群里收的表情。
+        try:
+            from app import stickers
+            menu = stickers.catalog(QQ_AGENT_ID)
+            if menu:
+                extra_context = (extra_context + "\n\n" + menu
+                                 if extra_context else menu)
+        except Exception:
+            log.exception("表情包清单注入失败 %s", self.session_key)
+
+        # 「我用了多少 token / 私人余额还剩多少」——命中关键词**直答**，
+        # 不走大模型（2026-10-05 用户要求）。理由：这类问题模型常乱答（把生图
+        # 额度、渠道额度、命中率混着编），且每天可能问很多遍，直答既准确又省
+        # 一次调用。只在私聊生效（群聊是多人线，归不到某个人）。
+        # 放在这里 = 图片/引用都已解析完、extra_context 也已拼好，正好是
+        # 「马上要调模型」的前一刻；命中就直接回、return，不落任何会话历史
+        # （账单问答没往对话里塞的价值，还省 token）。
+        if self.target == "private" and not image_urls and text \
+                and len(batch) == 1:
+            try:
+                from app import usage_query
+                if usage_query.looks_like_usage_query(text):
+                    reply_text, _ok = usage_query.build_reply(
+                        run_agent, self.target_id)
+                    if reply_text:
+                        try:
+                            qq_api.send_private(self.target_id, reply_text)
+                        except Exception:
+                            log.exception("发用量直答失败 %s", self.session_key)
+                        log.info("↩ %s 命中用量关键词，直答（绕过模型）：%r",
+                                 self.session_key, text[:30])
+                        return
+            except Exception:
+                # 直答挂了就照常走模型，绝不能让这条捷径把整轮对话带崩
+                log.exception("用量关键词直答失败 %s", self.session_key)
+
+        # 「提取提示词」——命中关键词**直答**，把那张图当初真正跑的提示词
+        # 原文直接发出去，**完全不经过模型**（2026-10-07 用户要求）。
+        # 理由同上面的用量直答：模型转述时会改写/加戏，直答给的是账本原文，
+        # 一个字不差，还省一次调用。只在私聊生效。
+        # ⚠️ 必须排在用量直答**之后但仍在调模型之前**；两者关键词不重叠
+        # （「提示词/词条/prompt」vs「token/额度/余额」），不会互相抢。
+        #
+        # 判「这轮不是图片任务」用的是 **own_image_count**（本条消息自己带的图），
+        # 而不是 image_urls —— 用户最常见的用法恰恰是**引用那张图**再打「提取
+        # 提示词」，而引用里的图会被并进 image_urls（见上面 quote_images 那段）。
+        # 若拿 image_urls 挡，最自然的用法反而被拦掉。自己带图（真的要图生图、
+        # 或让模型看图）时才算图片任务，照常走模型。
+        if (self.target == "private" and not own_image_count and text
+                and len(batch) == 1):
+            try:
+                from app import prompt_query
+                if prompt_query.looks_like_prompt_query(text):
+                    # 引用的正文在上面已经并进 text 了（见 quote_blocks 那段），
+                    # 所以编号常在 text 里直接能找到，不用再单独传引用。
+                    reply_text, _ok = prompt_query.build_reply(
+                        run_agent, self.target, self.target_id, text)
+                    if reply_text:
+                        try:
+                            qq_api.send_private(self.target_id, reply_text)
+                        except Exception:
+                            log.exception("发提示词直答失败 %s", self.session_key)
+                        log.info("↩ %s 命中提示词关键词，直答（绕过模型）：%r",
+                                 self.session_key, text[:30])
+                        return
+            except Exception:
+                log.exception("提示词关键词直答失败 %s", self.session_key)
+
         # 工具层靠线程本地变量知道「此刻在为哪个会话服务」，
         # send_qq_message 不带参数时就发回这里。引用图一并带上：图生图只认
         # 「对方引用的那张」，而模型在群里看不见图片地址、只报得出「第几张」，
@@ -1115,11 +1169,11 @@ class SessionRunner:
         # 同一轮的多段正文用换行分隔——空串直接拼会把「图在路上了」和
         # 「你要的图来了」黏成一行，群里看着像说错了话。
         reply = "\n".join(p for p in reply_parts if p.strip())
-        self._deliver(sent_by_tool, reply, images)
+        self._deliver(sent_by_tool, reply, images, private_chain=private_chain)
         # 渠道额度/降级通知（2026-10-05）：私有渠道用尽切换时告知用户一句。
         # 放在 _deliver 之后——先让正常回复出去，通知再补一句，避免通知把
         # 正文挤到后面看起来像答非所问。只在私聊发（群聊没有私有渠道）。
-        self._notify_channel_events()
+        self._notify_channel_events(private_chain)
 
     def _notify_channel_events(self, private_chain=None):
         """把本轮 llm 层记下的「渠道耗尽/回落公共」事件发给用户（私聊）。
@@ -1165,7 +1219,7 @@ class SessionRunner:
             if not _note_private_send_failure(self.target, self.target_id, exc):
                 log.warning("发渠道耗尽通知失败 %s：%s", self.target_id, exc)
 
-    def _deliver(self, sent_by_tool, reply, images):
+    def _deliver(self, sent_by_tool, reply, images, private_chain=None):
         """把结果发回 QQ。图片过一遍 image_out（甩掉工作流元数据），格式看管理页开关。"""
         from app.agents import image_send_format
         send_text = (qq_api.send_group if self.target == "group"
@@ -1297,6 +1351,21 @@ class QQBot:
         # 放在记缓存之前会把「自己说过的话」从上下文里挖掉，所以放它后面。
         if self_id and user_id == self_id:
             return
+
+        # ── 群聊「硬禁言」（2026-10-05 用户需求）──
+        # 管理员手动禁言的群，AI **一句都不说**：@ 它不回、命中关键词不回、
+        # 也不主动接话。放在 _should_reply 之前 = 连「主动接话」的入队机会都
+        # 没有；放在最靠前 = 最省——不调模型、不发消息、不落历史。
+        # 与「违规累计禁言」不同：后者是自动触发的限时禁言，期间被 @ 还会回
+        # 一句解封时间；这里是彻底的静默。
+        if target == "group":
+            try:
+                if agent_store.group_silent(QQ_AGENT_ID, target_id):
+                    log.debug("群 %s 被硬禁言，整条忽略", target_id)
+                    return
+            except Exception:
+                # 判定挂了不能把群聊带崩，按「不禁言」处理（放行）
+                log.exception("硬禁言判定失败 %s", target_id)
 
         ok, reason = _should_reply(ev, target, target_id, text, at_me,
                                    bool(image_urls), bool(quotes))

@@ -349,5 +349,64 @@ class DeleteTest(_SeedMixin, unittest.TestCase):
         fetch.assert_called_once()      # 没有被墓碑的 URL 拦在下载前
 
 
+class CatalogInjectionTest(_SeedMixin, unittest.TestCase):
+    """清单必须真的进到模型的 extra_context 里。
+
+    2026-10-08 教训：瘦身时把工具注册和**清单注入**分两处一起摘了，恢复时
+    只加工具白名单不够——模型看不到 [表情包库]，send_sticker 就没有编号可报，
+    等于工具是死的。这条测试专门钉住「清单进上下文」这一步，防止再被静默摘掉。
+
+    库是空的时候必须**一点不注入**：否则每轮白搭一句「[表情包库]」，还
+    徒增每轮 miss。
+    """
+
+    def _run(self, target="private", target_id="546587874",
+             text="在吗", seed=None):
+        from app import qq_bot
+        if seed is not None:
+            self._seed(seed)
+        else:
+            self._setup_tmp()
+        seen = {}
+
+        def fake_stream(user_input, history, **kw):
+            seen["extra"] = kw.get("extra_context")
+            return iter([])
+
+        runner = qq_bot.SessionRunner(
+            mock.Mock(), "%s_%s" % (target, target_id), target, target_id)
+        with mock.patch.object(qq_bot, "run_agent_stream", fake_stream), \
+             mock.patch.object(qq_bot, "load_history",
+                               lambda *a, **kw: [{"role": "system",
+                                                  "content": "s"}]), \
+             mock.patch.object(qq_bot, "_sync_session_head",
+                               lambda *a, **kw: False), \
+             mock.patch.object(qq_bot, "save_history", lambda *a, **kw: True), \
+             mock.patch.object(qq_bot.qq_api, "bind_context",
+                               lambda *a, **kw: None), \
+             mock.patch.object(qq_bot.qq_api, "clear_context", lambda: None), \
+             mock.patch.object(runner, "_deliver", lambda *a, **kw: None):
+            runner._run_turn([{"text": text, "sender": "546587874"}])
+        return seen.get("extra") or ""
+
+    def test_private_chat_gets_the_sticker_menu(self):
+        """私聊也要注入——库是全 agent 共享的，私聊照样能甩群图。"""
+        extra = self._run(seed=[{"md5": "1", "file": "a.png", "desc": "某某",
+                                 "tags": ["开心"], "url": "http://x/a.png"}])
+        self.assertIn("[表情包库]", extra)
+        self.assertIn("send_sticker", extra)
+
+    def test_group_chat_gets_the_sticker_menu(self):
+        extra = self._run(target="group", target_id="9",
+                          seed=[{"md5": "1", "file": "a.png", "desc": "某某",
+                                 "tags": ["开心"], "url": "http://x/a.png"}])
+        self.assertIn("[表情包库]", extra)
+
+    def test_empty_library_injects_nothing(self):
+        """空库不注入——否则每轮白搭一句「[表情包库] （空）」。"""
+        extra = self._run()
+        self.assertNotIn("[表情包库]", extra)
+
+
 if __name__ == "__main__":
     unittest.main()
