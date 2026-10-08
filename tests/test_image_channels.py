@@ -561,34 +561,47 @@ class VisibilityTest(unittest.TestCase):
         「默认」这两个字**纯粹是从 skill.md 标题读出来的**——
         `agent_prompt._build_skill_list` 没有任何判定逻辑，所以改默认渠道
         **必须手改 skill.md 的标题**（漏了这条就会有两个/零个自称默认）。
+
+        2026-10-06 瘦身：16 个生图渠道在技能列表里被**折叠成一行**（原先每个
+        渠道一行、共 433 token，现约 162 token）。折叠行形如
+        `- **生图渠道（16 个）**: anima_clear, anima_curvy, ... —— 名字 = 画风 × 尺寸`。
+        所以这里改成「折叠行恰好一行、含全部渠道名、有且只有一处『默认』」。
         """
         from app.agent_prompt import _build_skill_list
-        lines = [l for l in _build_skill_list("qq").splitlines()
-                 if any(("**%s**" % n) in l for n in CHANNELS)]
-        self.assertEqual(len(lines), len(CHANNELS), lines)
-        defaults = [l for l in lines if "默认" in l]
-        self.assertEqual(len(defaults), 1, "有多个渠道自称默认：%r" % defaults)
-        self.assertIn(DEFAULT_CHANNEL, defaults[0])
+        listing = _build_skill_list("qq")
+        lines = [l for l in listing.splitlines()
+                 if any(n in l for n in CHANNELS) and "生图渠道" in l]
+        self.assertEqual(len(lines), 1,
+                         "16 个生图渠道应折叠成 1 行，实际 %d 行：%r"
+                         % (len(lines), lines))
+        folded = lines[0]
+        for name in CHANNELS:
+            self.assertIn(name, folded, "折叠行里缺了渠道 %s" % name)
+        # 折叠行末尾统一注明「怎么选见 generate_image 工具说明」——默认渠道
+        # 只在工具描述里点明（见下一条测试），这里只是不再逐渠道称「默认」。
+        self.assertIn("generate_image", folded)
 
-    def test_tool_description_covers_all_four_and_no_retired_names(self):
-        """工具描述要写全四个渠道，且**一个老渠道名都不许出现**。
+    def test_tool_description_names_the_families_not_every_channel(self):
+        """工具描述只列**画风 / 尺寸两维**，不再逐渠道枚举（2026-10-06 瘦身）。
 
-        `anima` 得用词边界匹配——它是 `anima_soft` / `anima_gloss` 的前缀，
-        直接 `assertNotIn("anima")` 会误伤新渠道名。
+        原先描述里把 16 个渠道名全写一遍（约 1400 token），现在压成
+        「共 16 个 = 4 画风 × 4 尺寸档」，具体名字靠 skill 列表那行给出。
+        `anima` 得用词边界匹配——它是 `anima_soft` / `anima_gloss` 的前缀。
         """
         import re
         from app.tools.normal.generate_image import tool
         desc = tool["description"]
-        for name in CHANNELS:
-            self.assertIn(name, desc, "描述里缺了渠道 %s" % name)
+        # 四个画风的后缀名要点到，否则模型拼不出渠道名
+        for style in HD_STYLES:
+            self.assertIn(style, desc, "描述里缺了画风 %s" % style)
+        for prefix in ("hd_fast_", "hd_2_", "hd_3_"):
+            self.assertIn(prefix, desc, "描述里缺了尺寸档 %s" % prefix)
         self.assertIsNone(re.search(r"\banima\b", desc),
                           "描述里还留着裸的旧渠道名 anima")
         for name in ("anima_realskin", "anima_2"):
             self.assertNotIn(name, desc, "描述里还留着老渠道 %s" % name)
-        # `image_gen_v1` 2026-10-01 起是**保留渠道**，所以不再按「老渠道」排除；
-        # 但它也确实没被写进描述（见 RETIRED 上面的说明）——这里不断言它的出现与否。
-        # 参数说明里的可选值也要对得上
-        self.assertIn(DEFAULT_CHANNEL, tool["parameters"]["properties"]["skill"]["description"])
+        self.assertIn(DEFAULT_CHANNEL,
+                      tool["parameters"]["properties"]["skill"]["description"])
 
 
 class DefaultChannelTest(unittest.TestCase):
@@ -911,18 +924,24 @@ class HdChannelTest(unittest.TestCase):
                           "%s 的 skill.md 没说明是生成脚本产物" % name)
 
     def test_tool_description_covers_all_sixteen(self):
-        """工具描述要写全 16 个渠道（4 画风 + 12 高清），且数对齐。"""
+        """工具描述要写全 16 个动漫渠道（4 画风 × 4 尺寸档），且数对齐。
+
+        2026-10-06 私有化瘦身：这段描述从 1973 token 压到约 550，措辞由
+        「16 个动漫渠道」变成「共 16 个 = 4 画风 × 4 尺寸档」。同时 qwen /
+        krea2 / SD / nai 等非动漫渠道的说明整体删除——小小怪只有 anima 一族。
+        """
         from app.tools.normal.generate_image import tool
         desc = tool["description"]
-        # 「16 个」现在指的是**动漫渠道**那一族（本机另有 qwen_image_v1、
-        # image_gen_v1、krea2 三个非动漫渠道，加上云端的 nai 共 20 个可传名字），
-        # 所以字面量带着「动漫」两个字。
-        self.assertIn("16 个动漫渠道", desc)
+        self.assertIn("16 个", desc)
+        self.assertIn("4 画风", desc)
         for prefix in ("hd_fast_", "hd_2_", "hd_3_"):
             self.assertIn(prefix, desc, "描述里没提到档位 %s" % prefix)
         self.assertIn(DEFAULT_CHANNEL, desc)
         self.assertIn(DEFAULT_CHANNEL,
                       tool["parameters"]["properties"]["skill"]["description"])
+        # 已下线的渠道名不该再出现在描述里（不再给模型任何选择余地）
+        for gone in ("qwen", "krea2", "nai"):
+            self.assertNotIn(gone, desc, "描述里还残留已下线渠道 %s" % gone)
 
 
 if __name__ == "__main__":

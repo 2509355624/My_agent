@@ -256,12 +256,14 @@ class LoadWorkflowTest(unittest.TestCase):
 
 
 class I2IWorkflowShapeTest(unittest.TestCase):
-    """`workflow_i2i.json` 的骨架形状——**两种机制分开验**。
+    """`workflow_i2i.json` 的骨架形状。
 
-    动漫那 12 份由 `_make_i2i_workflows.py` 从同目录的文生图骨架生成，
-    **很容易漏跑一个渠道**——漏了那个渠道垫图会当场报「没有图生图工作流」。
-    qwen 那份是**手写**的（机制不同，脚本刻意不生成它）。这里逐份验结构，
+    12 份由 `_make_i2i_workflows.py` 从同目录的文生图骨架生成，**很容易漏跑
+    一个渠道**——漏了那个渠道垫图会当场报「没有图生图工作流」。这里逐份验结构，
     不认任何具体节点编号（每个渠道的 id 都不一样）。
+
+    2026-10-06 私有化：qwen 的编辑式改图整体下线，本机图生图只剩「重绘」一种
+    机制（`LoadImage → VAEEncode → KSampler(denoise 0.6)`）。
 
     只读文件，不碰网络。
     """
@@ -271,14 +273,15 @@ class I2IWorkflowShapeTest(unittest.TestCase):
         self.assertIsNotNone(wf, "%s 缺 workflow_i2i.json" % skill)
         return wf
 
-    def test_the_whitelist_is_twelve_redraw_plus_qwen(self):
-        """白名单 = 12 个重绘档 + qwen 一个编辑档，一个不多一个不少。"""
+    def test_the_whitelist_is_exactly_the_twelve_redraw_tiers(self):
+        """白名单 = 12 个重绘档，一个不多一个不少（qwen 已下线）。"""
         self.assertEqual(len(gi._I2I_ANIMA_SKILLS), 12)
-        self.assertEqual(gi._I2I_SKILLS, gi._I2I_ANIMA_SKILLS + ("qwen_image_v1",))
+        self.assertEqual(gi._I2I_SKILLS, gi._I2I_ANIMA_SKILLS)
         for skill in ("anima_clear", "anima_curvy", "hd_fast_clear",
-                      "hd_2_curvy", "qwen_image_v1"):
+                      "hd_2_curvy"):
             self.assertIn(skill, gi._I2I_SKILLS)
-        for skill in ("hd_3_clear", "hd_3_curvy", "krea2", "image_gen_v1"):
+        for skill in ("hd_3_clear", "hd_3_curvy", "krea2", "image_gen_v1",
+                      "qwen_image_v1"):
             self.assertNotIn(skill, gi._I2I_SKILLS)
 
     def test_all_twelve_have_the_i2i_shape(self):
@@ -318,34 +321,6 @@ class I2IWorkflowShapeTest(unittest.TestCase):
                           and n["inputs"].get("latent_image") == [enc, 0]]
                 self.assertEqual(len(stage1), 1,
                                  "没有唯一的一段 KSampler 吃 VAEEncode 的 latent")
-
-    def test_qwen_edit_skeleton_is_a_different_shape(self):
-        """qwen 的骨架**不是**「LoadImage → VAEEncode」那一套，也不吃 `__DENOISE__`。
-
-        参考图进的是 `TextEncodeQwenImage21`（视觉 token + reference_latents），
-        latent 由那个节点的第三个输出给出——**空** latent。所以 denoise 必须写死
-        1：给 0.6 等于在全零 latent 上半重绘，参考图的位置信息直接被搅乱。
-        骨架里要是留着 `__DENOISE__`，运行时会把重绘档那个 0.6 灌进来。
-        """
-        wf = self._load("qwen_image_v1")
-        kinds = [n["class_type"] for n in wf.values()]
-        self.assertEqual(kinds.count("LoadImage"), 1)
-        self.assertEqual(kinds.count("TextEncodeQwenImage21"), 1)
-        self.assertNotIn("VAEEncode", kinds)
-        self.assertNotIn("EmptyLatentImage", kinds)
-        self.assertNotIn("EmptySD3LatentImage", kinds)
-        self.assertEqual(kinds.count("KSampler"), 1)
-        self.assertNotIn("__DENOISE__", json.dumps(wf))
-        load = [nid for nid, n in wf.items() if n["class_type"] == "LoadImage"][0]
-        self.assertEqual(wf[load]["inputs"]["image"], "__SOURCE_IMAGE__")
-        enc = [nid for nid, n in wf.items()
-               if n["class_type"] == "TextEncodeQwenImage21"][0]
-        self.assertEqual(wf[enc]["inputs"]["images.image_1"], [load, 0])
-        ks = [n for n in wf.values() if n["class_type"] == "KSampler"][0]["inputs"]
-        self.assertEqual(ks["latent_image"], [enc, 2])
-        self.assertEqual(ks["positive"], [enc, 0])
-        self.assertEqual(ks["negative"], [enc, 1])
-        self.assertEqual(ks["denoise"], 1)
 
     def test_hd_3_has_no_i2i_workflow_at_all(self):
         """三档不给图生图：白名单排除了它，连骨架都不该存在（免得两处各说各话）。"""
@@ -554,113 +529,6 @@ class I2IFlowTest(_I2IRunner, unittest.TestCase):
         out, wf = self._run(prompt="x", source_image="")
         self.assertIn("[已提交]", out)
         self.assertIn("EmptyLatentImage", self._kinds(wf))
-
-
-class QwenEditFlowTest(_I2IRunner, unittest.TestCase):
-    """qwen 的图生图 = **编辑**：源图当参考图进文本编码节点，不是进 latent。
-
-    跟上面那 12 档最要命的区别是 **denoise 必须是 1**：KSampler 吃的是
-    `TextEncodeQwenImage21` 吐出来的**空** latent（形状照第一张参考图），参考图
-    的位置信息全在 conditioning 里。运行时要是把重绘档那个 0.6 灌进去，就等于在
-    一张全零 latent 上做半重绘——构图直接乱掉，改图变成凭空重画。
-    """
-
-    def _edit(self, **kw):
-        p1, p2, p3 = self._feed()
-        with p1, p2, p3:
-            return self._run(prompt="change her coat to red, keep everything "
-                                     "else exactly the same",
-                             skill="qwen_image_v1", source_image="1", **kw)
-
-    def test_edit_channel_is_open(self):
-        """白名单里有它：传 source_image 不再被拒，回执也说清了垫的是哪张。"""
-        out, wf = self._edit()
-        self.assertIn("[已提交]", out)
-        self.assertIn("垫的是引用的那张图", out)
-        kinds = self._kinds(wf)
-        self.assertIn("LoadImage", kinds)
-        self.assertIn("TextEncodeQwenImage21", kinds)
-        # 重绘那条链一格都没掺进来
-        self.assertNotIn("VAEEncode", kinds)
-        self.assertNotIn("EmptySD3LatentImage", kinds)
-
-    def test_the_instruction_reaches_the_edit_encoder(self):
-        """指令进的是 `TextEncodeQwenImage21.prompt`——写错地方等于没下指令。"""
-        _, wf = self._edit()
-        enc = self._one(wf, "TextEncodeQwenImage21")
-        self.assertIn("change her coat to red",
-                      wf[enc]["inputs"]["prompt"])
-
-    def test_the_reference_enters_through_the_encoder(self):
-        """源图文件名填进 LoadImage，且 LoadImage 接到编码节点的 images.image_1。"""
-        _, wf = self._edit()
-        load = self._one(wf, "LoadImage")
-        self.assertEqual(wf[load]["inputs"]["image"], "i2isrc_x.png")
-        enc = self._one(wf, "TextEncodeQwenImage21")
-        self.assertEqual(wf[enc]["inputs"]["images.image_1"], [load, 0])
-
-    def test_denoise_stays_one(self):
-        """denoise 定死 1，模型传什么都不改——它一调就以为「调低 = 只微调」。"""
-        for kw in ({}, {"denoise": 0.2}, {"denoise": 0.9}):
-            with self.subTest(**kw):
-                _, wf = self._edit(**kw)
-                ks = [n for n in wf.values()
-                      if n["class_type"] == "KSampler"][0]
-                self.assertEqual(ks["inputs"]["denoise"], 1)
-
-    def test_no_placeholder_survives_the_submit(self):
-        """占位符一个都不许带着走：`__DENOISE__` 漏在骨架里会被灌进 0.6。"""
-        _, wf = self._edit()
-        self.assertNotIn("__", json.dumps(wf, ensure_ascii=False))
-
-    def test_seed_is_still_honoured(self):
-        """种子在本渠道照样有效（对方点名要「用这个种子再改一次」）。"""
-        p1, p2, p3 = self._feed()
-        with p1, p2, p3:
-            out, wf = self._run(prompt="x", skill="qwen_image_v1",
-                                source_image="1", seed=12345)
-        self.assertIn("[已提交]", out)
-        ks = [n for n in wf.values() if n["class_type"] == "KSampler"][0]
-        self.assertEqual(ks["inputs"]["seed"], 12345)
-
-    def test_source_fits_the_default_side_not_a_canvas(self):
-        """源图按 `comfy_src.MAX_SIDE` 归一化：本渠道的骨架没有 EmptyLatentImage，
-        读不出画布长边，落回默认值——出图尺寸由骨架里 `resolution` 那个面积档决定。
-        """
-        seen = {}
-        p1, p2, p3 = self._feed(seen=seen)
-        with p1, p2, p3:
-            out, _ = self._run(prompt="x", skill="qwen_image_v1",
-                               source_image="1")
-        self.assertIn("[已提交]", out)
-        self.assertEqual(seen["max_side"], comfy_src.MAX_SIDE)
-
-    def test_source_failure_submits_nothing(self):
-        """取不到源图就报错，**绝不退回文生图**——改图失败却凭空画一张，
-        对方看不出那张不是他给的那张。"""
-        with mock.patch.object(comfy_src, "resolve",
-                               side_effect=RuntimeError("这儿没有图")):
-            out, wf = self._run(prompt="x", skill="qwen_image_v1",
-                                source_image="1")
-        self.assertEqual(out, "这儿没有图")
-        self.assertEqual(wf, {})
-
-    def test_refusal_for_other_channels_points_here(self):
-        """不给垫图的档被拒时，话术里要指出「只改一处」走 qwen——
-        不然模型只会把它换成动漫档，出图画风和构图一起跑。"""
-        out, wf = self._run(prompt="x", skill="hd_3_clear", source_image="1")
-        self.assertIn("不支持图生图", out)
-        self.assertIn("qwen_image_v1", out)
-        self.assertEqual(wf, {})
-
-    def test_text2img_on_qwen_is_untouched(self):
-        """不传 source_image 时走原来的文生图骨架，一格图生图逻辑都不掺。"""
-        out, wf = self._run(prompt="a corgi on a beach", skill="qwen_image_v1")
-        self.assertIn("[已提交]", out)
-        kinds = self._kinds(wf)
-        self.assertIn("EmptySD3LatentImage", kinds)
-        self.assertNotIn("LoadImage", kinds)
-        self.assertNotIn("TextEncodeQwenImage21", kinds)
 
 
 class NaiI2ITest(unittest.TestCase):

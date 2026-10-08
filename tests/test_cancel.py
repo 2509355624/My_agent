@@ -297,7 +297,8 @@ class LlmStreamCancelTest(unittest.TestCase):
             posts.append(resp)
             return resp
 
-        with mock.patch.object(llm, "get_effective_config", lambda p, m: eff), \
+        with mock.patch.object(llm, "get_effective_config",
+                               lambda p, m, o=None: eff), \
                 mock.patch.object(llm._session, "post", fake_post):
             got = []
             for _kind, text in llm.call_llm_stream(
@@ -320,7 +321,8 @@ class LlmStreamCancelTest(unittest.TestCase):
                 'data: {"choices":[{"delta":{"content":"B"}}]}',
             ])
 
-        with mock.patch.object(llm, "get_effective_config", lambda p, m: eff), \
+        with mock.patch.object(llm, "get_effective_config",
+                               lambda p, m, o=None: eff), \
                 mock.patch.object(llm._session, "post", fake_post):
             got = [t for _k, t in llm.call_llm_stream(
                 [{"role": "user", "content": "x"}], provider="deepseek")]

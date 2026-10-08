@@ -88,7 +88,17 @@ class PersistenceTest(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "evil")))
 
     def test_concurrent_saves_never_produce_partial_file(self):
-        payloads = [[_msg("user", "msg-%d" % i)] * 50 for i in range(8)]
+        # 每份载荷是 25 轮（25 user + 25 assistant，共 50 条）——**必须**落在
+        # MAX_TURNS_HARD 之内：2026-10-06 起了轮数硬顶，纯 50 条 user 会被算成
+        # 50 轮、落盘时裁到 20 条，这条测试就变成在测裁剪而不是测原子写入了。
+        def payload(i):
+            h = []
+            for j in range(25):
+                h.append(_msg("user", "msg-%d-%d" % (i, j)))
+                h.append(_msg("assistant", "ok-%d-%d" % (i, j)))
+            return h
+
+        payloads = [payload(i) for i in range(8)]
         errors = []
 
         def worker(hist):
@@ -105,7 +115,7 @@ class PersistenceTest(unittest.TestCase):
             t.join()
 
         self.assertEqual(errors, [])
-        # 最终文件必须是完整可解析的 50 行，不能是两次写入交错的结果
+        # 最终文件必须是完整可解析的 50 条，不能是两次写入交错的结果
         self.assertEqual(len(memory.load_history()), 50)
 
 
@@ -542,6 +552,58 @@ class TrimWindowPrivateTest(unittest.TestCase):
         self._trim(h, summarize)          # 第二次：冷却挡不住，重试成功
         self.assertEqual(summarize.call_count, 2)
         self.assertIn("compact_summary", [m.get("tool_name") for m in h])
+
+
+class TurnCapTest(unittest.TestCase):
+    """轮数硬顶（2026-10-06 私有化）：token 到不了预算也要按时裁轮数。
+
+    用户口径「上下文历史只给最近 30 轮」：私聊短消息多，token 涨得慢但轮数
+    堆得快，光靠预算闸挡不住——模型还在复述三十轮前的话。上限 30、超顶一次
+    裁到 20，留 10 轮滞回缓冲避免每轮都裁（裁一次碎一次前缀缓存）。
+    """
+
+    def setUp(self):
+        p = mock.patch.object(memory, "CONTEXT_BUDGET", 1_000_000)
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(memory, "_LAST_COMPACT_TOKENS", {})
+        p.start()
+        self.addCleanup(p.stop)
+
+    @staticmethod
+    def _turns(n):
+        """n 轮、每轮极短——token 远低于预算，只有轮数闸会触发。"""
+        h = [_msg("system", "sys")]
+        for i in range(n):
+            h.append(_msg("user", "问 %d" % i))
+            h.append(_msg("assistant", "答 %d" % i))
+        return h
+
+    def test_under_cap_untouched(self):
+        h = self._turns(memory.MAX_TURNS_HARD)
+        out = memory.trim_window(h, agent_id="qq", session_key="private_123")
+        self.assertIs(out, h)
+        self.assertEqual(len(out), memory.MAX_TURNS_HARD * 2 + 1)
+
+    def test_over_cap_trimmed_to_keep(self):
+        h = self._turns(memory.MAX_TURNS_HARD + 12)   # 42 轮 > 30
+        out = memory.trim_window(h, agent_id="qq", session_key="private_123")
+        self.assertEqual(len(out), memory.KEEP_TURNS * 2 + 1)   # 20 轮 + system
+        self.assertEqual(out[0]["content"], "sys")
+        # 留下的是**最近**的 20 轮：最后一条必须是最后一轮的答案
+        self.assertEqual(out[-1]["content"], "答 41")
+
+    def test_turn_cap_applies_to_private_and_group(self):
+        for key in ("private_123", "group_9"):
+            h = self._turns(memory.MAX_TURNS_HARD + 12)
+            out = memory.trim_window(h, agent_id="qq", session_key=key)
+            self.assertEqual(len(out), memory.KEEP_TURNS * 2 + 1, key)
+
+    def test_explicit_max_turns_zero_skips_everything(self):
+        h = self._turns(memory.MAX_TURNS_HARD + 12)
+        out = memory.trim_window(h, agent_id="qq", session_key="private_123",
+                                 max_turns=0)
+        self.assertIs(out, h)
 
 
 if __name__ == "__main__":

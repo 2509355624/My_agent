@@ -53,6 +53,14 @@ register_tool(**_web_search_tool)
 from app.tools.normal.load_skill import tool as _load_skill_tool
 register_tool(**_load_skill_tool)
 
+# 标签检索工具：只有装了 anima-tags 这个 skill 才注册（它要读 skill 目录下的
+# data/tags.tsv）。没装的机器上注册了也是空转，干脆不暴露给模型。
+from app.config import SKILLS_DIR as _SKILLS_DIR
+import os as _os
+if _os.path.isdir(_os.path.join(_SKILLS_DIR, "anima-tags")):
+    from app.tools.normal.search_tags import tool as _search_tags_tool
+    register_tool(**_search_tags_tool)
+
 # 生图工具可选：没有 ComfyUI 的机器用 ENABLE_IMAGE_GEN=false 关掉
 from app.config import ENABLE_IMAGE_GEN
 if ENABLE_IMAGE_GEN:
@@ -71,6 +79,11 @@ from app.config import QQ_ENABLE
 if QQ_ENABLE:
     from app.tools.normal.send_qq_message import tool as _send_qq_tool
     register_tool(**_send_qq_tool)
+
+    # 表情包三件套：只在 QQ 接入时注册（表情包库目录、最近图片缓冲都是 QQ 侧
+    # 的东西，别的入口注册了也是空转）。2026-10-08 随「回退大砍一刀」加回——
+    # 实现一直在（app/tools/normal/{send,delete,collect}_sticker.py），
+    # 只是当初瘦身时把注册和工具白名单一起摘了。
     from app.tools.normal.send_sticker import tool as _send_sticker_tool
     register_tool(**_send_sticker_tool)
     from app.tools.normal.delete_sticker import tool as _delete_sticker_tool

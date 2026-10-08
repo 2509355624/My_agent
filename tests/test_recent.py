@@ -364,27 +364,28 @@ class RunTurnContextTest(_TmpAgentsMixin, unittest.TestCase):
         with open(os.path.join(sdir, "a.png"), "wb") as g:
             g.write(b"x")
 
-    def test_sticker_menu_lives_in_stable_head_not_tail(self):
-        # 表情包清单 2026-09-29 从 extra_context 搬进了系统头（前缀缓存）。
-        # 它的内容在会话内不变，留在每轮都变的尾巴里 = 每轮全价重付。
+    def test_sticker_menu_no_longer_in_stable_head(self):
+        """表情包功能 2026-10-06 整体下线：稳定块里不再有表情包清单。"""
         self._write_sticker()
-        # 系统头里有它——群聊、私聊都有（库是全 agent 共享的）
         for key in ("group_9", "private_1"):
             blocks = qq_bot._stable_blocks(key)
-            self.assertIn("[表情包库]", blocks, key)
-            self.assertIn("猫瘫在桌上打滚", blocks, key)
-        # 尾巴里不再有它：extra_context 只剩真的每轮在变的东西
-        recent.remember("qq", "9", "李四", "刚才在聊吃饭")
-        seen = self._run()
-        self.assertIn("刚才在聊吃饭", seen["extra"])
-        self.assertNotIn("[表情包库]", seen["extra"])
+            self.assertNotIn("[表情包库]", blocks, key)
+            self.assertNotIn("猫瘫在桌上打滚", blocks, key)
 
-    def test_longterm_memory_lives_in_stable_head_for_groups_only(self):
-        # 长期记忆同样搬进了系统头；私聊不注入（那是群里的记忆）
+    def test_longterm_memory_lives_in_stable_head_for_both_session_types(self):
+        """长期记忆钉在系统头（前缀缓存）。
+
+        2026-10-06 私有化改造：原先只在群聊注入——私聊用户自己的长期规范反而
+        拿不到。用户明确要求「长期规范每轮注入」，现改为两种会话都注入。
+        """
         longterm._append("qq", "9", {"s": "上次聊到在改识图超时"})
         self.assertIn("上次聊到在改识图超时", qq_bot._stable_blocks("group_9"))
-        self.assertNotIn("上次聊到在改识图超时",
-                         qq_bot._stable_blocks("private_1"))
+        longterm._append("qq", "1", {"s": "这个用户偏好简短回复"})
+        self.assertIn("这个用户偏好简短回复",
+                      qq_bot._stable_blocks("private_1"))
+        # 记忆按会话线隔离：A 的规范不能漏到 B 的稳定块里
+        self.assertNotIn("这个用户偏好简短回复",
+                         qq_bot._stable_blocks("group_9"))
 
     def test_stable_blocks_are_byte_stable(self):
         # 系统头每次重算必须逐字节一样——不一样的话头会每轮重写，

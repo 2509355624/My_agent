@@ -54,14 +54,8 @@ class _StateIsolationMixin:
                               return_value=0)
         p.start()
         self.addCleanup(p.stop)
-        # _run_turn 开头会做表情包收藏（网络下载）——一律挡掉；
-        # 清单注入同理，别让它读真实库存
-        p = mock.patch.object(qq_bot.stickers, "collect", return_value=0)
-        p.start()
-        self.addCleanup(p.stop)
-        p = mock.patch.object(qq_bot.stickers, "catalog", return_value="")
-        p.start()
-        self.addCleanup(p.stop)
+        # 2026-10-06：表情包功能已下线，_run_turn 不再收藏图片 / 注入表情包清单，
+        # 原先那两条 stickers mock 随之删除。
 
     @staticmethod
     def _clear():

@@ -697,8 +697,6 @@ class RunTurnQuoteTest(unittest.TestCase):
              mock.patch.object(qq_bot, "_ensure_system_prompt",
                                lambda *a: None), \
              mock.patch.object(qq_bot, "save_history", lambda *a, **k: None), \
-             mock.patch.object(qq_bot.stickers, "collect", return_value=0), \
-             mock.patch.object(qq_bot.stickers, "catalog", return_value=""), \
              mock.patch.object(qq_api, "get_message", get_message):
             runner._run_turn(batch)
         return seen.get("text")
@@ -725,45 +723,6 @@ class RunTurnQuoteTest(unittest.TestCase):
               "quotes": [{"kind": "reply", "id": "999"}]}],
             boom)
         self.assertEqual(text, "[引用的消息无法读取]\n\n这句怎么回")
-
-
-class StickerCollectTest(unittest.TestCase):
-    """群聊每轮开头要收藏图片（跟回不回无关）；私聊不收。"""
-
-    def _run(self, target, target_id, batch):
-        runner = qq_bot.SessionRunner(None, "%s_%s" % (target, target_id),
-                                      target, target_id)
-        with mock.patch.object(qq_bot, "run_agent_stream",
-                               lambda *a, **k: iter(())), \
-             mock.patch.object(qq_bot, "load_history", lambda *a, **k: []), \
-             mock.patch.object(qq_bot, "_ensure_system_prompt",
-                               lambda *a: None), \
-             mock.patch.object(qq_bot, "save_history", lambda *a, **k: None), \
-             mock.patch.object(qq_bot.stickers, "collect",
-                               return_value=0) as collect, \
-             mock.patch.object(qq_bot.stickers, "catalog", return_value=""):
-            runner._run_turn(batch)
-        return collect
-
-    def test_group_turn_collects_images_with_sender(self):
-        collect = self._run("group", "9", [
-            {"text": "看图", "sender": "被子教", "images": ["http://x/1.jpg"],
-             "quotes": [], "tentative": True},
-        ])
-        collect.assert_called_once_with(
-            qq_bot.QQ_AGENT_ID, [("http://x/1.jpg", "被子教")])
-
-    def test_group_turn_without_images_still_calls_collect(self):
-        collect = self._run("group", "9",
-                            [{"text": "纯文字", "sender": "甲",
-                              "images": [], "quotes": []}])
-        collect.assert_called_once_with(qq_bot.QQ_AGENT_ID, [])
-
-    def test_private_turn_does_not_collect(self):
-        collect = self._run("private", "1",
-                            [{"text": "你好", "sender": "李四",
-                              "images": ["http://x/1.jpg"], "quotes": []}])
-        collect.assert_not_called()
 
 
 class DispatchQuoteTest(unittest.TestCase):
@@ -1265,15 +1224,13 @@ class TurnReplyDedupTest(unittest.TestCase):
             return iter(events)
 
         runner = qq_bot.SessionRunner(None, "group_9", "group", "9")
-        runner._deliver = lambda sent_by_tool, reply, images: sent.update(
+        runner._deliver = lambda sent_by_tool, reply, images, **kw: sent.update(
             reply=reply)
         with mock.patch.object(qq_bot, "run_agent_stream", fake_stream), \
              mock.patch.object(qq_bot, "load_history", lambda *a, **k: []), \
              mock.patch.object(qq_bot, "_ensure_system_prompt",
                                lambda *a: None), \
-             mock.patch.object(qq_bot, "save_history", lambda *a, **k: None), \
-             mock.patch.object(qq_bot.stickers, "collect", return_value=0), \
-             mock.patch.object(qq_bot.stickers, "catalog", return_value=""):
+             mock.patch.object(qq_bot, "save_history", lambda *a, **k: None):
             runner._run_turn(list(self._BATCH))
         return sent.get("reply")
 

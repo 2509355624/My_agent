@@ -2081,19 +2081,18 @@ class QqWhitelistTest(unittest.TestCase):
     —— 09-27 已经吃过一次（光靠白名单挡不住模型传参，所以停用还得有代码闸，
     见 DisabledChannelTest）。
 
-    ⚠️ 2026-10-01 起 `DISABLED_IMAGE_SKILLS` 已清空，所以这里测的**不再是
-    「停用渠道」**，而是「QQ 本身提不提供哪些渠道」。同日用户拍板把
-    `image_gen_v1`（SD）与 `krea2` 也放给 QQ——它们以前只在 `agents/draw` 里。
-    现在 QQ 侧的隐藏项只剩**已归档的老渠道**和**画图助手专用 / 未上线**的那些。
+    2026-10-06 私有化：小小怪**只有 anima 一族 16 个渠道**。qwen / krea2 /
+    image_gen_v1（SD）/ nai 的说明与白名单项全部下线——工具描述也从 1973
+    token 压到约 550 token，不再给模型任何跨族选择。
     """
 
-    # QQ 提供的：16 个动漫渠道（4 画风 × 4 尺寸档）+ qwen + SD + krea2
+    # QQ 提供的：16 个动漫渠道（4 画风 × 4 尺寸档）
     VISIBLE = tuple("%s_%s" % (tier, style)
                     for tier in ("anima", "hd_fast", "hd_2", "hd_3")
-                    for style in ("clear", "soft", "gloss", "curvy")) + (
-                        "qwen_image_v1", "image_gen_v1", "krea2")
-    # QQ 不提供的：已归档的老名字 + draw 专用 / 还没上线的渠道
+                    for style in ("clear", "soft", "gloss", "curvy"))
+    # QQ 不提供的：已归档的老名字 + 别的族（本次下线）+ draw 专用 / 未上线
     HIDDEN = ("anima", "anima_2", "anima_realskin",
+              "qwen_image_v1", "krea2", "image_gen_v1",
               "image_gen_v1_hires", "nsfw_pose_gen", "pose_library")
 
     def test_qq_whitelist_matches_the_offered_channels(self):
@@ -2104,24 +2103,29 @@ class QqWhitelistTest(unittest.TestCase):
             self.assertFalse(agents.allows_skill("qq", name), name)
 
     def test_qq_skill_list_only_advertises_the_offered_channels(self):
+        """技能列表里 16 个渠道折叠成一行，老渠道名一个都不许出现。"""
         from app.agent_prompt import _build_skill_list
         block = _build_skill_list("qq")
         for name in self.VISIBLE:
-            self.assertIn("**" + name + "**", block, name)
+            self.assertIn(name, block, name)
         for name in self.HIDDEN:
             self.assertNotIn("**" + name + "**", block, name)
+            self.assertNotIn(name + ",", block, name)
+            self.assertNotIn(name + "\n", block, name)
 
-    def test_description_no_longer_calls_krea2_disabled(self):
-        """krea2 解封后，描述里不能再写「已停用 / 不要传」这种话——
-        它现在是**备选渠道**，只在用户点名时才用。"""
+    def test_description_only_mentions_the_anima_family(self):
+        """描述里不能再出现别的族的渠道名——模型看得到就有可能会传。"""
+        import re
         from app.tools.normal.generate_image import tool
         desc = tool["description"]
         self.assertNotIn("已停用", desc)
-        self.assertNotIn("不要传 skill=krea2", desc)
-        self.assertIn("krea2", desc)
-        # qwen 依旧可用，尺寸也还写着
-        self.assertIn("qwen_image_v1", desc)
-        self.assertIn("832×1216", desc)
+        for gone in ("qwen", "krea2", "nai"):
+            self.assertIsNone(re.search(r"\b%s\b" % gone, desc),
+                              "描述里还残留已下线渠道 %s" % gone)
+        # anima 家族的两维命名与默认渠道必须还在
+        self.assertIn("anima_clear", desc)
+        for prefix in ("anima_", "hd_fast_", "hd_2_", "hd_3_"):
+            self.assertIn(prefix, desc, "描述里缺了档位 %s" % prefix)
 
 
 class CleanStartTest(_Base):
@@ -2315,8 +2319,9 @@ class NaiRoutingTest(unittest.TestCase):
         # 改 description 容易把隐式字符串拼接弄成 tuple（见模块注释）。
         # 2026-09-30：`description_overrides` 删了（角色底模机制下线），
         # 两端共用同一份 description，所以这里只验它本身。
+        # 2026-10-06：nai 从描述里下线（小小怪只有 anima 一族），改验默认渠道。
         self.assertIsInstance(generate_image.tool["description"], str)
-        self.assertIn("nai", generate_image.tool["description"])
+        self.assertIn("anima_clear", generate_image.tool["description"])
 
 
 class RecentOutcomesTest(_Base):

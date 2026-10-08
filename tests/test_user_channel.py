@@ -155,6 +155,29 @@ class NormalizeChannelTest(unittest.TestCase):
             {"platform": "scnet", "api_key": "sk-short", "model": "m"})
         self.assertEqual(s["key_masked"], "已配置")
 
+    def test_summary_tolerates_non_dict(self):
+        """非 dict 项不能让回显炸掉（2026-10-06 实测踩到过 str）。
+
+        脏数据出现在 settings.json 里时，GET /api/agent/<id> 会遍历整张
+        表逐条做 summary；旧实现在 str 上直接 AttributeError → 整个管理页
+        500。现在要求：不抛、给出 broken 标记、且**不泄漏**原值全貌。
+        """
+        for bad in ("scnet", 42, None, ["a"]):
+            s = agents.user_channel_summary(bad)   # 不应抛异常
+            self.assertIsInstance(s, dict)
+            self.assertTrue(s["broken"])
+            self.assertFalse(s["has_key"])
+            self.assertIsNone(s["token_limit"])
+        # dict（哪怕是缺字段的空壳）**不**算损坏——只要求不抛、合法回显
+        for weak in ({"platform": "scnet"}, {}):
+            s = agents.user_channel_summary(weak)
+            self.assertNotIn("broken", s)
+            self.assertFalse(s["has_key"])
+        # 正常 dict 不带 broken 标记
+        ok = agents.user_channel_summary(
+            {"platform": "scnet", "api_key": "k", "model": "m"})
+        self.assertNotIn("broken", ok)
+
 
 class StorageTest(_TempAgents):
     def test_read_empty(self):
@@ -383,9 +406,25 @@ import app.channel_quota as channel_quota
 
 
 class _TempQuota(unittest.TestCase):
-    """把渠道用量账本拨到内存干净态（模块级全局，测试间不能互串）。"""
+    """把渠道用量账本拨到内存干净态（模块级全局，测试间不能互串）。
+
+    ⚠️ **必须把落盘路径也拨到临时目录**（2026-10-07 事故）：
+    原来只调 `reset_all()`，而它会 `_flush_locked(force=True)`
+    **把 `{}` 写进真实账本 `BASE_DIR/channel_used.json`**。
+    后果：跑一次测试就把生产账本清空 —— 这次就是这么把用户刚灌好的
+    四个渠道用量抹掉的（用户第二次被清账）。测试绝不能碰真实数据。
+    """
 
     def setUp(self):
+        import tempfile
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        store = os.path.join(self._td.name, "channel_used.json")
+        self._patch_store = mock.patch.object(
+            channel_quota, "_store_path", return_value=store)
+        self._patch_store.start()
+        self.addCleanup(self._patch_store.stop)
+        # 路径已拨走后，这里的 reset_all 只作用于临时文件
         channel_quota.reset_all()
         self.addCleanup(channel_quota.reset_all)
         llm.reset_chain_state()
@@ -411,6 +450,62 @@ class ChannelQuotaTest(_TempQuota):
         channel_quota.add_usage("scnet", "m", "sk-abcdef", 100)
         channel_quota.add_usage("scnet", "m", "sk-abcdef", 250)
         self.assertEqual(channel_quota.get_used("scnet", "m", "sk-abcdef"), 350)
+
+    def test_reset_all_leaves_backup(self):
+        """清空账本前必须自动留快照（2026-10-07 的事故保险）。
+
+        背景：账本是不可再生的——SCNet 只认 key 记账、不开放用量查询接口
+        （实测 /dashboard/billing/usage 等一律 401「用户未登录」），所以
+        一旦清空就再也补不回来。这里锁住「破坏性操作必留快照」这个不变量。
+        """
+        import os
+        import tempfile
+        from unittest import mock as _mock
+
+        with tempfile.TemporaryDirectory() as td:
+            store = os.path.join(td, "channel_used.json")
+            with _mock.patch.object(channel_quota, "_store_path",
+                                    return_value=store):
+                channel_quota.add_usage("scnet", "m", "sk-abcdef", 1234567)
+                with channel_quota._lock:
+                    channel_quota._flush_locked(force=True)
+                channel_quota.reset_all()
+                bdir = os.path.join(td, "usage_backup")
+                self.assertTrue(os.path.isdir(bdir), "应生成备份目录")
+                names = os.listdir(bdir)
+                self.assertTrue(names, "应至少有 1 份快照")
+                snap = json.load(open(os.path.join(bdir, names[0]),
+                                     encoding="utf-8"))
+                self.assertEqual(snap.get("scnet|m|abcdef"), 1234567)
+
+    def test_backup_includes_disk_even_when_memory_empty(self):
+        """快照取「内存 ∪ 磁盘」的并集：即使内存是空的（测试忘了 patch 路径
+        时最危险的那种情形），磁盘上那份账也必须进快照——否则 reset_all
+        一执行，磁盘上更全的账就被 `{}` 覆盖、且没有任何副本。
+
+        这是 2026-10-07 事故的第二道防线：第一道是测试自己 patch 路径，
+        第二道（这里）是即使漏了 patch，数据也还在 usage_backup/ 里。
+        """
+        import os
+        import tempfile
+        from unittest import mock as _mock
+
+        with tempfile.TemporaryDirectory() as td:
+            store = os.path.join(td, "channel_used.json")
+            with open(store, "w", encoding="utf-8") as f:
+                json.dump({"scnet|m|zzzzzz": 999}, f)
+            # 让内存为空（模拟「进程刚起、还没读过磁盘」）
+            with _mock.patch.object(channel_quota, "_store_path",
+                                    return_value=store), \
+                 _mock.patch.object(channel_quota, "_loaded", True), \
+                 _mock.patch.object(channel_quota, "_used", {}):
+                channel_quota.reset_all()
+                bdir = os.path.join(td, "usage_backup")
+                names = os.listdir(bdir)
+                self.assertTrue(names, "内存为空时也必须备份磁盘那份")
+                snap = json.load(open(os.path.join(bdir, names[0]),
+                                     encoding="utf-8"))
+                self.assertEqual(snap.get("scnet|m|zzzzzz"), 999)
 
     def test_different_keys_are_separate(self):
         channel_quota.add_usage("scnet", "m", "sk-aaaaaa", 100)
