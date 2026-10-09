@@ -40,6 +40,9 @@ _FLUSH_INTERVAL = 10.0
 # 防止反复去请求同一个已耗尽的额度池拿报错。
 EXHAUST_TTL = float(os.getenv("CHANNEL_EXHAUST_TTL", "3600"))
 
+# 破坏性写盘前自动快照的保留份数（见 _backup_locked）。
+_BACKUP_KEEP = 20
+
 _lock = threading.Lock()
 # {(platform, model, key_tail): 已用 token 数}
 _used = {}
@@ -144,22 +147,89 @@ def is_exhausted(platform, model, api_key, limit):
     return get_used(platform, model, api_key) >= int(limit)
 
 
+def _backup_locked(reason):
+    """在**破坏性写盘前**留一份带时间戳的快照，返回备份路径（失败返回 None）。
+
+    2026-10-07 事故：账本被一次误操作清空且**无任何历史**——gitignore 里、
+    没有 .tmp 残留、不在回收站，数据永久丢失。额度账本是**不可再生**的
+    （服务端只给 key 记账、不开放查询接口，见下），丢了就再也补不回来。
+
+    **为什么放这里而不是靠调用方自觉**：这个模块的 data-loss 面只有
+    `reset` / `reset_all` / 手工灌数三处，与其指望每个调用方记得备份，
+    不如把备份做进「写盘」这个唯一出口的前置条件里。
+
+    **快照取的是「内存 ∪ 磁盘」的并集**，不只是内存：
+    正常路径下两者一致；但如果内存是从别处灌进来的（测试忘了 patch 路径、
+    或被 _load_locked 读进来了旧账），光看内存会把磁盘上那份更全的账漏掉。
+    各键取较大值——额度是只增的，较大者恒为「至少已用这么多」，宁多不少。
+
+    只在**并集非空**时备份（空账本没什么可丢，且避免启动期刷一堆空文件）。
+    保留最近 _BACKUP_KEEP 份，老的自动清掉——不做无限增长。
+    """
+    merged = dict(_used)
+    try:
+        with open(_store_path(), encoding="utf-8") as f:
+            disk = json.load(f)
+        if isinstance(disk, dict):
+            for k, v in disk.items():
+                try:
+                    n = int(v or 0)
+                except (TypeError, ValueError):
+                    continue
+                if n > merged.get(k, 0):
+                    merged[k] = n
+    except (OSError, ValueError):
+        pass
+    if not merged:
+        return None
+    try:
+        path = _store_path()
+        d = os.path.join(os.path.dirname(path), "usage_backup")
+        os.makedirs(d, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        dst = os.path.join(d, "channel_used-%s-%s.json" % (stamp, reason))
+        with open(dst, "w", encoding="utf-8") as f:
+            json.dump(merged, f, ensure_ascii=False, indent=1)
+        # 只留最近 N 份
+        olds = sorted(x for x in os.listdir(d)
+                      if x.startswith("channel_used-") and x.endswith(".json"))
+        for x in olds[:-_BACKUP_KEEP] if len(olds) > _BACKUP_KEEP else []:
+            try:
+                os.remove(os.path.join(d, x))
+            except OSError:
+                pass
+        log.info("渠道账本已备份：%s（%d 条）", dst, len(merged))
+        return dst
+    except OSError as e:
+        log.warning("渠道账本备份失败：%s", e)
+        return None
+
+
 def reset(platform, model, api_key):
-    """把一条渠道的用量清零（管理页「重置用量」用；也方便测试）。"""
+    """把一条渠道的用量清零（管理页「重置用量」用；也方便测试）。
+
+    **破坏性**：写盘前自动留快照（见 _backup_locked）。
+    """
     global _dirty
     k = _key(platform, model, api_key)
     with _lock:
         _load_locked()
         if k in _used:
+            _backup_locked("reset")
             _used.pop(k, None)
             _dirty = True
             _flush_locked(force=True)
 
 
 def reset_all():
-    """清空全部账本（测试用）。"""
+    """清空全部账本（测试用）。
+
+    **破坏性**：写盘前自动留快照（见 _backup_locked）。
+    """
     global _dirty
     with _lock:
+        _load_locked()
+        _backup_locked("reset_all")
         _used.clear()
         _dirty = True
         _flush_locked(force=True)

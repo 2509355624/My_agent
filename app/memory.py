@@ -480,6 +480,12 @@ def _agent_budget(agent_id):
 WINDOW_TRIM_HIGH = 1.3
 WINDOW_TRIM_LOW = 0.6
 
+# 轮数硬顶（2026-10-06）：token 预算之外的第二道闸。上限 30 轮，超了就一次
+# 裁到 20 轮。10 轮的余量是滞回缓冲——否则每来一轮又超顶又裁一次，前缀缓存
+# 全碎。用户口径：「上下文历史只给最近 30 轮」。
+MAX_TURNS_HARD = 30
+KEEP_TURNS = 20
+
 
 def trim_window(history, agent_id=None, session_key=None, max_turns=None,
                 budget=None, reserve=0):
@@ -526,14 +532,36 @@ def trim_window(history, agent_id=None, session_key=None, max_turns=None,
     est = (estimate_messages(system_msgs) + estimate_messages(other_msgs)
            + reserve)
 
+    turns = _split_turns(other_msgs)
+
     # 群聊用滞回阈值（高水位才裁），非群会话维持「到预算就交给 trim_history」。
     group_id = _group_id_from_key(session_key)
     is_group = bool(group_id and agent_id)
     high = budget * WINDOW_TRIM_HIGH if is_group else budget
+
+    # 轮数硬顶（2026-10-06 私有化新增）：token 预算管「值多少钱」，轮数管
+    # 「记得多久」。私聊场景里短消息多，token 到不了预算但轮数已经堆到几十轮
+    # ——模型还在复述三十轮前的话，既啰嗦又把前缀撑长。所以加一道与预算并行的
+    # 轮数闸：超过 MAX_TURNS_HARD 就一次裁到 KEEP_TURNS（留一段余量避免每轮
+    # 都裁——同 group 分支的滞回思路）。
+    #
+    # **优先级**：token 闸先判。token 已经到水位时下面那套（滞回 / trim_history）
+    # 本来就会裁得更狠，轮数闸再插一脚只会重复摘要、还多作废一次前缀缓存。
+    # 所以轮数闸只在「token 没超」时才动手——即两者是「谁先到谁生效」的或关系。
+    hard_cap = max_turns if (max_turns and max_turns > 0) else MAX_TURNS_HARD
+    if est < high and hard_cap and len(turns) > hard_cap:
+        if KEEP_TURNS < len(turns):
+            if group_id and agent_id:
+                _digest_turns_async(agent_id, group_id, turns[:-KEEP_TURNS])
+            sliced = list(system_msgs)
+            for turn in turns[-KEEP_TURNS:]:
+                sliced.extend(turn)
+            log.info("[window] 轮数超顶：裁剪历史 %d 轮 → %d 轮（上限 %d）",
+                     len(turns), KEEP_TURNS, hard_cap)
+            return sliced
+
     if est < high:
         return history
-
-    turns = _split_turns(other_msgs)
 
     if is_group:
         # 群聊走**滞回**：到高水位才裁，一次裁到低水位（2026-09-30）。

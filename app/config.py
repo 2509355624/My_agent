@@ -575,9 +575,13 @@ MAX_TURNS = int(os.getenv("MAX_TURNS", "10"))
 # usage 走 threading.local，而 QQ 适配层用 asyncio.to_thread 从线程池取线程，
 # 同一会话的不同消息落在不同线程上，读到的 total_tokens 常常是 0 ——
 # 这就是「预算设了却从来没压缩过」的根因（实测一个群攒到 18 万字全量重发）。
-# 折算参考：一个中文字符约 0.6 token，32000 约合 5.3 万汉字、50~60 轮对话。
+# 折算参考：一个中文字符约 0.6 token，15000 约合 2.5 万汉字、25~30 轮对话。
 # 单个 agent 可在 agent.json 里用 context_budget 覆盖（0 = 用这里的全局值）。
-CONTEXT_BUDGET = int(os.getenv("CONTEXT_BUDGET", "32000"))
+#
+# 2026-10-06 私有化瘦身：32K→15K。稳定层已从 11.7K 压到 3.5K，历史段预算
+# 相应收紧——历史是唯一会无限涨的部分，预算就是它每轮的硬顶。配合
+# QQ_CONTEXT_MAX_TURNS 的 20 轮上限，双重收口（谁先到都压）。
+CONTEXT_BUDGET = int(os.getenv("CONTEXT_BUDGET", "15000"))
 
 # 会话历史窗口（**已废弃，只作兼容开关**）。
 #
@@ -739,6 +743,15 @@ QQ_INTERJECT_CONTEXT_MAX_CHARS = int(
 # 发出去的回复会以这个名字记进群聊缓存——主模型靠它认出「哪些是我刚说过的」，
 # 认不出来就会换个说法复读上一句。
 QQ_BOT_NAME = os.getenv("QQ_BOT_NAME", "小小怪").strip() or "小小怪"
+
+# 机器人自己的 QQ 号。转发卡片（「聊天记录」气泡）的每个 node 都要带上发信人
+# 的 user_id + nickname，缺了客户端会显示成陌生号码；所以发送层得知道「我是谁」。
+# 留 0 时 `qq_api` 会退回 `get_login_info` 实时取一次（慢一点但不会错）。
+QQ_BOT_QQ = int(os.getenv("QQ_BOT_QQ", "3887072541") or 0)
+
+# 模型回复超过这个字数就自动包成转发卡片（而不是切成 N 条连发）。
+# 0 表示关闭自动转卡片，一律按旧行为切分连发。
+QQ_FORWARD_THRESHOLD = int(os.getenv("QQ_FORWARD_THRESHOLD", "1000"))
 
 # ─── 长期记忆（群聊摘要） ─────────────────────────────
 # 群聊缓存写满裁剪时，把丢掉的那批消息交给模型压成一条「回忆」，按群存进

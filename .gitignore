@@ -46,6 +46,10 @@ usage/
 # 里面按 key 尾部记「这条渠道用了多少」，不该进仓库。
 channel_used.json
 
+# 账本的破坏性操作自动快照（channel_quota._backup_locked 写）。
+# 2026-10-07 事故后加的保险：账本不可再生，清空前必留一份。
+usage_backup/
+
 # 状态后台心跳（state/qq_status.json）：qq_bot 每秒写的运行时快照
 state/
 

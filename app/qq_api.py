@@ -18,7 +18,8 @@ import time
 
 import requests
 
-from app.config import QQ_HTTP_URL, QQ_TOKEN, QQ_REPLY_MAX_CHARS
+from app.config import (QQ_HTTP_URL, QQ_TOKEN, QQ_REPLY_MAX_CHARS,
+                        QQ_BOT_NAME, QQ_BOT_QQ)
 
 log = logging.getLogger("qq_api")
 
@@ -221,6 +222,181 @@ def get_forward_msg(forward_id, timeout=10):
     以及万一 NapCat 某个版本不下发 content 时的退路。
     """
     return _call("get_forward_msg", {"id": forward_id}, timeout=timeout)
+
+
+# ─── 转发卡片（「聊天记录」气泡）──────────────────────
+
+# 一张转发卡片最多塞多少个 node。QQ 客户端对 node 数量有上限（各家实现
+# 在 50~100 之间浮动），超了协议端会直接报错、整条卡片都发不出去。
+# 90 是**留了余量**的保守值：正常写作回复按空行切也就十几段，够用；
+# 万一模型写出上百段，超出的部分合并到最后一个 node，宁可挤一点，
+# 也不能让整张卡片发送失败。
+FORWARD_MAX_NODES = 90
+
+# 单个 node 的字数上限。转发卡片里每个 node 在客户端会渲染成一条独立
+# 气泡，太长一样会被折叠/截断，按 QQ_REPLY_MAX_CHARS 对齐即可。
+FORWARD_NODE_LIMIT = QQ_REPLY_MAX_CHARS
+
+
+# 机器人自己的身份，转发卡片 node 的 user_id / nickname 用它。
+# 配置里有就直接用（零成本）；没配才去问协议端——**懒加载 + 只试一次**，
+# 别让「取自己的名字」这种锦上添花的事拖慢每条长文回复。
+_self_identity = None
+_self_lock = threading.Lock()
+
+
+def _self_id():
+    uid, _ = _self_identity_cached()
+    return uid
+
+
+def _self_name():
+    _, name = _self_identity_cached()
+    return name
+
+
+def _self_identity_cached():
+    global _self_identity
+    if _self_identity is not None:
+        return _self_identity
+    with _self_lock:
+        if _self_identity is not None:
+            return _self_identity
+        uid, name = QQ_BOT_QQ, QQ_BOT_NAME
+        if not uid:
+            # 配置没给 QQ 号 → 问协议端。取不到就留 0，客户端顶多显示成
+            # 「未知用户」，卡片本身照样能发出去，不该因此整条失败。
+            try:
+                info = check_alive(timeout=3)
+                uid = int(info[0] or 0)
+                name = name or (info[1] or "")
+            except Exception:
+                log.warning("取机器人自身身份失败，转发卡片将不带 user_id", exc_info=True)
+                uid = 0
+        _self_identity = (uid, name or QQ_BOT_NAME)
+        return _self_identity
+
+
+def forward_node(text, user_id=None, nickname=None):
+    """构造转发卡片里的一个节点（客户端渲染成一条气泡）。
+
+    结构（OneBot 11 转发段 / SnowLuma 实测通过）：
+        {"type": "node", "data": {"user_id":…, "nickname":…, "content":[…]}}
+
+    user_id / nickname 缺省用机器人自己的——转发卡片必须显示成「小小怪
+    说的」，而不是某个陌生号码。
+    """
+    uid = int(user_id) if user_id else _self_id()
+    return {
+        "type": "node",
+        "data": {
+            "user_id": uid,
+            "nickname": nickname or _self_name() or "机器人",
+            "content": [text_segment(text)],
+        },
+    }
+
+
+def split_for_forward(text, limit=None):
+    """把一段长文切成若干块，每块一个 node。**按空行分段，保持段落完整。**
+
+    「按空行分段」是三种粒度里唯一对任何正文都成立的：
+      - 有 Markdown 标题时，章节之间本来就隔空行 → 自然切成「章 / 章」；
+      - 纯叙事小说没有标题 → 也能切成一段一泡，不会退化成一整块；
+      - 模型偶尔写出没有空行的整段长文 → 落到 `_atomic_pieces` 里硬切。
+
+    超长（段落数 > FORWARD_MAX_NODES）时把尾巴全部并进最后一个 node，
+    不丢字、也不让整张卡片因超限发不出去。
+    """
+    limit = limit or FORWARD_NODE_LIMIT
+    pieces = [p.strip() for p in (text or "").split("\n\n") if p.strip()]
+    if not pieces:
+        return []
+    # 单块仍可能超长（模型写出一段几万字的无空行长文）→ 复用同一套原子切分
+    blocks = []
+    for p in pieces:
+        if len(p) <= limit:
+            blocks.append(p)
+        else:
+            blocks.extend(_atomic_pieces(p, limit))
+    if len(blocks) > FORWARD_MAX_NODES:
+        head = blocks[:FORWARD_MAX_NODES - 1]
+        head.append("\n\n".join(blocks[FORWARD_MAX_NODES - 1:]))
+        blocks = head
+    return blocks
+
+
+def send_forward(target, target_id, text, nickname=None, timeout=60):
+    """把一段长文包成「聊天记录」转发卡片发出去。返回 node 数。
+
+    实测（2026-10-08，SnowLuma v1.14.20-node）：
+      - action: send_private_forward_msg / send_group_forward_msg
+      - payload: {"user_id"|"group_id": …, "messages": [node, …]}
+      - `messages` 可以直接是 node 数组；外层再套
+        {"user_id":…, "messages":[…]} 也接受，这里走更简的直挂形式。
+
+    私聊走 `_call_private` 那一套「非好友 → 群临时会话」的兜底，
+    但转发接口的 payload 形状与普通消息不同，得自带一份重试逻辑。
+    """
+    blocks = split_for_forward(text)
+    if not blocks:
+        return 0
+    nodes = [forward_node(b, nickname=nickname) for b in blocks]
+    if target == "private":
+        _send_forward_private(target_id, nodes, timeout=timeout)
+    else:
+        _call("send_group_forward_msg",
+              {"group_id": int(target_id), "messages": nodes}, timeout=timeout)
+    _send_log(target, target_id, [{"type": "forward", "data": {"nodes": len(nodes)}}])
+    return len(nodes)
+
+
+def _send_forward_private(user_id, nodes, timeout=60):
+    """私聊发转发卡片；被「非好友」拒了就换群临时会话重发。
+
+    逻辑与 `_call_private` 一一对应，只是这里是转发接口而非 send_private_msg。
+    单独写一份而不是抽公共函数：两处 payload 字段名（user_id/messages vs
+    user_id/message）和 action 都不同，硬抽反而更难读。
+    """
+    payload = {"user_id": int(user_id), "messages": nodes}
+    try:
+        return _call("send_private_forward_msg", payload, timeout=timeout)
+    except RuntimeError as exc:
+        if not friend_required_error(exc):
+            raise
+        gid = temp_group_of(user_id)
+        if gid is not None:
+            log.info("转发卡片被拒（%s 还不是好友），用已知群临时会话重发（群 %s）",
+                     user_id, gid)
+            try:
+                return _call("send_private_forward_msg",
+                             dict(payload, group_id=int(gid)), timeout=timeout)
+            except RuntimeError as exc2:
+                if not (_is_no_temp_session(exc2)
+                        or friend_required_error(exc2)):
+                    raise
+                forget_temp_session(user_id)
+                log.info("记着的临时会话群 %s 已过期，忘掉它，改为重新逐群探测", gid)
+        log.info("转发卡片被拒（%s 还不是好友），不知道是哪个群，开始逐群探测",
+                 user_id)
+        return _probe_temp_group_forward(user_id, nodes, timeout)
+
+
+def _probe_temp_group_forward(user_id, nodes, timeout=60):
+    """挨个群试转发卡片，试到能用就记住。见 `_probe_temp_group`。"""
+    for gid in _bot_groups():
+        try:
+            _call("send_private_forward_msg",
+                  {"user_id": int(user_id), "group_id": int(gid),
+                   "messages": nodes}, timeout=timeout)
+        except RuntimeError as exc:
+            if _is_no_temp_session(exc) or friend_required_error(exc):
+                continue
+            raise
+        note_temp_session(user_id, gid)
+        log.info("转发卡片通过群 %s 的临时会话发出，记住这个群", gid)
+        return {}
+    raise RuntimeError("私聊转发卡片失败：没有可用的群临时会话（对方非好友）")
 
 
 # 取名字用的两个接口超时给得很短：它们是纯锦上添花（把 group_123 显示成

@@ -681,6 +681,7 @@ def get_agent_sessions(agent_id):
     nai_groups = set(str(x) for x in (settings.get("nai_groups") or []))
     nai_privates = set(str(x) for x in (settings.get("nai_private") or []))
     nai_enabled = bool(settings.get("nai_enabled"))
+    silent = set(str(x) for x in (settings.get("silent_groups") or []) if str(x))
     overrides = settings.get("interject_cooldown_overrides") or {}
     chance_ov = settings.get("interject_chance_overrides") or {}
     gap_ov = settings.get("interject_min_gap_overrides") or {}
@@ -690,6 +691,8 @@ def get_agent_sessions(agent_id):
             item["interject"] = item["target_id"] not in muted
             item["image_gen"] = item["target_id"] not in img_muted
             item["nai"] = item["target_id"] in nai_groups
+            # 硬禁言（2026-10-05）：管理员手动的彻底静默，@ 也不回。
+            item["silent"] = item["target_id"] in silent
             # 违规禁言状态（2026-10-04）：管理页显示「违规 3/5」或「禁言中 至 HH:MM」。
             item["mute"] = group_mute.info(
                 item["target_id"], agent_store.group_mute_threshold(agent_id))
@@ -882,6 +885,36 @@ def set_agent_image_gen_group(agent_id, group_id):
         return jsonify({"error": "写入 settings.json 失败"}), 500
     return jsonify({"ok": True, "agent": aid, "group": str(group_id),
                     "image_gen": body["enabled"]})
+
+
+@app.route("/api/agent/<agent_id>/silent/<group_id>", methods=["PUT"])
+def set_agent_group_silent(agent_id, group_id):
+    """把某个群加入 / 移出「硬禁言」名单（2026-10-05 用户需求）。热生效。
+
+    名单里的群，AI **一句都不说**：@ 它不回、命中关键词不回、也不主动接话。
+    与「违规累计禁言」是两回事——那个是自动、限时、被 @ 还会回解封时间；
+    这个是管理员手动的彻底静默。存 settings.json 的 silent_groups（关的语义）。
+    """
+    if not _admin_allowed():
+        return jsonify({"error": "管理接口默认只允许本机访问，"
+                                 "如需远程改 .env 的 ADMIN_ALLOW_REMOTE"}), 403
+    aid, err = _agent_or_400(agent_id)
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body.get("enabled"), bool):
+        return jsonify({"error": "需要布尔字段 enabled"}), 400
+    settings = agent_store.load_settings(aid)
+    groups = set(str(x) for x in (settings.get("silent_groups") or []) if str(x))
+    if body["enabled"]:
+        groups.add(str(group_id))
+    else:
+        groups.discard(str(group_id))
+    settings["silent_groups"] = sorted(groups)
+    if not agent_store.save_settings(aid, settings):
+        return jsonify({"error": "写入 settings.json 失败"}), 500
+    return jsonify({"ok": True, "agent": aid, "group": str(group_id),
+                    "silent": body["enabled"]})
 
 
 @app.route("/api/agent/<agent_id>/nai", methods=["PUT"])

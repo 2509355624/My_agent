@@ -78,6 +78,62 @@
   .card h2 .file { color: var(--text-mute); font-weight: 400; }
   .card .hint { font-size: 12px; color: var(--text-mute); margin: 4px 0 12px; }
 
+  /* ─── 可折叠模块（2026-10-05 用户要求：模块化 + 少滚动） ───────────
+     每个 card 用 <details> 包起来，标题行是 <summary>，点一下折叠/展开。
+     展开态记在 localStorage（key = mod:<模块id>），刷新后保持。
+     默认只展开最常用的几块（人设/模型），其余收起，进来一屏就够看。 */
+  .card > summary {
+    list-style: none; cursor: pointer; display: flex; align-items: center;
+    gap: 8px; user-select: none;
+  }
+  .card > summary::-webkit-details-marker { display: none; }
+  .card > summary::after {
+    content: "▾"; margin-left: auto; color: var(--text-mute);
+    font-size: 11px; transition: transform 0.15s;
+  }
+  .card[open] > summary::after { transform: rotate(0deg); }
+  .card:not([open]) > summary::after { transform: rotate(-90deg); }
+  .card > summary:hover h2 { color: var(--text); }
+  .mod-count {
+    font-size: 11px; color: var(--text-mute); font-weight: 400;
+    margin-left: 6px;
+  }
+  .card[open] > summary { margin-bottom: 4px; }
+
+  /* 会话管理里的子模块：更轻，用左边一条竖线跟主卡片区分层次 */
+  .submod { border-top: 1px solid var(--border-soft); padding-top: 12px;
+            margin-top: 12px; }
+  .submod > summary {
+    list-style: none; cursor: pointer; display: flex; align-items: center;
+    gap: 8px; user-select: none; font-size: 12px; font-weight: 600;
+    color: var(--text-dim);
+  }
+  .submod > summary::-webkit-details-marker { display: none; }
+  .submod > summary::before {
+    content: "▸"; color: var(--text-mute); font-size: 10px;
+    transition: transform 0.15s;
+  }
+  .submod[open] > summary::before { content: "▾"; }
+  .submod > summary:hover { color: var(--text); }
+  .submod[open] > summary { margin-bottom: 6px; }
+
+  /* 右侧浮动目录：一键跳到某模块，省得往下拖 */
+  .toc {
+    position: fixed; right: 18px; top: 84px; z-index: 30;
+    display: flex; flex-direction: column; gap: 4px;
+    background: var(--bg-elev); border: 1px solid var(--border-soft);
+    border-radius: var(--radius); padding: 8px; max-width: 148px;
+  }
+  .toc .toc-title { font-size: 11px; color: var(--text-mute); padding: 2px 8px 6px; }
+  .toc a {
+    font-size: 12px; color: var(--text-dim); text-decoration: none;
+    padding: 5px 10px; border-radius: 6px; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis;
+  }
+  .toc a:hover { background: var(--bg-input); color: var(--text); }
+  @media (max-width: 1100px) { .toc { display: none; } }
+
+
   textarea, input, select {
     width: 100%; background: var(--bg-input); color: var(--text);
     border: 1px solid var(--border); border-radius: var(--radius-sm);
@@ -220,14 +276,14 @@
     <div class="panel">
       <div class="meta" id="meta"></div>
 
-      <div class="card">
-        <h2>人设 <span class="file" id="promptFile"></span></h2>
+      <details class="card" id="mod-persona" open>
+        <summary><h2>人设 <span class="file" id="promptFile"></span></h2></summary>
         <div class="hint">写进 system prompt 的 Role 段，决定这个 agent 怎么说话。保存后下一轮对话即生效，不用重启。</div>
         <textarea id="prompt" spellcheck="false" placeholder="（人设文件为空）"></textarea>
-      </div>
+      </details>
 
-      <div class="card">
-        <h2>模型</h2>
+      <details class="card" id="mod-model" open>
+        <summary><h2>模型</h2></summary>
         <div class="hint">留空即继承 .env 的全局默认。给单个 agent 指定，比如让带图对话的 agent 用 DeepSeek、其余走火山。</div>
         <div class="row">
           <div class="field">
@@ -243,10 +299,10 @@
         </div>
         <div class="eff" id="eff"></div>
         <div class="warn hidden" id="novisual"></div>
-      </div>
+      </details>
 
-      <div class="card">
-        <h2>上下文预算</h2>
+      <details class="card" id="mod-budget">
+        <summary><h2>上下文预算</h2></summary>
         <div class="hint">单次请求最多携带多少 prompt token，超过就压缩旧历史。管的是「每轮愿意花多少钱」，
           不是模型的物理上限——模型能装几十万，不代表你愿意每轮都付这个钱。留空即继承全局。</div>
         <div class="row">
@@ -257,7 +313,7 @@
           </div>
         </div>
         <div class="eff" id="budgetEff"></div>
-      </div>
+      </details>
 
       <div class="actions">
         <button id="save">保存</button>
@@ -265,11 +321,13 @@
         <span class="status" id="status"></span>
       </div>
 
-      <div class="card">
-        <h2>会话管理</h2>
+      <details class="card" id="mod-sessions">
+        <summary><h2>会话管理</h2><span class="mod-count">子模块可单独展开</span></summary>
         <div class="hint">每个群、每个私聊各有一条独立的会话线，互不影响。删掉某一条 = 重置那条对话，
-          这个 agent 的人设、工具与技能白名单都不动。删除不可恢复。</div>
-        <div class="hint" style="font-weight:600;margin:8px 0 4px;">全部</div>
+          这个 agent 的人设、工具与技能白名单都不动。删除不可恢复。下面按用途分成几块，
+          展开你需要的那块即可。</div>
+        <details class="submod" id="mod-global" open>
+        <summary>全局开关（生图 / NAI / 发图格式 / 审核）</summary>
         <div class="sess-foot" style="margin-bottom: 8px;">
           <button class="toggle" id="imgGenAll">QQ 生图·开</button>
           <span class="hint">一键关闭 / 恢复这个 agent 在所有 QQ 会话的生图（网页端不受影响）。
@@ -353,7 +411,9 @@
             <span class="hint" id="visionPromptState"></span>
           </div>
         </div>
-        <div class="hint" style="font-weight:600;margin:8px 0 4px;">私聊</div>
+        </details>
+        <details class="submod" id="mod-private">
+        <summary>私聊（总开关 / 白名单 / 生图额度）</summary>
         <div class="sess-foot" style="margin-bottom: 8px;">
           <button class="toggle" id="privAll">私聊·开</button>
           <span class="hint">私聊总开关：关掉 = 任何人的私聊都不再回复（白名单也不看），群聊不受影响。热生效。</span>
@@ -413,7 +473,9 @@
             「今日10次生图额度耗尽…」，之后到次日 00:00 对该人**一句话都不回**。
             关掉 = 回到从前（额度只管生图，聊天照常）。</span>
         </div>
-        <div class="hint" style="font-weight:600;margin:12px 0 4px;">用户自带 API（私有渠道链）</div>
+        </details>
+        <details class="submod" id="mod-userchannel">
+        <summary>用户自带 API（私有渠道链 / Token 上限）</summary>
         <div class="hint" style="margin:0 0 8px 2px;">
           给某个私聊用户配<b>他自己的 API Key</b>：他的对话、识图、审核都优先走
           他自己的账本，<b>一条用完自动切下一条</b>（降级链），全用完再回落你的公共链。
@@ -446,7 +508,14 @@
             要删 key 就把整条删掉。留空 = 删掉这个用户的配置。
           </div>
         </div>
-        <div class="hint" style="font-weight:600;margin:8px 0 4px;">群聊</div>
+        </details>
+        <details class="submod" id="mod-group">
+        <summary>群聊（硬禁言 / 主动发言 / 违规禁言）</summary>
+        <div class="hint" style="margin:0 0 10px 2px;">
+          <b>想彻底让某个群闭嘴</b>：到下面「会话列表」里找到那个群，点它行里的
+          <b>「禁言·关」</b>按钮 → 变成「禁言·开（彻底不回）」。开了之后 AI 在该群
+          <b>@ 也不回、命中关键词也不回、也不主动接话</b>，一句都不说；再点一下恢复。
+          下面的全局项只影响「主动发言」这一层，被 @ 仍然会回。</div>
         <div class="sess-foot" style="margin-bottom: 8px;">
           <label class="hint" for="coolAll">主动发言间隔</label>
           <input id="coolAll" type="number" min="0" max="3600" step="10"
@@ -490,7 +559,9 @@
           禁言期间被 @ 或命中关键词 → 回「禁言中，X点X分解封」，其余消息一律静默。
           审核「没跑成」（识图抖动）不算违规。每个群独立计数，跨天不清零。
           下面群行里能看到「累计 n/threshold」和「禁言中·至 X点X分」，点按钮可手动解封。</div>
-        <div class="hint" style="font-weight:600;margin:8px 0 4px;">会话列表</div>
+        </details>
+        <details class="submod" id="mod-sesslist" open>
+        <summary>会话列表（群聊 / 私聊 / 主会话）</summary>
         <div class="tabs" id="sessTabs">
           <button data-tab="group">群聊<span class="cnt" id="tabCntGroup"></span></button>
           <button data-tab="private">私聊<span class="cnt" id="tabCntPrivate"></span></button>
@@ -503,19 +574,31 @@
           <span class="status" id="sessStatus"></span>
         </div>
         <div class="sess" id="sessList"></div>
-      </div>
+        </details>
+      </details>
 
-      <div class="card">
-        <h2>今日用量 <span class="file"><select id="usageDate"
-            style="margin-left:8px;"></select></span></h2>
+      <details class="card" id="mod-usage" open>
+        <summary><h2>今日用量</h2>
+          <span class="file"><select id="usageDate"
+            style="margin-left:8px;"></select></span></summary>
         <div class="hint">按「会话 / 隐形调用」聚合的 token 消耗。命中率 = 命中 ÷（命中+未命中），
           命中越高中间越便宜。vision=识图、interject=接话判断、longterm=长期记忆摘要、
           compact=上下文压缩摘要，这些是 LLM 后台里「对不上号的请求」的出处。</div>
         <div class="sess" id="usageTable"></div>
-      </div>
+      </details>
     </div>
   </div>
 </div>
+
+<nav class="toc" id="toc">
+  <div class="toc-title">快速跳转</div>
+  <a href="#mod-persona">人设</a>
+  <a href="#mod-model">模型</a>
+  <a href="#mod-budget">上下文预算</a>
+  <a href="#mod-sessions">会话管理</a>
+  <a href="#mod-userchannel">用户自带 API</a>
+  <a href="#mod-usage">今日用量</a>
+</nav>
 
 <script>
 const $ = (id) => document.getElementById(id);
@@ -930,6 +1013,18 @@ function renderSessions() {
     // 群会话才有的「主动发言」开关：关掉 = 这个群不再主动接话（被 @ 不受影响）。
     // 存 settings.json，热生效不用重启。
     if (s.kind === 'group') {
+      // 「禁言」开关（2026-10-05）：管理员手动的**彻底静默**——开了之后
+      // 这个群 @ 它不回、命中关键词不回、也不主动接话。跟下面那个自动的
+      // 「违规禁言」是两回事。放在第一个，因为它是最强的一道闸。
+      const sg = document.createElement('button');
+      sg.className = 'toggle' + (s.silent ? ' on' : '');
+      sg.textContent = s.silent ? '禁言·开（彻底不回）' : '禁言·关';
+      sg.title = s.silent
+        ? '本群已被硬禁言：@ 也不回、关键词也不回、不主动接话。点一下恢复。'
+        : '点一下硬禁言本群：AI 彻底静默（@ 与关键词都不回）。';
+      sg.addEventListener('click', () => toggleSilent(s, sg));
+      row.appendChild(sg);
+
       const tg = document.createElement('button');
       tg.className = 'toggle' + (s.interject ? ' on' : '');
       tg.textContent = s.interject ? '主动发言·开' : '主动发言·关';
@@ -1225,6 +1320,31 @@ function togglePromptEditor(s, row) {
   promptEditor = { key: s.key, wrap };
   row.parentNode.insertBefore(wrap, row.nextSibling);
   ta.focus();
+}
+
+// 「硬禁言」开关（2026-10-05）：管理员手动把某个群设成**彻底静默**——
+// 开了之后 @ 它不回、命中关键词不回、也不主动接话。与自动的「违规禁言」不同。
+async function toggleSilent(s, btn) {
+  const target = !s.silent;
+  const name = s.name || s.key;
+  if (target && !confirm('硬禁言「' + name + '」？\n\n'
+      + 'AI 在这个群会**彻底闭嘴**：@ 它不回、命中关键词不回、也不主动接话。'
+      + '点同一个按钮可随时恢复。')) return;
+  btn.disabled = true;
+  try {
+    await api('/api/agent/' + encodeURIComponent(cur) + '/silent/'
+      + encodeURIComponent(s.target_id),
+      { method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: target }) });
+    s.silent = target;
+    renderSessions();
+    sessStatus('「' + name + '」已' + (target ? '硬禁言（彻底不回）' : '解除禁言')
+      + '，立即生效', 'ok');
+  } catch (e) {
+    sessStatus(e.message, 'err');
+    btn.disabled = false;
+  }
 }
 
 async function toggleInterject(s, btn) {
@@ -2723,6 +2843,43 @@ window.addEventListener('beforeunload', (e) => {
     e.returnValue = '';
   }
 });
+
+// ─── 可折叠模块的展开状态持久化（2026-10-05 用户要求：模块化 + 少滚动） ──
+// 每个 <details class="card|submod"> 用它的 id 作为 localStorage 的 key，
+// 点开/收起都记下来，刷新后保持。默认态由 HTML 里的 open 属性决定。
+function _initModules() {
+  const mods = document.querySelectorAll('details.card, details.submod');
+  mods.forEach((m) => {
+    if (!m.id) return;
+    const key = 'mod:' + m.id;
+    try {
+      const saved = localStorage.getItem(key);
+      if (saved === '1') m.open = true;
+      else if (saved === '0') m.open = false;
+    } catch (e) { /* 隐私模式禁 localStorage：用 HTML 默认态即可 */ }
+    m.addEventListener('toggle', () => {
+      try { localStorage.setItem(key, m.open ? '1' : '0'); } catch (e) {}
+    });
+  });
+  // 右侧目录：点一下展开目标模块并滚过去，不用自己拖半天
+  document.querySelectorAll('#toc a').forEach((a) => {
+    a.addEventListener('click', (e) => {
+      const id = (a.getAttribute('href') || '').slice(1);
+      const el = id && document.getElementById(id);
+      if (!el) return;
+      e.preventDefault();
+      el.open = true;
+      // 目标在被折叠的父模块里时，一路把祖先也展开
+      let p = el.parentElement;
+      while (p) {
+        if (p.tagName === 'DETAILS') p.open = true;
+        p = p.parentElement;
+      }
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  });
+}
+_initModules();
 
 async function loadUsage() {
   const date = $('usageDate').value || '';

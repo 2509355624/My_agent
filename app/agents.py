@@ -403,6 +403,27 @@ def group_mute_minutes(agent_id):
     return max(1, int(v))
 
 
+# ─── 群聊「硬禁言」（2026-10-05 用户需求）────────────────
+#
+# 与上面的「违规累计禁言」是**两回事**，别混：
+#   - 违规禁言（group_mute）：自动触发、有时限，期间 @ 它还会回一句
+#     「禁言中，X点X分解封」；
+#   - 硬禁言（silent_groups）：**管理员手动**把某个群加进名单，AI 在该群
+#     **彻底闭嘴**——@ 它不回、命中关键词不回、也不主动接话，一句都不说。
+#     用户原话：「艾特或者关键词命中也不发言了」。
+#
+# 存 settings.json 的 silent_groups（「关的语义」名单）：名单里的群静默。
+def silent_groups(agent_id):
+    """被人为彻底禁言的群号集合（字符串）。热生效。"""
+    s = load_settings(agent_id)
+    return set(str(x) for x in (s.get("silent_groups") or []) if str(x))
+
+
+def group_silent(agent_id, group_id):
+    """这个群是不是被硬禁言（管理员手动的彻底静默）。"""
+    return str(group_id or "") in silent_groups(agent_id)
+
+
 # ─── 用户私有 LLM 渠道（2026-10-05）────────────────────
 #
 # 让某个私聊用户拿**自己的 API Key** 来玩：管理页给他配一条渠道链，他的
@@ -547,10 +568,27 @@ def user_channel_summary(channel):
 
     带 token 用量（2026-10-05）：token_limit（token 原值，None=不限）、
     token_limit_wan（万，回填输入框用）、used_tokens（本渠道累计已用）、
-    remaining_wan（剩余万，None=不限）。用量由 app.channel_quota 独立记账，
+    remaining_wan（剩余万，None=不限）。    用量由 app.channel_quota 独立记账，
     按 (平台, 模型, key 尾部) 定位——所以这里顺手算出该键。
+
+    **健壮性（2026-10-06）**：这里刻意接受「任何东西」而不是只接受 dict。
+    本函数在三条回显路径上被调用（GET settings 全量、GET user_channel、
+    PUT 回执），而 `user_llm_channels` 是**管理页可手改、也可能是旧版本
+    写坏的**运行时数据；一旦真出现非 dict 项，旧实现直接
+    `AttributeError: 'str' object has no attribute 'get'`，会把整个
+    `/api/agent/<id>` 打成 500——一条脏数据能让整个管理页打不开。
+    现在非 dict 一律回一个「已损坏」占位摘要，页面照常能开、还能看到
+    是哪一条坏了并删掉它。
     """
     from app.config import USER_CHANNEL_PRESETS
+    if not isinstance(channel, dict):
+        return {
+            "platform": "", "label": "（数据损坏）", "model": "",
+            "base_url": "", "vision": False, "key_masked": "", "has_key": False,
+            "token_limit": None, "token_limit_wan": 0, "used_tokens": 0,
+            "used_wan": 0, "remaining_wan": None,
+            "broken": True, "raw": str(channel)[:80],
+        }
     pf = str(channel.get("platform") or "")
     label = (USER_CHANNEL_PRESETS.get(pf) or {}).get("label") or pf or "?"
     key = str(channel.get("api_key") or "")

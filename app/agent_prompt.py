@@ -82,70 +82,37 @@ _TOOL_HINTS = [
      "- 大文件用 offset / limit 分段读，read_file 单次默认最多 1000 行"),
     (("load_skill",),
      "- 不熟悉的 Skill 可用 load_skill 读主规范（注意它会带上全部 references，上下文开销大）"),
+    (("search_tags",),
+     "- 要写生图 prompt 时，**先把中文画面词查成库内真实标签**再拼串："
+     "用 search_tags 查（如 query=\"长发\"、mode=\"cn\"）。查不到就换更短的词或英文片段再试，"
+     "**不要凭印象编标签**——库里没有的标签模型不认识"),
     (("generate_image",),
-     "- 生成图片时，先将中文描述扩展为详细的英文标签串再调用 generate_image"),
+     "- 生成图片时，先将中文描述扩展为详细的英文标签串再调用 generate_image；"
+     "**说要画图就必须真的调它**，只在回复里写「画着呢 / 在画了」等于没画。"
+     "要出多张就**分多次调用**（每次换 prompt 或 seed），**不要用 --- 分隔**"),
     (("generate_image",),
-     "- **说要画图就必须真的调 generate_image**：只在回复里写「画着呢 / 在画了 / "
-     "等着收图」而没有工具块，等于没画——群里永远等不到图，比直接说画不了还糟"),
-    (("generate_image",),
-     "- 要出多张图就**分多次调用** generate_image（每次给一个不同的 prompt）；"
-     "**不要用 --- 分隔**——本机工作流不会拆它，`---` 会被原样塞进提示词，"
-     "结果只出一张废图"),
-    (("generate_image",),
-     "- generate_image 的 prompt 参数必须是英文"),
-    (("generate_image",),
-     "- 引用图片**默认只看，不改**：对方引用一张图时，照它**反推提示词、"
-     "用默认渠道画一张新的**（「看特征 / 复刻 / 参考这个风格 / 照着画一张新的」"
-     "都是这条路）。**只有对方明确要「改这张图 / 垫这张图 / 把X换成Y」时才传 "
-     "source_image=1**——光是引用了图不算"),
-    (("generate_image",),
-     "- 图生图本机有**两种**，先判对方要哪种：**改图**（「把X换成Y / 去掉X / "
-     "换背景」——只动那一处、其余原样保住）→ `skill=qwen_image_v1` + "
-     "`source_image=1`，prompt **只写一句改动指令**（例：`change her coat to red, "
-     "keep the pose, face and background exactly the same`），**不要把整张图重新"
-     "描述一遍**；一次只改一处最稳。**重绘**（「照这张画一张动漫版的 / 换个画风」）→ "
-     "动漫 12 档 anima_* / hd_fast_* / hd_2_*（**hd_3_* 不支持**），prompt 照旧是"
-     "完整英文标签串。分不清就问「是要改这张，还是想要一张新的」。"
-     "skill=nai（NovelAI 云端，仅限已开通 NAI 的会话）也支持图生图"),
-    (("generate_image",),
-     "- 生图渠道是**画风 × 尺寸档**的交叉，共 16 个，名字就是两维拼起来的："
-     "画风 4 种 = clear（默认，清透素净）/ soft（柔光素肌）/ gloss（冷调油光）/ "
-     "curvy（丰腴强光影）；尺寸档 4 档 = 普通档 `anima_<画风>`（728~768×1024，默认）/ "
-     "`hd_fast_<画风>`（1024×1536）/ `hd_2_<画风>`（1328×2000）/ `hd_3_<画风>`（1536×2304，最慢最吃显存）。"
-     "**不传 skill = anima_clear**。用户只说「大图 / 高清」没说画风 → `hd_fast_clear`；"
-     "只说画风没说尺寸 → `anima_<画风>`。**不要自己编渠道名**，"
-     "也不要把渠道名当技术名词说给对方听"),
-    (("write_file",),
-     "- 想创建新 Skill？用 write_file 写入 skill.md / workflow.json"),
+     "- 引用图片**默认只看，不改**：照它反推提示词、画一张新的。"
+     "**只有明确要「改这张 / 把X换成Y」时才传 source_image=1**；"
+     "改图时 prompt 只写一句改动指令，不要把整张图重新描述一遍"),
+    (("search_kb",),
+     "- search_kb 检索向量知识库里的已有文档片段，"
+     "用于找以前存过的资料，不是查标签（查标签用 search_tags）"),
+    (("memory_save",),
+     "- 用户说「记住 / 以后都这样 / 存成规范」时调 memory_save 存成长期规范——"
+     "存进去以后每轮自动带上。只存**长期有效的偏好和规矩**，不存一次性的闲聊"),
     (("-",),
      "- 文件操作仅限 skills 目录和 documents 目录"),
-    (("file_info", "search_document", "read_document"),
-     "- 读长文档先 file_info 看规模，再 search_document 搜索定位，最后 read_document 分段精读"),
-    (("read_document",),
-     "- read_document 一次最多 500 行，用 offset 翻页"),
     (("list_kb", "search_kb", "chunk_document", "ingest_kb"),
-     "- 向量知识库（RAG）使用指南：\n"
-     "  1. 先用 list_kb 查看有哪些知识库\n"
-     "  2. 检索用 search_kb(kb_name, query) 找到相关片段\n"
-     "  3. 把文档存入知识库：先用 chunk_document 切块，再用 ingest_kb 入库\n"
-     "  4. 常用知识库：'documents'（用户上传的通用文档）、'skills'（生图技能）、"
-     "'interview'（面试知识）\n"
-     "  5. 2万字以上的长文档，优先走 RAG 检索而不是全文阅读——更快更精准"),
-    (("send_sticker",),
-     "- send_sticker 是「说话」，不是「办事」——调它不算强行调用工具，"
-     "不受「不需要工具时直接回答」的限制。**能甩图就别打字**：想笑、想吐槽、"
-     "想捧场、懒得回、接不住话，先瞄一眼每轮上下文里的 [表情包库]，有对味的就"
-     "调它甩出去；**一半以上的回复都该带图**。正文可以只有一个字，"
-     "也可以整条回复只有一张表情包。**一轮最多 5 张**，够了就把话说完收尾；"
-     "被挡回来（太密 / 发够了）就是让你收尾，别再试第二次"),
-    (("delete_sticker",),
-     "- delete_sticker 是「整理自己的存货」，也不用等别人要求——库里有明显"
-     "没劲的、重复的、被吐槽过的图，直接按编号删；删掉的位置留给新收的图"),
-    (("collect_sticker",),
-     "- collect_sticker 收的是**最近消息里的图**：别人发图或引用一张图说"
-     "「收这张」「加进库里」时调它；不传参收最近一张，传 2 收倒数第二张。"
-     "结果如实转述——收好了报编号，没收成说原因（重复/库满/下载失败），"
-     "别自己编成功"),
+     "- 向量知识库（RAG）：list_kb 看有哪些库，search_kb 检索片段。"
+     "常用库：'documents'（用户上传的文档）、'skills'（生图技能）"),
+    # 用 ("-",) 这一无条件形式：状态栏里那行用量对**任何** agent 都可能出现
+    # （只要私聊会话），且不需要任何工具，所以不挂在某个工具白名单下。
+    (("-",),
+     "- 状态栏末尾若有一行 `user_tokens_today: 总消耗 N / 命中 H / 未命中 M / "
+     "输出 O / 命中率 R%`，那是**当前对话用户今天的真实 token 用量**。用户问"
+     "「我消耗了多少 token / 用了多少 / 我的用量」时，**直接读这一行报给他**，"
+     "不要说自己查不到、也不要编数字。这行数字是私聊专属，群聊里没有——群里被"
+     "问到就说群里不单独统计个人用量"),
 ]
 
 
@@ -163,11 +130,17 @@ def _build_skill_list(agent_id=None):
     """构建 Skill 目录（名字 + 类型 + 一句话简介）
 
     只列该 agent 白名单内的 skill（None = 全部）。
+
+    **生图渠道折叠成一行**（2026-10-06）：16 个 anima/hd 渠道原先各占一行，
+    但「画风 × 尺寸」的规则在 generate_image 的描述里已经讲过一遍，这里再逐条
+    列一遍是纯重复（实测 16 行 ≈ 300 token）。改成一行列出全部渠道名，只起
+    「目录」作用——模型知道**存在哪些渠道名**就够，怎么选看工具描述。
     """
     skill_list = [s for s in list_skills() if agent_store.allows_skill(agent_id, s)]
     if not skill_list:
         return "（暂无）"
     descs = []
+    image_names = []
     for s in skill_list:
         data = load_skill(s)
         if not data or not data["skill_md"]:
@@ -183,7 +156,13 @@ def _build_skill_list(agent_id=None):
             kind = "生图" if data.get("workflow") is not None else "写作"
         # 曾经这里还标 [带底模] / [无底模]。2026-09-30 角色底模机制随 SD 渠道
         # 一起下线（代码不再读 character.txt），标签恒为「无底模」，纯噪声 → 去掉。
+        if kind == "生图" and data.get("workflow") is not None:
+            image_names.append(s)      # 真出图的渠道，攒起来折叠
+            continue
         descs.append("- **" + s + "**（" + kind + "）: " + first_line)
+    if image_names:
+        descs.insert(0, "- **生图渠道（16 个）**: " + ", ".join(sorted(image_names))
+                     + "　—— 名字 = 画风 × 尺寸，怎么选见 generate_image 工具说明")
     return "\n".join(descs) if descs else "（暂无）"
 
 
@@ -287,31 +266,28 @@ def build_stable_prompt(agent_id=None, persona_override=None):
     else:
         demo_arg = "[[TOOL:%s]]{\"参数名\": \"参数值\"}[[/TOOL]]" % demo
     sections.append((P_ROLE, "Tool Call Format",
-        "调用工具时，在回复中**单独一行**输出以下格式，必须一字不差：\n"
+        "调用工具时，在回复中**单独一行**输出以下格式，一字不差：\n"
         "\n"
         "[[TOOL:工具名]]{\"参数名\": \"参数值\"}[[/TOOL]]\n"
         "\n"
-        "格式硬性要求：\n"
-        "1. 开头必须是**两个方括号** `[[`，结尾是 `]]`。**不能写成尖括号** `<` `>`\n"
-        "2. 必须保留 `TOOL:` 前缀，**不能省略**；冒号后不能有空格\n"
-        "3. 工具名用下方 Available Tools 里的英文名，不能翻译、不能改写\n"
-        "4. 无参数时写成 [[TOOL:工具名]][[/TOOL]]\n"
-        "5. 一次可调用多个工具，每个占一行\n"
-        "6. 工具块前后不要加反引号、不要写进代码块\n"
-        "7. **不要**用 <tool_call> / <tool_calls> / </tool_call> 之类的标签把工具块包起来\n"
+        "硬性要求：\n"
+        "1. 开头是**两个方括号** `[[` 结尾 `]]`（**不是尖括号** `<` `>`）\n"
+        "2. 必须保留 `TOOL:` 前缀，冒号后不能有空格\n"
+        "3. 工具名用下方 Available Tools 里的英文名，不能翻译改写\n"
+        "4. 无参数时写 [[TOOL:工具名]][[/TOOL]]\n"
+        "5. 可一次调多个，每个占一行\n"
+        "6. 不要包代码块、不要用 <tool_call> 之类的标签套在外面\n"
         "\n"
-        "正确示例（下面用到的都是本 agent 真实可用的工具）：\n"
-        "无参数时：\n"
+        "示例（都是本 agent 真实可用的工具）：\n"
         + ("[[TOOL:%s]][[/TOOL]]\n" % demo)
-        + "\n有参数时（参数名必须与 Available Tools 里写的完全一致）：\n"
         + demo_arg + "\n"
         "\n"
-        "错误写法（会被当成普通文本，工具不会执行）：\n"
-        + ("<TOOL:%s]] ← 开头写成了尖括号，必须是两个方括号 [[\n" % demo)
-        + ("<tool_call>[[TOOL:%s]][[/TOOL]] ← 外面多套了一层标签\n" % demo)
-        + ("[[%s]] ← 缺少 TOOL: 前缀\n" % demo)
-        + ("[[TOOL: %s]] ← 冒号后多了空格\n" % demo)
-        + ("```[[TOOL:%s]][[/TOOL]]``` ← 包在代码块里" % demo)
+        "错误写法（不执行）："
+        + ("<TOOL:%s]] ← 尖括号 ｜ " % demo)
+        + "<tool_call>…</tool_call> ← 多套了标签 ｜ "
+        + ("[[%s]] ← 少 TOOL: 前缀 ｜ " % demo)
+        + ("[[TOOL: %s]] ← 冒号后有空格 ｜ " % demo)
+        + "```…``` ← 包在代码块里"
     ))
 
     # [P2] 工具列表（简述，详细规范由 load_skill 按需读取）

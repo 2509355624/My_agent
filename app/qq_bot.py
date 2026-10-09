@@ -48,7 +48,8 @@ from app.agent_prompt import build_stable_prompt
 from app.config import (
     BASE_DIR, QQ_AGENT_ID, QQ_BOT_NAME, QQ_BLACKLIST_USERS,
     QQ_CONTEXT_MAX_CHARS, QQ_CONTEXT_MESSAGES,
-    QQ_DEBOUNCE_SECONDS, QQ_GROUP_AT_ONLY, QQ_GROUP_KEYWORDS,
+    QQ_DEBOUNCE_SECONDS, QQ_FORWARD_THRESHOLD, QQ_GROUP_AT_ONLY,
+    QQ_GROUP_KEYWORDS,
     QQ_MAX_CONCURRENCY, QQ_MEMORY_INJECT_LIMIT, QQ_MEMORY_INJECT_MAX_CHARS,
     QQ_PENDING_MAX_CHARS, QQ_PENDING_MAX_ITEMS,
     QQ_PRIVATE_ENABLE, QQ_QUOTE_MAX_CHARS, QQ_TOKEN, QQ_TURN_TIMEOUT,
@@ -1219,16 +1220,40 @@ class SessionRunner:
             if not _note_private_send_failure(self.target, self.target_id, exc):
                 log.warning("发渠道耗尽通知失败 %s：%s", self.target_id, exc)
 
+    def _send_text(self, reply):
+        """发一段文字回复。**超长自动包成「聊天记录」转发卡片。**
+
+        为什么要转卡片：写作类回复动辄几千字，按 `QQ_REPLY_MAX_CHARS`（700）
+        切开会连发十几条，刷屏刷到没法看，中间还夹着「你发了 N 条消息」的
+        系统提示。包成一张转发卡片，QQ 里只占一个气泡，点开才是全文。
+
+        判据只看**长度**，不看内容类型——这样模型完全无感，不需要它自己
+        判断「这次该不该用卡片」。阈值见 `QQ_FORWARD_THRESHOLD`，配 0 关闭。
+
+        卡片发送**失败要退回连发**：卡片是锦上添花的显示效果，不能因为协议端
+        某个版本不支持转发、就把整条回复吞掉。
+        """
+        threshold = QQ_FORWARD_THRESHOLD
+        if threshold > 0 and len(reply) > threshold:
+            try:
+                n = qq_api.send_forward(self.target, self.target_id, reply)
+                log.info("← %s %s 长文 %d 字已包成转发卡片（%d 段）",
+                         self.target, self.target_id, len(reply), n)
+                return
+            except Exception:
+                log.exception("转发卡片发送失败 %s，退回切分连发", self.session_key)
+        send_text = (qq_api.send_group if self.target == "group"
+                     else qq_api.send_private)
+        send_text(self.target_id, reply)
+
     def _deliver(self, sent_by_tool, reply, images, private_chain=None):
         """把结果发回 QQ。图片过一遍 image_out（甩掉工作流元数据），格式看管理页开关。"""
         from app.agents import image_send_format
-        send_text = (qq_api.send_group if self.target == "group"
-                     else qq_api.send_private)
         spoke = False
 
         if not sent_by_tool and reply.strip():
             try:
-                send_text(self.target_id, reply)
+                self._send_text(reply)
                 spoke = True
             except Exception as exc:
                 # 非好友拒收是可预期的策略限制，给一句人话；别的失败照旧留堆栈。
