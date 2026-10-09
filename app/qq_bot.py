@@ -457,6 +457,25 @@ def _session_key(target, target_id):
     return "%s_%s" % (target, target_id)
 
 
+def scene_marker(target):
+    """告诉模型「你现在在私聊还是群聊」。**内容尺度规则全靠它生效。**
+
+    人设第十五节写了「私聊允许成人向 NSFW、群聊完全禁止」，但模型没有
+    任何别的途径知道自己在哪种会话——`build_stable_prompt` 只收 agent_id、
+    不区分场景（同一个 agent 的私聊群聊共用一份人设）。
+
+    不注入这句的后果很具体：群聊里有人起哄让它写，它照人设里「私聊可以写」
+    那半截理解，就真写了——**该静音的场合出声，是最坏的一种错**。
+    所以每轮都显式给一句，且放在 extra_context 最前面（最先被看到）。
+    """
+    if target == "private":
+        return ("[会话场景] 这是**私聊**，只有用户和你两个人。"
+                "按人设第十五节走私聊规则。")
+    return ("[会话场景] 这是**群聊**，有第三人在场。"
+            "按人设第十五节走群聊规则：任何色情内容都不出，"
+            "正文不写、图不出、暗示性的也不发。")
+
+
 # _should_reply 拒绝的原因之一，单独提出来是因为 _dispatch 要按它分流：
 # 只有「没被 @、也没命中触发词」这一类才值得再问一句「那我要不要主动接
 # 一句」——它意味着「这条不是冲机器人来的，但也许可以搭个话」。别的拒绝
@@ -1002,11 +1021,13 @@ class SessionRunner:
         # 只答那一句。走 extra_context 而不是拼进 text：拼进 text 会写进会话
         # 历史，每轮重复堆一份，十几轮就把预算占满；这条通道每轮现取现用、
         # 出流即弃（与状态栏同一处理，见 app/agent.py 的 _status_message）。
-        extra_context = ""
+        extra_context = scene_marker(self.target)
         if self.target == "group":
-            extra_context = recent.format_recent(
+            recent_ctx = recent.format_recent(
                 QQ_AGENT_ID, self.target_id,
                 QQ_CONTEXT_MESSAGES, QQ_CONTEXT_MAX_CHARS)
+            if recent_ctx:
+                extra_context = extra_context + "\n\n" + recent_ctx
         # 长期记忆 / 表情包清单原先注入在这里，2026-09-29 搬到了系统头
         # （见 _stable_blocks）——内容一字不变，但从「每轮必 miss 的尾巴」
         # 挪进了前缀缓存，等于从每轮全价重付变成只付一次。别再挪回来。

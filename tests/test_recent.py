@@ -412,11 +412,19 @@ class RunTurnContextTest(_TmpAgentsMixin, unittest.TestCase):
         with mock.patch.object(qq_bot.image_jobs, "recent_line",
                                return_value=""):
             seen = self._run()
-        self.assertIsNone(seen["extra"])
+        # 2026-10-09 起 extra_context **恒非空**：会话场景标记每轮都注（内容尺度
+        # 规则靠它生效，见 qq_bot.scene_marker）。这里改成断言「没有生图回执」，
+        # 不再断言整体为 None。
+        self.assertNotIn("最近生图", seen["extra"] or "")
 
-    def test_empty_context_passes_none(self):
+    def test_empty_context_still_carries_scene_marker(self):
+        """没有别的上下文时，extra_context 仍带场景标记。
+
+        `_run()` 默认走群聊，所以标记应该是「群聊」那一句。
+        """
         seen = self._run()
-        self.assertIsNone(seen["extra"])
+        self.assertIn("会话场景", seen["extra"])
+        self.assertIn("群聊", seen["extra"])
 
 
 # ─── 注入通道：状态栏 ───────────────────────────────
