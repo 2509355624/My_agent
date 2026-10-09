@@ -162,6 +162,19 @@ class SendForwardPrivateFallbackTest(unittest.TestCase):
         self.note.assert_called_once_with(546587874, 222)
 
 
+class ForwardThresholdConfigTest(unittest.TestCase):
+    """钉死默认阈值。用户 2026-10-09 明确要求「超过 300 字就用卡片」。
+
+    这条不是测逻辑，是测**配置值本身**——阈值改小会显著改变私聊观感
+    （日常闲聊答得长点都会进卡片），这种决定应该被测试挡住而不是
+    悄悄被某次重构改掉。
+    """
+
+    def test_default_threshold_is_300(self):
+        from app import config
+        self.assertEqual(config.QQ_FORWARD_THRESHOLD, 300)
+
+
 class SendTextAutoForwardTest(unittest.TestCase):
     """SessionRunner._send_text：超阈值转卡片，否则走原路。"""
 
