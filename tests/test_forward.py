@@ -24,35 +24,44 @@ class SplitForForwardTest(unittest.TestCase):
         self.assertEqual(qq_api.split_for_forward("   \n\n  "), [])
         self.assertEqual(qq_api.split_for_forward(None), [])
 
-    def test_splits_on_blank_line(self):
+    def test_multi_paragraph_stays_one_block(self):
+        """**整篇一个 node**（2026-10-10 用户要求）。
+
+        多段落也不能切——用户在 QQ 里要能「一次全选、直接复制」，
+        切成多个气泡就没法整块选中了（这是用户抱怨的原话）。
+        """
         text = "第一段\n\n第二段\n\n第三段"
-        self.assertEqual(qq_api.split_for_forward(text),
-                         ["第一段", "第二段", "第三段"])
+        self.assertEqual(qq_api.split_for_forward(text), [text])
 
     def test_single_paragraph_one_node(self):
         self.assertEqual(qq_api.split_for_forward("就一句话"), ["就一句话"])
 
-    def test_multi_newline_treated_as_one_separator(self):
-        """段间空 3 个换行也算一个分隔，不该切出空 node。"""
-        self.assertEqual(qq_api.split_for_forward("A\n\n\n\nB"), ["A", "B"])
+    def test_long_text_well_under_limit_stays_one_block(self):
+        """几千字的正文/提示词必须仍是一整块（常用场景）。"""
+        text = ("masterpiece, best quality, " * 200)   # ≈ 5600 字
+        self.assertGreater(len(text), 5000)
+        blocks = qq_api.split_for_forward(text)
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(blocks[0], text.strip())
 
-    def test_long_paragraph_hard_split(self):
-        """没有空行的超长段落要硬切，不能整块塞一个 node。"""
+    def test_no_word_lost(self):
+        """整块化以后，「不丢字」这条不变量仍要成立。"""
+        text = "甲\n\n乙\n\n丙"
+        blocks = qq_api.split_for_forward(text)
+        self.assertEqual("\n\n".join(blocks), text)
+
+    def test_overflow_still_splits_as_safety_valve(self):
+        """超过单 node 上限时**必须**切——这是「发得出去」的底线，不是排版。
+
+        正常长度不会触发（见上一条），只有真·超长篇才走到这里。
+        """
+        limit = 100
         text = "字" * 250
-        blocks = qq_api.split_for_forward(text, limit=100)
-        self.assertEqual(len(blocks), 3)
+        blocks = qq_api.split_for_forward(text, limit=limit)
+        self.assertGreater(len(blocks), 1)
+        for b in blocks:
+            self.assertLessEqual(len(b), limit)
         self.assertEqual("".join(blocks), text)
-
-    def test_overflow_nodes_merged_into_last(self):
-        """段落数超上限时，尾巴并进最后一个 node——**不丢字**。"""
-        n_limit = qq_api.FORWARD_MAX_NODES
-        pieces = ["第%d段" % i for i in range(n_limit + 10)]
-        blocks = qq_api.split_for_forward("\n\n".join(pieces))
-        self.assertEqual(len(blocks), n_limit)
-        # 最后一块吃下了所有溢出内容
-        for i in range(n_limit - 1, n_limit + 10):
-            self.assertIn("第%d段" % i, blocks[-1])
-        self.assertIn("第0段", blocks[0])
 
 
 class ForwardNodeTest(unittest.TestCase):
@@ -85,11 +94,12 @@ class SendForwardTest(unittest.TestCase):
 
     def test_private_action_and_payload(self):
         n = qq_api.send_forward("private", 546587874, "甲\n\n乙")
-        self.assertEqual(n, 2)
+        self.assertEqual(n, 1)
         action, payload = self.calls[0]
         self.assertEqual(action, "send_private_forward_msg")
         self.assertEqual(payload["user_id"], 546587874)
-        self.assertEqual(len(payload["messages"]), 2)
+        # 多段落也**只出一个 node**（整块可复制，2026-10-10）
+        self.assertEqual(len(payload["messages"]), 1)
         self.assertEqual(payload["messages"][0]["type"], "node")
 
     def test_group_action_and_payload(self):
@@ -98,7 +108,7 @@ class SendForwardTest(unittest.TestCase):
         self.assertEqual(action, "send_group_forward_msg")
         self.assertEqual(payload["group_id"], 233)
         self.assertNotIn("user_id", payload)
-        self.assertEqual(len(payload["messages"]), 3)
+        self.assertEqual(len(payload["messages"]), 1)
 
     def test_empty_text_sends_nothing(self):
         self.assertEqual(qq_api.send_forward("private", 1, ""), 0)
@@ -173,6 +183,27 @@ class ForwardThresholdConfigTest(unittest.TestCase):
     def test_default_threshold_is_300(self):
         from app import config
         self.assertEqual(config.QQ_FORWARD_THRESHOLD, 300)
+
+
+class NodeLimitConfigTest(unittest.TestCase):
+    """钉死单 node 上限。**这是「整块不切」需求的真正开关。**
+
+    2026-10-10 用户抱怨卡片把内容切碎了没法整块复制。原先这个值跟着
+    `QQ_REPLY_MAX_CHARS`(700) 走 —— 一个几千字的提示词会被切成好几块。
+    现在给到 20000，常见长度恒为**一整块**。
+
+    谁要是把它调回 700 之类的值，这个需求立刻回归——所以必须钉住。
+    """
+
+    def test_node_limit_is_large_enough_for_whole_prompts(self):
+        from app import qq_api
+        # 常见生图提示词几百到两千字、写作正文几千字 → 都要装得下
+        self.assertGreaterEqual(qq_api.FORWARD_NODE_LIMIT, 10000)
+
+    def test_a_5000_char_prompt_is_one_block(self):
+        from app import qq_api
+        text = "词" * 5000
+        self.assertEqual(len(qq_api.split_for_forward(text)), 1)
 
 
 class SendTextAutoForwardTest(unittest.TestCase):

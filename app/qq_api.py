@@ -228,14 +228,22 @@ def get_forward_msg(forward_id, timeout=10):
 
 # 一张转发卡片最多塞多少个 node。QQ 客户端对 node 数量有上限（各家实现
 # 在 50~100 之间浮动），超了协议端会直接报错、整条卡片都发不出去。
-# 90 是**留了余量**的保守值：正常写作回复按空行切也就十几段，够用；
-# 万一模型写出上百段，超出的部分合并到最后一个 node，宁可挤一点，
-# 也不能让整张卡片发送失败。
+#
+# 2026-10-10 起**正常路径不会用到这个数**：卡片改成整篇一个 node（见
+# `split_for_forward`），只有极长正文触发安全阀时才会产生多个 node。
+# 保留它作为安全阀的上限，别删。
 FORWARD_MAX_NODES = 90
 
-# 单个 node 的字数上限。转发卡片里每个 node 在客户端会渲染成一条独立
-# 气泡，太长一样会被折叠/截断，按 QQ_REPLY_MAX_CHARS 对齐即可。
-FORWARD_NODE_LIMIT = QQ_REPLY_MAX_CHARS
+# 单个 node 的字数上限——**「整块不切」这条需求的真正开关**。
+#
+# 原先跟着 QQ_REPLY_MAX_CHARS(700) 走，那是「一条普通消息」的上限；
+# 但转发卡片里单个 node 的容量远不止于此（实测 6300 字单 node 端到端
+# 正常送达、可整块选中复制）。跟着 700 走会把一份几千字的提示词切得
+# 七零八落，正是用户 2026-10-10 抱怨的那个毛病。
+#
+# 给 20000：常见写作正文（几千字）和生图提示词（几百到一两千字）都远远
+# 在范围内 → 恒为**一整块**。只有真·超长篇（几万字）才触发切分。
+FORWARD_NODE_LIMIT = 20000
 
 
 # 机器人自己的身份，转发卡片 node 的 user_id / nickname 用它。
@@ -298,32 +306,28 @@ def forward_node(text, user_id=None, nickname=None):
 
 
 def split_for_forward(text, limit=None):
-    """把一段长文切成若干块，每块一个 node。**按空行分段，保持段落完整。**
+    """把长文包成 node。**默认整篇一个 node，不做任何分段。**
 
-    「按空行分段」是三种粒度里唯一对任何正文都成立的：
-      - 有 Markdown 标题时，章节之间本来就隔空行 → 自然切成「章 / 章」；
-      - 纯叙事小说没有标题 → 也能切成一段一泡，不会退化成一整块；
-      - 模型偶尔写出没有空行的整段长文 → 落到 `_atomic_pieces` 里硬切。
+    为什么是整块而不是分段（2026-10-10 用户改的口）：
+    分段后每个 node 在 QQ 里是**独立气泡**，用户想「全选复制」时只能一个
+    气泡一个气泡地点，根本没法一次拿走。用户的典型用法是**让小怪给一段
+    可以直接复制走的提示词**——分段把这件事直接搞废了。
 
-    超长（段落数 > FORWARD_MAX_NODES）时把尾巴全部并进最后一个 node，
-    不丢字、也不让整张卡片因超限发不出去。
+    原先按空行分段是为了「读起来舒服」，但这是**拿可复制性换阅读体验**，
+    而对这个用户来说可复制性更重要。整块一个气泡 = 一次全选 = 直接拿走。
+
+    **保留一个安全阀**：单个 node 有长度上限，超了客户端会截断/发不出去。
+    所以超过 `FORWARD_NODE_LIMIT` 时才不得不切——这是「发得出去」的底线，
+    不是排版选择。正常长度（几千字）不会触发，仍是完整一块。
     """
-    limit = limit or FORWARD_NODE_LIMIT
-    pieces = [p.strip() for p in (text or "").split("\n\n") if p.strip()]
-    if not pieces:
+    text = (text or "").strip()
+    if not text:
         return []
-    # 单块仍可能超长（模型写出一段几万字的无空行长文）→ 复用同一套原子切分
-    blocks = []
-    for p in pieces:
-        if len(p) <= limit:
-            blocks.append(p)
-        else:
-            blocks.extend(_atomic_pieces(p, limit))
-    if len(blocks) > FORWARD_MAX_NODES:
-        head = blocks[:FORWARD_MAX_NODES - 1]
-        head.append("\n\n".join(blocks[FORWARD_MAX_NODES - 1:]))
-        blocks = head
-    return blocks
+    limit = limit or FORWARD_NODE_LIMIT
+    if len(text) <= limit:
+        return [text]
+    # 极长正文：不得已才切，且尽量切成尽量少的块（按段落边界下刀）
+    return _atomic_pieces(text, limit)
 
 
 def send_forward(target, target_id, text, nickname=None, timeout=60):
