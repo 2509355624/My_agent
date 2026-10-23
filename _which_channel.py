@@ -72,6 +72,10 @@ def main(path):
 
     unets = sorted({nd["inputs"].get("unet_name") for nd in wf.values()
                     if nd["class_type"] == "UNETLoader"})
+    # SDXL 渠道（vivid）没有 UNETLoader，底模在 CheckpointLoaderSimple 里。
+    # 只打 UNET 的话它会显示成 "-"，看着像「认不出渠道」。
+    ckpts = sorted({nd["inputs"].get("ckpt_name") for nd in wf.values()
+                    if nd["class_type"] == "CheckpointLoaderSimple"})
     loras = sorted({nd["inputs"].get("lora_name") for nd in wf.values()
                     if nd["class_type"] in ("LoraLoader", "LoraLoaderModelOnly")})
     ks = [(nid, nd["inputs"].get("model"), nd["inputs"].get("steps"),
@@ -86,6 +90,8 @@ def main(path):
     print("文件      : %s" % path)
     print("节点总数  : %d" % len(wf))
     print("底模(UNET): %s" % (unets or "-"))
+    if ckpts:
+        print("底模(CKPT): %s" % ckpts)
     print("LoRA      : %s" % (loras or "-"))
     for nid, ref, steps, den, samp in ks:
         print("KSampler %-3s model=%-10s steps=%-3s denoise=%-5s %s"

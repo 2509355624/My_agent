@@ -135,6 +135,7 @@ def _build_skill_list(agent_id=None):
     但「画风 × 尺寸」的规则在 generate_image 的描述里已经讲过一遍，这里再逐条
     列一遍是纯重复（实测 16 行 ≈ 300 token）。改成一行列出全部渠道名，只起
     「目录」作用——模型知道**存在哪些渠道名**就够，怎么选看工具描述。
+    渠道数按实际扫出来的名字**现算**（2026-10-23 加 vivid 时改的），别写死。
     """
     skill_list = [s for s in list_skills() if agent_store.allows_skill(agent_id, s)]
     if not skill_list:
@@ -161,8 +162,12 @@ def _build_skill_list(agent_id=None):
             continue
         descs.append("- **" + s + "**（" + kind + "）: " + first_line)
     if image_names:
-        descs.insert(0, "- **生图渠道（16 个）**: " + ", ".join(sorted(image_names))
-                     + "　—— 名字 = 画风 × 尺寸，怎么选见 generate_image 工具说明")
+        # 渠道数**现算**，别写死：2026-10-23 加 vivid 时才发现这里是字面量
+        # 「16 个」，而 `_build_skill_list` 本身是按目录扫出来的——数字对不上
+        # 只是文案过期，但会让模型以为自己只有 16 个渠道。
+        descs.insert(0, "- **生图渠道（%d 个）**: " % len(image_names)
+                     + ", ".join(sorted(image_names))
+                     + "　—— 怎么选见 generate_image 工具说明")
     return "\n".join(descs) if descs else "（暂无）"
 
 

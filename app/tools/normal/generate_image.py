@@ -89,6 +89,17 @@ I2I_DENOISE = 0.6
 # **没有 `@kibro`**（ComfyUI 存的是当时那张图的完整词），所以**重导尺寸骨架**时
 # 必须显式传 `--prefix "@kibro, "`，否则脚本识别不出前缀、画风会不对。
 #
+# ── 2026-10-23：加第 17 个渠道 `vivid`（**SDXL，跟上面 16 个不是同一个架构**）──
+# 用户：「v90-saturation-contrast-line 这个工作流给小小怪装上」+ 指定画师串前缀。
+#   - 底模 `unholyDesireMixSinister_v90`（SDXL Checkpoint，自带 CLIP/VAE）；
+#   - **单段**采样：dpmpp_2m / karras / 24 步 / CFG 7 / denoise 1，768×1024，无放大；
+#   - 3 个 LoRA 必须是 **`_XL` 版**（用户文件里写的是 SD1.5 版，挂上去等于没挂）；
+#   - 正向 = **写死的画师串前缀 + `__MULTI_PROMPTS__`**，那串就是画风的全部来源；
+#   - **没有 `workflow_i2i.json`**，所以不在 `_I2I_SKILLS` 里（垫图会明确报不支持）。
+# 结构上是 `CheckpointLoaderSimple` + `LoraLoader`（带 clip 槽），跟 anima 的
+# `UNETLoader` + `LoraLoaderModelOnly` 完全不同 —— 改 `comfy_workflow` 那套
+# 按节点认结构的逻辑时要记得还有这一种形状。
+#
 # 命名依据是**同种子两轮实测**（`_compare_channels.py`，对比图见
 # `D:\AI\ComfyUI\output\_channel_compare.png`）：两轮特征一致 → 是模型特征不是种子运气。
 # 最硬的一条是 `anima_curvy` 的体型差异，两轮都明显。
@@ -552,11 +563,13 @@ def _generate_image(prompt, skill=None, lora=None, source_image="",
     source_note, denoise_txt, uploaded = "", "", ""
     if is_i2i:
         if skill not in _I2I_SKILLS:
+            # ⚠️ 话术里**不许提 qwen_image_v1**：它早已下线、也不在 QQ 白名单里，
+            # 提了模型会真的把它传进来，然后拿到「找不到 Skill」。
+            # 2026-10-23 加 vivid 时顺手修掉（vivid 走的正是这条分支）。
             return ("错误: " + skill + " 不支持图生图（垫图 / 改图）。"
                     "去掉 source_image 按文生图重来；对方确实要垫图，就换一个"
-                    "支持的渠道——**只改画面里的一处、其余保持原样**用 "
-                    "qwen_image_v1，**照那张的构图重画一张本渠道画风的**用"
-                    "常规档 / 高清快档 / 二档。")
+                    "支持的渠道——照那张的构图重画一张，用 "
+                    "anima_clear / hd_fast_clear / hd_2_clear（按对方要的尺寸挑）。")
         # 重绘档吃这个数；qwen 的骨架里 denoise 写死 1、没有 `__DENOISE__`
         # 可替（见模块开头②），所以这里对它是个空操作。
         denoise_txt = "%.2f" % I2I_DENOISE
@@ -741,12 +754,15 @@ tool = {
     "name": "generate_image",
     "description": "调用 ComfyUI 生成图片。**说要画图就必须真的调它**——"
                   "只在回复里写「画着呢 / 在画了」而没有工具块，等于没画。"
-                  "【渠道】共 16 个 = 4 画风（clear 默认最平光 / soft 柔光 / "
-                  "gloss 冷调油光 / curvy 丰腴强光影）× 4 尺寸档（anima_ 小 / "
-                  "hd_fast_ 中大 / hd_2_ 大 / hd_3_ 最大最慢），名字就是两维拼起来"
-                  "（如 hd_fast_curvy），**别编别的渠道名**。不传 skill = anima_clear。"
+                  "【渠道】共 17 个 = 16 个动漫档（4 画风：clear 默认最平光 / soft 柔光 / "
+                  "gloss 冷调油光 / curvy 丰腴强光影，× 4 尺寸档：anima_ 小 / "
+                  "hd_fast_ 中大 / hd_2_ 大 / hd_3_ 最大最慢，名字就是两维拼起来"
+                  "（如 hd_fast_curvy））+ **vivid**（SDXL 浓彩描线：高饱和强对比、"
+                  "线条感重，固定 768×1024，**不支持垫图**），**别编别的渠道名**。"
+                  "不传 skill = anima_clear。"
                   "用户只说「大图 / 高清」→ hd_fast_clear；**只在用户点名画风 / 尺寸，"
-                  "或明确要「更柔 / 更亮 / 更丰满 / 更大」时才换渠道**，平时一律不传。"
+                  "或明确要「更柔 / 更亮 / 更丰满 / 更大 / 更浓更鲜艳」时才换渠道**，"
+                  "平时一律不传。"
                   "【prompt 写法】逗号分隔的标签式英文短句，只写一段（**不要用 --- 分隔**，"
                   "要多个变体就分多次调用）。**必须写完整角色描述**（发型/发色/瞳色/体型/服装/年龄）"
                   "——没有任何渠道自带角色。"
@@ -775,7 +791,7 @@ tool = {
         "type": "object",
         "properties": {
             "prompt": {"type": "string", "description": "逗号分隔的标签式英文短句，只写一段（不要用 --- 分隔）。必须含完整角色描述（发型/发色/瞳色/体型/服装/年龄）。改图时只写一句改动指令，不要把整张图重新描述一遍"},
-            "skill": {"type": "string", "description": "渠道名。不传 = anima_clear。16 个可选 = 4 画风（clear 默认最平光 / soft 柔光 / gloss 冷调油光，也叫 anime2 / curvy 丰腴强光影）× 4 尺寸（anima_ 默认小档 / hd_fast_ 中大 / hd_2_ 大 / hd_3_ 最大最慢），如 hd_fast_curvy。只在用户点名画风或尺寸时才传"},
+            "skill": {"type": "string", "description": "渠道名。不传 = anima_clear。17 个可选 = 16 个动漫档（4 画风 clear 默认最平光 / soft 柔光 / gloss 冷调油光，也叫 anime2 / curvy 丰腴强光影 × 4 尺寸 anima_ 默认小档 / hd_fast_ 中大 / hd_2_ 大 / hd_3_ 最大最慢，如 hd_fast_curvy）+ vivid（SDXL 浓彩描线，高饱和强对比，768×1024，不支持垫图）。只在用户点名画风或尺寸时才传"},
             "lora": {"type": "string", "description": "可选。「文件名:强度」逗号分隔。仅在用户点名要换 lora 时传"},
             "source_image": {"type": "string", "description": "垫图：填 1 = 垫对方本轮引用的那张图。只在明确要改图/垫图时才传；只是引用了图或看图点评都不传。图生图只有「重绘」一种机制：prompt 写完整标签串（把要改的地方写进新描述），做不到只改一处其余不动。hd_3_ 档不支持垫图"},
             "seed": {"type": "integer", "description": "生图种子。只在对方点名要用某个种子重画时才传，平时不传（不传=随机）。同一张图需提示词+渠道+种子都一样"}

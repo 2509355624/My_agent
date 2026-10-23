@@ -148,6 +148,22 @@ def apply_placeholders(api, prefix=None):
             n += 1
     if n:
         changes.append("%d 个 KSampler 的 seed → __SEED__ 占位符" % n)
+
+    # SaveImage 的 filename_prefix **不许带路径分隔符**。
+    #
+    # 用户从 ComfyUI 存的工作流里这个前缀常常带 `/`（如 `v90_color/sat_contrast_line`），
+    # 那样图会被存进 output 的**子目录**；而 `image_out.prepare_for_send` 只发
+    # `filename`、不带 subfolder → 图取不回来，群里永远收不到。
+    # 这个坑 2026-09-30 起踩过三次（SD 渠道 + 两次重建），所以在脚本这层直接拍平。
+    for nid, nd in api.items():
+        if nd.get("class_type") != "SaveImage":
+            continue
+        pfx = nd["inputs"].get("filename_prefix", "")
+        flat = pfx.replace("/", "_").replace("\\", "_").strip("_")
+        if flat != pfx:
+            changes.append("节点%s filename_prefix %r 带路径分隔符 → %r"
+                           "（带 / 的图取不回来，群里收不到）" % (nid, pfx, flat))
+            nd["inputs"]["filename_prefix"] = flat
     return changes, warns
 
 

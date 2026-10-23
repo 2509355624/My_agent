@@ -2084,12 +2084,16 @@ class QqWhitelistTest(unittest.TestCase):
     2026-10-06 私有化：小小怪**只有 anima 一族 16 个渠道**。qwen / krea2 /
     image_gen_v1（SD）/ nai 的说明与白名单项全部下线——工具描述也从 1973
     token 压到约 550 token，不再给模型任何跨族选择。
+
+    2026-10-23 加回**一个**非 anima 渠道 `vivid`（SDXL 单段，用户点名要的
+    v90 工作流）。所以「只有 anima 一族」不再字面成立，但 HIDDEN 里那批
+    仍然是**一个都不许回来**——它们下线是有理由的（跑不动 / 已被替代）。
     """
 
-    # QQ 提供的：16 个动漫渠道（4 画风 × 4 尺寸档）
+    # QQ 提供的：16 个动漫渠道（4 画风 × 4 尺寸档）+ vivid
     VISIBLE = tuple("%s_%s" % (tier, style)
                     for tier in ("anima", "hd_fast", "hd_2", "hd_3")
-                    for style in ("clear", "soft", "gloss", "curvy"))
+                    for style in ("clear", "soft", "gloss", "curvy")) + ("vivid",)
     # QQ 不提供的：已归档的老名字 + 别的族（本次下线）+ draw 专用 / 未上线
     HIDDEN = ("anima", "anima_2", "anima_realskin",
               "qwen_image_v1", "krea2", "image_gen_v1",
@@ -2114,7 +2118,11 @@ class QqWhitelistTest(unittest.TestCase):
             self.assertNotIn(name + "\n", block, name)
 
     def test_description_only_mentions_the_anima_family(self):
-        """描述里不能再出现别的族的渠道名——模型看得到就有可能会传。"""
+        """描述里不能再出现**已下线**族的渠道名——模型看得到就有可能会传。
+
+        ⚠️ `vivid` 是唯一的例外：它是用户 2026-10-23 点名要的 SDXL 渠道，
+        **应该**出现在描述里。所以这里只挡 qwen / krea2 / nai 那三个。
+        """
         import re
         from app.tools.normal.generate_image import tool
         desc = tool["description"]

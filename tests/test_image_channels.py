@@ -923,25 +923,137 @@ class HdChannelTest(unittest.TestCase):
             self.assertIn("_make_hd_channels.py", text,
                           "%s 的 skill.md 没说明是生成脚本产物" % name)
 
-    def test_tool_description_covers_all_sixteen(self):
-        """工具描述要写全 16 个动漫渠道（4 画风 × 4 尺寸档），且数对齐。
+    def test_tool_description_covers_all_seventeen(self):
+        """工具描述要写全 17 个渠道（16 anima 系 + vivid），且数对齐。
 
         2026-10-06 私有化瘦身：这段描述从 1973 token 压到约 550，措辞由
         「16 个动漫渠道」变成「共 16 个 = 4 画风 × 4 尺寸档」。同时 qwen /
         krea2 / SD / nai 等非动漫渠道的说明整体删除——小小怪只有 anima 一族。
+        2026-10-23 加 `vivid`（SDXL 单段）后变 17 个：anima 系仍是 16 个，
+        所以「16 个」和「17 个」**都要在**，否则模型数不清自己有几个渠道。
         """
         from app.tools.normal.generate_image import tool
         desc = tool["description"]
-        self.assertIn("16 个", desc)
+        self.assertIn("17 个", desc)
+        self.assertIn("16 个", desc)     # anima 系那 16 个
         self.assertIn("4 画风", desc)
         for prefix in ("hd_fast_", "hd_2_", "hd_3_"):
             self.assertIn(prefix, desc, "描述里没提到档位 %s" % prefix)
         self.assertIn(DEFAULT_CHANNEL, desc)
+        self.assertIn("vivid", desc, "描述里没提新渠道 vivid")
         self.assertIn(DEFAULT_CHANNEL,
+                      tool["parameters"]["properties"]["skill"]["description"])
+        self.assertIn("vivid",
                       tool["parameters"]["properties"]["skill"]["description"])
         # 已下线的渠道名不该再出现在描述里（不再给模型任何选择余地）
         for gone in ("qwen", "krea2", "nai"):
             self.assertNotIn(gone, desc, "描述里还残留已下线渠道 %s" % gone)
+
+
+class VividChannelTest(unittest.TestCase):
+    """`vivid`：第 17 个渠道，**SDXL 单段**，跟 anima 一族不是同一套骨架。
+
+    2026-10-23 用户给的 `v90-saturation-contrast-line` 工作流 + 指定的画师串前缀。
+    它跟 anima 的差别大到「按 anima 的假设去写断言」会全错（没有二段、没有
+    LatentUpscaleBy、底模是 CheckpointLoaderSimple 不是 UNETLoader），
+    所以单独一组锁。
+
+    这组锁的重点不是「参数好不好看」，而是**三个会让画风整体跑偏的坑**：
+    ① LoRA 必须是 `_XL` 版（SD1.5 版挂 SDXL = 等于没挂）；
+    ② 正向提示词必须保留画师串前缀（那是画风的全部来源）；
+    ③ filename_prefix 不能带 `/`（带了图就取不回来，群里收不到）。
+    """
+
+    PREFIX_MARKS = ("tianliang duohe fangdongye", "ciloranko", "noyu",
+                    "ningen mame", "kedama_milk", "deadflow", "fkey",
+                    "wlop", "year 2023", "disheveled hair",
+                    "photo background", "nekoda_(maoda)")
+    XL_LORAS = ("add_saturation_XL.safetensors",
+                "add_contrast_XL.safetensors",
+                "add_outline_XL.safetensors")
+    # 用户 ComfyUI 文件里写的是这三个 **SD1.5** 版——挂到 SDXL 上等于没挂。
+    SD15_LORAS = ("add_saturation.safetensors",
+                  "hotarucontrast_v100.safetensors",
+                  "FZB_line_weights.safetensors")
+
+    def test_is_a_scannable_image_skill(self):
+        data = load_skill("vivid")
+        self.assertIsNotNone(data, "vivid 加载不到")
+        self.assertEqual(data["kind"], "生图")
+        self.assertIsNotNone(data["workflow"])
+
+    def test_single_stage_sdxl_structure(self):
+        """一个采样器、没有放大节点、底模走 CheckpointLoaderSimple。"""
+        wf = _load("vivid")
+        self.assertEqual(len(_all(wf, "KSampler")), 1, "vivid 是单段，只该有一个 KSampler")
+        self.assertEqual(_all(wf, "LatentUpscaleBy"), [], "vivid 不该有放大节点")
+        self.assertEqual(_all(wf, "UNETLoader"), [], "SDXL 走 Checkpoint，不该有 UNETLoader")
+        base = _base_file(wf, wf[_stage1(wf)]["inputs"]["model"])
+        self.assertEqual(base, "unholyDesireMixSinister_v90.safetensors")
+
+    def test_three_lora_are_the_xl_versions(self):
+        """三个 LoRA 必须是 `_XL` 版——SD1.5 版挂 SDXL 上**等于没挂**。"""
+        wf = _load("vivid")
+        _, chain = _lora_chain(wf)
+        names = sorted(c[1] for c in chain)
+        self.assertEqual(names, sorted(self.XL_LORAS))
+        for bad in self.SD15_LORAS:
+            self.assertNotIn(bad, names, "退回 SD1.5 版 LoRA 了，画风会整个变掉")
+
+    def test_lora_strengths_match_the_users_file(self):
+        wf = _load("vivid")
+        _, chain = _lora_chain(wf)
+        self.assertEqual(len(chain), 3)
+        for _, name, strength in chain:
+            self.assertAlmostEqual(strength, 0.5, msg=name)
+
+    def test_positive_keeps_the_artist_prefix(self):
+        """正向 = **画师串前缀 + `__MULTI_PROMPTS__`**，前缀一个字都不能少。
+
+        那串画师串就是本渠道画风的**全部来源**（用户明确要求「默认带这个前缀」）。
+        删掉 → 出图退化成裸 v90，跟渠道名对不上。
+        """
+        wf = _load("vivid")
+        pos = wf[wf[_stage1(wf)]["inputs"]["positive"][0]]["inputs"]["text"]
+        self.assertTrue(pos.endswith("__MULTI_PROMPTS__"),
+                        "模板末尾必须是 __MULTI_PROMPTS__，否则模型传的词会被丢掉")
+        for mark in self.PREFIX_MARKS:
+            self.assertIn(mark, pos, "画师串前缀里缺了 %r" % mark)
+
+    def test_params_match_the_users_file(self):
+        """24 步 / CFG 7 / dpmpp_2m + karras / 768×1024 —— 照抄用户那份工作流。"""
+        wf = _load("vivid")
+        s = wf[_stage1(wf)]["inputs"]
+        self.assertEqual(s["steps"], 24)
+        self.assertEqual(s["cfg"], 7)
+        self.assertEqual(s["sampler_name"], "dpmpp_2m")
+        self.assertEqual(s["scheduler"], "karras")
+        self.assertEqual(s["denoise"], 1)
+        latent = wf[_one(wf, "EmptyLatentImage")]["inputs"]
+        self.assertEqual((latent["width"], latent["height"]), (768, 1024))
+
+    def test_seed_is_a_placeholder(self):
+        """`__SEED__` 必须是裸占位符，且只有一个采样器 → 只该出现 1 次。"""
+        self.assertEqual(_raw("vivid").count("__SEED__"), 1)
+
+    def test_filename_prefix_has_no_path_separator(self):
+        """带 `/` 的 prefix 会把图存进 output 子目录 → `image_out` 取不回来。"""
+        wf = _load("vivid")
+        pfx = wf[_one(wf, "SaveImage")]["inputs"]["filename_prefix"]
+        self.assertNotIn("/", pfx)
+        self.assertNotIn("\\", pfx)
+
+    def test_not_offered_for_i2i(self):
+        """没有 `workflow_i2i.json`，所以**不能**进图生图白名单。"""
+        from app.tools.normal.generate_image import _I2I_SKILLS
+        self.assertNotIn("vivid", _I2I_SKILLS)
+        self.assertFalse(os.path.exists(
+            os.path.join(SKILLS, "vivid", "workflow_i2i.json")))
+
+    def test_qq_whitelist_includes_it(self):
+        """白名单不列 = 模型看不见，等于没装。"""
+        from app import agents
+        self.assertTrue(agents.allows_skill("qq", "vivid"))
 
 
 if __name__ == "__main__":

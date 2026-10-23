@@ -49,6 +49,9 @@ EXPECT = {
     "hd_fast": (1024, 1536),      # scale_by=1   → 128×192   → 1024×1536
     "hd_2": (1328, 2000),         # scale_by=1.3 → 166×250   → 1328×2000
     "hd_3": (1536, 2304),         # scale_by=1.5 → 192×288   → 1536×2304
+    # 2026-10-23 新增：SDXL 单段渠道（v90 + 3 个 XL LoRA + 写死画师串）。
+    # 画布就是 768×1024，没有放大节点，出图 = 画布。
+    "vivid": (768, 1024),
 }
 
 _args = [a for a in sys.argv[1:] if not a.startswith("--")]
@@ -68,12 +71,17 @@ PROMPT = ("1girl, solo, long black hair, red eyes, black thighhighs, "
           "standing, looking at viewer, hand on hip, "
           "simple grey background, soft studio light, upper body")
 
-# 工作流里所有「加载类」输入 → /object_info 里对应的查询路径
+# 工作流里所有「加载类」输入 → 该字段属于哪类节点。
+#
+# 按**节点自己的 class_type** 查，不按固定类名查：`lora_name` 在 anima 一族是
+# `LoraLoaderModelOnly`，在 SDXL 渠道（vivid）是 `LoraLoader`（还带 clip 槽）。
+# 写死一个类名会把另一种渠道的 LoRA 全判成「不在库」。
 LOADER_INPUTS = {
-    "unet_name": ("UNETLoader", "unet_name"),
-    "lora_name": ("LoraLoaderModelOnly", "lora_name"),
-    "clip_name": ("CLIPLoader", "clip_name"),
-    "vae_name": ("VAELoader", "vae_name"),
+    "ckpt_name": "CheckpointLoaderSimple",
+    "unet_name": "UNETLoader",
+    "lora_name": ("LoraLoaderModelOnly", "LoraLoader"),
+    "clip_name": "CLIPLoader",
+    "vae_name": "VAELoader",
 }
 
 OUT_DIR = r"D:\AI\ComfyUI\output"
@@ -107,14 +115,15 @@ def check_assets(skill, oi):
     print("  本机缺失节点:", missing or "无")
     bad = []
     for nid, node in wf.items():
+        cls = node.get("class_type")
         for field, val in (node.get("inputs") or {}).items():
-            if field in LOADER_INPUTS:
-                cls, key = LOADER_INPUTS[field]
-                pool = _available(oi, cls, key)
-                ok = val in pool
-                print("    %s.%s = %s → %s" % (nid, field, val, "在库" if ok else "!! 不在库"))
-                if not ok:
-                    bad.append("%s.%s=%s" % (nid, field, val))
+            if field not in LOADER_INPUTS:
+                continue
+            pool = _available(oi, cls, field)
+            ok = val in pool
+            print("    %s.%s = %s → %s" % (nid, field, val, "在库" if ok else "!! 不在库"))
+            if not ok:
+                bad.append("%s.%s=%s" % (nid, field, val))
     return missing, bad
 
 
