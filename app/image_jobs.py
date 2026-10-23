@@ -118,7 +118,8 @@ from app import image_log
 from app.cancel import Cancelled, is_cancelled
 from app.config import (COMFY_MIN_FREE_RAM_GB, COMFY_MIN_FREE_VRAM_GB,
                         COMFY_RESTART_MIN_GAP, COMFY_RESTART_WAIT, COMFYUI_URL,
-                        IMAGE_GEN_TIMEOUT, QQ_AGENT_ID, QWEN_COOLDOWN)
+                        IMAGE_GEN_TIMEOUT, QQ_AGENT_ID, QWEN_COOLDOWN,
+                        image_timeout)
 from app.skills import skill_priority
 
 log = logging.getLogger("image_jobs")
@@ -928,7 +929,9 @@ def process(job):
         return
 
     try:
-        entry = wait_done(job.prompt_id, TASK_TIMEOUT)
+        # 时限按渠道走：`miao` 实测 253s，全局 180s 会把它每张都掐掉
+        # （见 config.SKILL_TIMEOUTS）。其余渠道照旧 180s。
+        entry = wait_done(job.prompt_id, image_timeout(job.skill))
     except TimeoutError as exc:
         # 关键：中断 + 从队列摘掉 + 释放显存。串行队列下「当前正在执行」的
         # 就是我们这一张，所以 /interrupt 是准的——这也是改成全局串行之后
@@ -1294,8 +1297,10 @@ def _fail_text(exc, stage="submit", skill=None):
         return ("图没画出来——ComfyUI 中途掉线了（不是画得慢）。"
                 "等它重新起来再让对方重画。")
     if isinstance(exc, TimeoutError):
+        # 数字要跟**这个渠道**的时限一致：`miao` 是 420 秒，写死 TASK_TIMEOUT
+        # 会让对方看到「超过 180 秒」，跟他实际等的时长对不上（2026-10-23）。
         return ("画超时了（超过 %d 秒没出图），已经中断这张。"
-                "麻烦重新生成一次。" % TASK_TIMEOUT)
+                "麻烦重新生成一次。" % image_timeout(skill))
     if stage != "send" and _is_unreachable(exc):
         return ("图没画出来——ComfyUI 没在线（%s 连不上）。"
                 "让对方稍后再试。" % COMFYUI_URL)

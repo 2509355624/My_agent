@@ -923,28 +923,27 @@ class HdChannelTest(unittest.TestCase):
             self.assertIn("_make_hd_channels.py", text,
                           "%s 的 skill.md 没说明是生成脚本产物" % name)
 
-    def test_tool_description_covers_all_seventeen(self):
-        """工具描述要写全 17 个渠道（16 anima 系 + vivid），且数对齐。
+    def test_tool_description_covers_all_eighteen(self):
+        """工具描述要写全 18 个渠道（16 anima 系 + vivid + miao），且数对齐。
 
         2026-10-06 私有化瘦身：这段描述从 1973 token 压到约 550，措辞由
         「16 个动漫渠道」变成「共 16 个 = 4 画风 × 4 尺寸档」。同时 qwen /
         krea2 / SD / nai 等非动漫渠道的说明整体删除——小小怪只有 anima 一族。
-        2026-10-23 加 `vivid`（SDXL 单段）后变 17 个：anima 系仍是 16 个，
-        所以「16 个」和「17 个」**都要在**，否则模型数不清自己有几个渠道。
+        2026-10-23 加 `vivid`（SDXL 单段）+ `miao`（SDXL 皮肤质感）后变 18 个：
+        anima 系仍是 16 个，所以「16 个」和「18 个」**都要在**。
         """
         from app.tools.normal.generate_image import tool
         desc = tool["description"]
-        self.assertIn("17 个", desc)
+        self.assertIn("18 个", desc)
         self.assertIn("16 个", desc)     # anima 系那 16 个
         self.assertIn("4 画风", desc)
         for prefix in ("hd_fast_", "hd_2_", "hd_3_"):
             self.assertIn(prefix, desc, "描述里没提到档位 %s" % prefix)
         self.assertIn(DEFAULT_CHANNEL, desc)
-        self.assertIn("vivid", desc, "描述里没提新渠道 vivid")
-        self.assertIn(DEFAULT_CHANNEL,
-                      tool["parameters"]["properties"]["skill"]["description"])
-        self.assertIn("vivid",
-                      tool["parameters"]["properties"]["skill"]["description"])
+        for extra in ("vivid", "miao"):
+            self.assertIn(extra, desc, "描述里没提新渠道 %s" % extra)
+            self.assertIn(extra,
+                          tool["parameters"]["properties"]["skill"]["description"])
         # 已下线的渠道名不该再出现在描述里（不再给模型任何选择余地）
         for gone in ("qwen", "krea2", "nai"):
             self.assertNotIn(gone, desc, "描述里还残留已下线渠道 %s" % gone)
@@ -1054,6 +1053,148 @@ class VividChannelTest(unittest.TestCase):
         """白名单不列 = 模型看不见，等于没装。"""
         from app import agents
         self.assertTrue(agents.allows_skill("qq", "vivid"))
+
+
+class MiaoChannelTest(unittest.TestCase):
+    """`miao`：第 18 个渠道，SDXL 皮肤质感。
+
+    2026-10-23 用户搬来的安装包（`skills/miao_pack_20261023/`）。它比 vivid 更
+    特殊——**整份工作流没有 KSampler**：采样在自定义节点
+    `BatchPromptImageGenerator` 内部，正向词从 `multi_prompts` 槽进，末端还有
+    一道 2x 超分。按 anima / vivid 的假设写断言会全错。
+
+    锁的是**四类会静默跑偏**的点：
+    ① 采样参数（45 步 / CFG 6 / hires 1536×2304 denoise 0.4）；
+    ② 三个 LoRA 的强度（`add_contrast_XL` 是 **-1 负强度**，改符号画风就反了）；
+    ③ 负面词（写死的眼妆词是「滑嫩」的一半来源，清空就没了）；
+    ④ `EnvString`(节点 55) 不许回来（读 DEEPSEEK_API_KEY，没设就整个渠道报错）。
+    """
+
+    BASE = "miaomiaoRealskin_epsV13.safetensors"
+    UPSCALER = "2x_Ani4Kv2_G6i2_Compact_107500.pth"
+    # LoRA → 期望的 strength_model
+    LORAS = {
+        "add_contrast_XL.safetensors": -1,
+        "add_saturation_XL.safetensors": 0.2,
+        "facial expression style v2.1.safetensors": 0.8,
+    }
+    # 画师串（写在 base_prompt 里，不是正向词模板里）
+    ARTIST_MARKS = ("tianliang_duohe_fangdongye", "ciloranko", "sho_(sho_lwlw)")
+
+    def test_is_a_scannable_image_skill(self):
+        data = load_skill("miao")
+        self.assertIsNotNone(data, "miao 加载不到")
+        self.assertEqual(data["kind"], "生图")
+        self.assertIsNotNone(data["workflow"])
+
+    def test_has_no_ksampler(self):
+        """采样在自定义节点内部 —— 有 KSampler 反而说明同步时选错了工作流。"""
+        wf = _load("miao")
+        self.assertEqual(_all(wf, "KSampler"), [], "miao 不该有 KSampler")
+        self.assertEqual(len(_all(wf, "BatchPromptImageGenerator")), 1)
+
+    def test_base_and_upscaler(self):
+        wf = _load("miao")
+        ckpt = _one(wf, "CheckpointLoaderSimple")
+        self.assertEqual(wf[ckpt]["inputs"]["ckpt_name"], self.BASE)
+        up = _one(wf, "UpscaleModelLoader")
+        self.assertEqual(wf[up]["inputs"]["model_name"], self.UPSCALER)
+        # 超分必须真的接在 SaveImage 上游，否则等于白装
+        self.assertEqual(len(_all(wf, "ImageUpscaleWithModel")), 1)
+
+    def test_three_lora_strengths(self):
+        """`add_contrast_XL` 是 **-1**（降对比）——符号反了画风就翻过来。"""
+        wf = _load("miao")
+        gen = wf[_one(wf, "BatchPromptImageGenerator")]["inputs"]
+        nid = gen["model"][0]
+        found = {}
+        while wf[nid].get("class_type") in LORA_NODES:
+            found[wf[nid]["inputs"]["lora_name"]] = wf[nid]["inputs"]["strength_model"]
+            nid = wf[nid]["inputs"]["model"][0]
+        self.assertEqual(set(found), set(self.LORAS))
+        for name, want in self.LORAS.items():
+            self.assertAlmostEqual(found[name], want, msg=name)
+
+    def test_main_sampling_params(self):
+        wf = _load("miao")
+        s = wf[_one(wf, "BatchPromptImageGenerator")]["inputs"]
+        self.assertEqual((s["width"], s["height"]), (1024, 1536))
+        self.assertEqual(s["steps"], 45)
+        self.assertEqual(s["cfg"], 6)
+        self.assertEqual(s["sampler_name"], "dpmpp_2m")
+        self.assertEqual(s["scheduler"], "karras")
+        self.assertEqual(s["denoise"], 1)
+
+    def test_hires_is_on_at_production_size(self):
+        """hires 关掉的话真实细节只有 1.57MP（2026-10-09 实测 PSNR 51.2dB）。"""
+        wf = _load("miao")
+        s = wf[_one(wf, "BatchPromptImageGenerator")]["inputs"]
+        self.assertTrue(s["enable_hires"], "hires 被关掉了——真实细节会掉到 1.57MP")
+        self.assertEqual((s["hires_width"], s["hires_height"]), (1536, 2304))
+        self.assertAlmostEqual(s["hires_denoise"], 0.4)
+        self.assertEqual(s["hires_steps"], 20)
+
+    def test_positive_goes_through_multi_prompts(self):
+        """正向词不在 CLIPTextEncode 里，走 multi_prompts → PrimitiveStringMultiline。"""
+        wf = _load("miao")
+        gen = wf[_one(wf, "BatchPromptImageGenerator")]["inputs"]
+        src = wf[gen["multi_prompts"][0]]
+        self.assertEqual(src["class_type"], "PrimitiveStringMultiline")
+        self.assertEqual(src["inputs"]["value"], "__MULTI_PROMPTS__")
+
+    def test_base_prompt_keeps_the_artist_string(self):
+        wf = _load("miao")
+        bp = wf[_one(wf, "BatchPromptImageGenerator")]["inputs"]["base_prompt"]
+        for mark in self.ARTIST_MARKS:
+            self.assertIn(mark, bp, "画师串里缺了 %r" % mark)
+
+    def test_negative_prompt_is_not_empty(self):
+        """写死的眼妆负面词是「滑嫩」的一半来源，清空就没了。"""
+        wf = _load("miao")
+        neg = wf[_one(wf, "CLIPTextEncode")]["inputs"]["text"]
+        for word in ("eyeliner", "eyeshadow", "realistic", "3d"):
+            self.assertIn(word, neg)
+        self.assertGreater(len(neg), 100)
+
+    def test_env_string_node_stays_dropped(self):
+        """节点 55 是 `EnvString`（读 DEEPSEEK_API_KEY），没接下游但没设变量就抛错。
+
+        同步时必须带 `--drop 55`；漏了会让整个渠道报一个毫不相关的错。
+        """
+        wf = _load("miao")
+        self.assertEqual(_all(wf, "EnvString"), [])
+
+    def test_seed_is_a_placeholder(self):
+        self.assertEqual(_raw("miao").count("__SEED__"), 1)
+
+    def test_filename_prefix_has_no_path_separator(self):
+        wf = _load("miao")
+        pfx = wf[_one(wf, "SaveImage")]["inputs"]["filename_prefix"]
+        self.assertNotIn("/", pfx)
+        self.assertNotIn("\\", pfx)
+
+    def test_not_offered_for_i2i(self):
+        from app.tools.normal.generate_image import _I2I_SKILLS
+        self.assertNotIn("miao", _I2I_SKILLS)
+
+    def test_qq_whitelist_includes_it(self):
+        from app import agents
+        self.assertTrue(agents.allows_skill("qq", "miao"))
+
+    def test_has_a_longer_timeout_than_the_global_one(self):
+        """miao 实测 253s > 全局 180s —— 不放宽时限它每张都会被掐掉。
+
+        2026-10-23 首轮冒烟就是这么失败的：跑了 193.7s 后报
+        「生成超时 (180s)，这张已经中断」，看着像渠道坏了，其实是时限不够。
+        """
+        from app.config import IMAGE_GEN_TIMEOUT, image_timeout
+        self.assertGreater(image_timeout("miao"), IMAGE_GEN_TIMEOUT,
+                           "miao 的时限必须比全局长，否则必被掐")
+        self.assertGreaterEqual(image_timeout("miao"), 300)
+        # 别的渠道不许被顺带放宽——全局时限是「卡死别堵队列」的保险
+        self.assertEqual(image_timeout("anima_clear"), IMAGE_GEN_TIMEOUT)
+        self.assertEqual(image_timeout("vivid"), IMAGE_GEN_TIMEOUT)
+        self.assertEqual(image_timeout(None), IMAGE_GEN_TIMEOUT)
 
 
 if __name__ == "__main__":

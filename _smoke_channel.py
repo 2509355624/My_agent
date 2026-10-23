@@ -52,6 +52,10 @@ EXPECT = {
     # 2026-10-23 新增：SDXL 单段渠道（v90 + 3 个 XL LoRA + 写死画师串）。
     # 画布就是 768×1024，没有放大节点，出图 = 画布。
     "vivid": (768, 1024),
+    # 2026-10-23 新增：SDXL 皮肤质感渠道。**没有 KSampler**（采样在自定义节点
+    # `BatchPromptImageGenerator` 内部），主采样 1024×1536 → hires 1536×2304
+    # → 2x 超分 → **3072×4608**。全套 ~60~70 秒。
+    "miao": (3072, 4608),
 }
 
 _args = [a for a in sys.argv[1:] if not a.startswith("--")]
@@ -82,6 +86,9 @@ LOADER_INPUTS = {
     "lora_name": ("LoraLoaderModelOnly", "LoraLoader"),
     "clip_name": "CLIPLoader",
     "vae_name": "VAELoader",
+    # miao 的超分模型（`ImageUpscaleWithModel` 上游）。漏了它，超分模型
+    # 没装也照样「体检通过」，要到实跑时才炸。
+    "model_name": "UpscaleModelLoader",
 }
 
 OUT_DIR = r"D:\AI\ComfyUI\output"
@@ -96,10 +103,34 @@ def png_size(path):
             int.from_bytes(head[20:24], "big"))
 
 
+def _combo_options(raw):
+    """从 /object_info 的字段定义里取可选值清单。
+
+    ComfyUI **0.37 起部分节点换了新格式**（2026-10-23 装 miao 时踩到）：
+
+        老格式：["ckpt_name", {"default": ...}]   → 候选在 raw[0]，是个 list
+        新格式：["COMBO", {"options": [...]}]      → 候选在 raw[1]["options"]
+
+    只认老格式的话，新格式那批节点（`UpscaleModelLoader` 就是）的候选会
+    被读成字符串 `"COMBO"`，`val in "COMBO"` 恒为 False →
+    **模型明明在库里却被判成「不在库」**，冒烟直接拒绝跑。
+    """
+    if not isinstance(raw, list) or not raw:
+        return []
+    first = raw[0]
+    if isinstance(first, list):
+        return first
+    if first == "COMBO" and len(raw) > 1 and isinstance(raw[1], dict):
+        opts = raw[1].get("options")
+        if isinstance(opts, list):
+            return opts
+    return []
+
+
 def _available(oi, node, field):
-    """某个加载器字段的可选值清单。"""
+    """某个加载器字段的可选值清单（新旧两种 object_info 格式都认）。"""
     try:
-        return oi[node]["input"]["required"][field][0]
+        return _combo_options(oi[node]["input"]["required"][field])
     except (KeyError, IndexError, TypeError):
         return []
 

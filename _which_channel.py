@@ -97,10 +97,28 @@ def main(path):
         print("KSampler %-3s model=%-10s steps=%-3s denoise=%-5s %s"
               % (nid, ref, steps, den, samp))
         print("           └ 顺链到底模 = %s" % base_file(wf, ref))
+    # miao 这类渠道**没有 KSampler**（采样在自定义节点内部），只打 KSampler
+    # 的话上面几行全是空的，看着像「认不出来」。这里补一条。
+    for nid, nd in sorted(wf.items(), key=lambda x: int(x[0])):
+        if nd["class_type"] != "BatchPromptImageGenerator":
+            continue
+        i = nd["inputs"]
+        print("BatchGen %-3s %sx%s steps=%-3s cfg=%-3s %s/%s denoise=%s"
+              % (nid, i.get("width"), i.get("height"), i.get("steps"),
+                 i.get("cfg"), i.get("sampler_name"), i.get("scheduler"),
+                 i.get("denoise")))
+        print("           └ hires=%s %sx%s denoise=%s steps=%s | seed=%s"
+              % (i.get("enable_hires"), i.get("hires_width"),
+                 i.get("hires_height"), i.get("hires_denoise"),
+                 i.get("hires_steps"), i.get("seed")))
     if lat:
         print("画布      : %sx%s" % (lat[0]["width"], lat[0]["height"]))
     if up:
         print("放大      : scale_by=%s" % up[0].get("scale_by"))
+    upm = [nd["inputs"].get("model_name") for nd in wf.values()
+           if nd["class_type"] == "UpscaleModelLoader"]
+    if upm:
+        print("超分模型  : %s" % upm)
     return 0
 
 

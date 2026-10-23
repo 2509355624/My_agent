@@ -426,6 +426,29 @@ COMFYUI_URL = os.getenv("COMFYUI_URL", "http://127.0.0.1:8188")
 # 队的人先跑——一张卡住的图不该堵着所有人。
 IMAGE_GEN_TIMEOUT = int(os.getenv("IMAGE_GEN_TIMEOUT", "180"))
 
+# ─── 单个渠道的超时覆盖（秒）───────────────────────────
+#
+# 默认走上面的 IMAGE_GEN_TIMEOUT，这里只列**确实比全局时限更慢**的渠道。
+#
+# 为什么需要：`miao`（SDXL 皮肤质感）是 45 步主采样 + hires 1536×2304（20 步）
+# + 2x 超分，本机 6GB 显存实测**整张 253 秒**——比 180 秒长出 40%，不改的话
+# 它每张都必被掐掉，看起来像「这个渠道坏了」。
+#
+# 但也**不该为了它把全局时限抬到 4 分钟**：全局时限是「卡住的任务别堵住整条
+# 队列」的保险，其他 17 个渠道 180 秒绰绰有余，抬全局等于让一次真卡死多占
+# 两分半钟。所以做成按渠道覆盖。
+#
+# 420 是实测 253s 的 1.66 倍，留了冷启动（模型不在显存里要现加载 20~40s）的
+# 余量。想调就设环境变量 `IMAGE_GEN_TIMEOUT_MIAO`。
+SKILL_TIMEOUTS = {
+    "miao": int(os.getenv("IMAGE_GEN_TIMEOUT_MIAO", "420")),
+}
+
+
+def image_timeout(skill=None):
+    """该渠道的等图时限（秒）。没单独配就走全局 IMAGE_GEN_TIMEOUT。"""
+    return SKILL_TIMEOUTS.get(skill or "", IMAGE_GEN_TIMEOUT)
+
 # ─── ComfyUI 内存水位（自动重启）─────────────────────
 #
 # ComfyUI 的常驻内存**只涨不落**：每张图约 +600MB，`/free` 也降不下来
@@ -517,6 +540,12 @@ QWEN_COOLDOWN = float(os.getenv("QWEN_COOLDOWN", "90"))
 # 2026-10-23 又加第 17 个 `vivid`：SDXL（`unholyDesireMixSinister_v90`）**单段**
 # 渠道，24 步 / CFG 7 / dpmpp_2m+karras / 768×1024，3 个 XL LoRA + 写死的画师串，
 # 画风是高饱和强对比描线。它跟 anima 一族**不是同一个架构**，也不支持垫图。
+#
+# 同日再加第 18 个 `miao`：SDXL 皮肤质感（`miaomiaoRealskin_epsV13`），
+# **整份工作流没有 KSampler** —— 采样在自定义节点 `BatchPromptImageGenerator`
+# 内部；主采样 1024×1536 / 45 步 / CFG 6，hires 1536×2304（denoise 0.4），
+# 末端 2x 超分 → 出图 **3072×4608**，本机（RTX 3060 Laptop 6GB）实测**整张 253 秒**
+# ——所以它单独配了 420 秒时限，见上面 `SKILL_TIMEOUTS`。同样不支持垫图。
 #
 # **qwen_image_v1**（2026-10-01 解封）：
 # 2026-09-27 停用它，根因是**内存不足**——一套权重 10.5GB（文本编码器 6018MB +

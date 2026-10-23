@@ -1446,6 +1446,24 @@ class FailTextTest(unittest.TestCase):
         self.assertIn("超时", text)
         self.assertIn("重新生成", text)
 
+    def test_timeout_number_follows_the_channel(self):
+        """超时话术里的秒数必须是**这个渠道**的时限，不能写死全局 180。
+
+        `miao` 实测 253 秒、时限配成 420 秒（`config.SKILL_TIMEOUTS`）。要是
+        话术还报 180，对方会看到「超过 180 秒」却明明等了六七分钟——对不上，
+        看着像机器人算错了。2026-10-23 加 miao 时就是这么漏的。
+        """
+        from app.config import IMAGE_GEN_TIMEOUT, image_timeout
+        exc = TimeoutError("生成超时 (420s)")
+
+        miao = image_jobs._fail_text(exc, skill="miao")
+        self.assertIn(str(image_timeout("miao")), miao)
+        self.assertNotIn("超过 %d 秒" % IMAGE_GEN_TIMEOUT, miao)
+
+        # 没单独配时限的渠道照旧报全局数字
+        plain = image_jobs._fail_text(exc, skill="anima_clear")
+        self.assertIn("超过 %d 秒" % IMAGE_GEN_TIMEOUT, plain)
+
     def test_send_stage_does_not_blame_comfyui(self):
         """投递阶段失败跟 ComfyUI 在不在无关，别往它头上安。"""
         text = image_jobs._fail_text(OSError("down"), stage="send")
@@ -2085,15 +2103,16 @@ class QqWhitelistTest(unittest.TestCase):
     image_gen_v1（SD）/ nai 的说明与白名单项全部下线——工具描述也从 1973
     token 压到约 550 token，不再给模型任何跨族选择。
 
-    2026-10-23 加回**一个**非 anima 渠道 `vivid`（SDXL 单段，用户点名要的
-    v90 工作流）。所以「只有 anima 一族」不再字面成立，但 HIDDEN 里那批
-    仍然是**一个都不许回来**——它们下线是有理由的（跑不动 / 已被替代）。
+    2026-10-23 加回**两个**非 anima 渠道：`vivid`（SDXL 单段，用户点名要的
+    v90 工作流）和 `miao`（SDXL 皮肤质感，用户搬来的安装包）。所以「只有
+    anima 一族」不再字面成立，但 HIDDEN 里那批仍然是**一个都不许回来**——
+    它们下线是有理由的（跑不动 / 已被替代）。
     """
 
-    # QQ 提供的：16 个动漫渠道（4 画风 × 4 尺寸档）+ vivid
+    # QQ 提供的：16 个动漫渠道（4 画风 × 4 尺寸档）+ vivid + miao
     VISIBLE = tuple("%s_%s" % (tier, style)
                     for tier in ("anima", "hd_fast", "hd_2", "hd_3")
-                    for style in ("clear", "soft", "gloss", "curvy")) + ("vivid",)
+                    for style in ("clear", "soft", "gloss", "curvy")) + ("vivid", "miao")
     # QQ 不提供的：已归档的老名字 + 别的族（本次下线）+ draw 专用 / 未上线
     HIDDEN = ("anima", "anima_2", "anima_realskin",
               "qwen_image_v1", "krea2", "image_gen_v1",
@@ -2120,8 +2139,8 @@ class QqWhitelistTest(unittest.TestCase):
     def test_description_only_mentions_the_anima_family(self):
         """描述里不能再出现**已下线**族的渠道名——模型看得到就有可能会传。
 
-        ⚠️ `vivid` 是唯一的例外：它是用户 2026-10-23 点名要的 SDXL 渠道，
-        **应该**出现在描述里。所以这里只挡 qwen / krea2 / nai 那三个。
+        ⚠️ `vivid` 和 `miao` 是仅有的两个例外：都是用户 2026-10-23 点名要的
+        SDXL 渠道，**应该**出现在描述里。所以这里只挡 qwen / krea2 / nai 那三个。
         """
         import re
         from app.tools.normal.generate_image import tool
