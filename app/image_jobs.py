@@ -298,6 +298,18 @@ def queue_depth():
         return len(_queue) + (1 if _running is not None else 0)
 
 
+def queue_state():
+    """agent 侧队列现在有几张在跑 / 在排（**全部渠道**）。
+
+    给状态栏用。worker 串行，所以 running 只会是 0 或 1。
+    与 `queue_depth`（返回一个总数）和 `nai_depth`（只数 nai）都不同：
+    NAI 渠道已下线，`nai_depth` 恒为 0，状态栏拿它当数据源会永远报「空闲」。
+    """
+    with _lock:
+        running = 1 if _running is not None else 0
+        return running, len(_queue)
+
+
 def nai_depth():
     """NAI 渠道现在有几张在跑 / 在排（给状态栏用的本地事实）。
 

@@ -81,25 +81,36 @@ class SnapshotProbeTest(unittest.TestCase):
             self.assertEqual(ses.get.call_count, 4)
 
 
-class NaiLineTest(unittest.TestCase):
-    """状态栏那一行：只报 agent 侧自己的 NAI 队列，不碰 ComfyUI。"""
+class QueueLineTest(unittest.TestCase):
+    """状态栏那一行：只报 agent 侧自己的队列，不碰 ComfyUI。
 
-    def test_nai_busy(self):
-        with mock.patch.object(image_jobs, "nai_depth", return_value=(1, 2)):
-            line = comfy_status.nai_line()
-        self.assertIn("nai: 正在画 1 张、排队 2 张", line)
+    原来是 `nai_line()`，只数 `skill == "nai"` 的任务——NAI 渠道下线后那行
+    恒为「空闲」，等于每轮往模型眼前塞一个叫 nai 的工具名。2026-10-25 改成
+    统计全部渠道，文案也不许再出现 nai。
+    """
 
-    def test_nai_idle(self):
-        with mock.patch.object(image_jobs, "nai_depth", return_value=(0, 0)):
-            line = comfy_status.nai_line()
-        self.assertIn("nai: 空闲", line)
+    def test_busy(self):
+        with mock.patch.object(image_jobs, "queue_state", return_value=(1, 2)):
+            line = comfy_status.queue_line()
+        self.assertIn("正在画 1 张、排队 2 张", line)
+
+    def test_idle(self):
+        with mock.patch.object(image_jobs, "queue_state", return_value=(0, 0)):
+            line = comfy_status.queue_line()
+        self.assertIn("空闲", line)
+
+    def test_does_not_mention_nai(self):
+        """模型会把状态栏里的 nai 当成一个可调用的工具。"""
+        with mock.patch.object(image_jobs, "queue_state", return_value=(0, 0)):
+            line = comfy_status.queue_line()
+        self.assertNotIn("nai", line.lower())
 
     def test_never_probes_comfyui(self):
         # 关键回归：这一行现在是状态栏唯一的动态项，绝不能顺带触发 ComfyUI
         # 探测（每轮一次 = 两次 HTTP）。探测只留给网页状态后台。
-        with mock.patch.object(image_jobs, "nai_depth", return_value=(0, 0)), \
+        with mock.patch.object(image_jobs, "queue_state", return_value=(0, 0)), \
                 mock.patch.object(comfy_status, "_session") as ses:
-            comfy_status.nai_line()
+            comfy_status.queue_line()
         self.assertFalse(ses.get.called)
 
 
@@ -111,19 +122,26 @@ class NoComfyuiLeakTest(unittest.TestCase):
 
 
 class StatusBarWiringTest(unittest.TestCase):
-    """接线测试：build_status_bar 必须真的拼进 NAI 行、且不泄露 ComfyUI 状态。"""
+    """接线测试：build_status_bar 必须真的拼进队列行、且不泄露 ComfyUI 状态。"""
 
-    def test_status_bar_has_nai_but_no_comfyui(self):
+    def test_status_bar_has_queue_but_no_comfyui(self):
         from app import agent_prompt
-        with mock.patch.object(image_jobs, "nai_depth", return_value=(0, 0)):
+        with mock.patch.object(image_jobs, "queue_state", return_value=(0, 0)):
             bar = agent_prompt.build_status_bar()
         self.assertIn("<status_bar>", bar)
-        self.assertIn("nai: 空闲", bar)
+        self.assertIn("queue: 空闲", bar)
         # 行必须在标签内部，不能漏到 </status_bar> 之外
-        self.assertLess(bar.index("nai:"), bar.index("</status_bar>"))
+        self.assertLess(bar.index("queue:"), bar.index("</status_bar>"))
         # 2026-09-29 用户要求：模型不需要、也不该看到本机 ComfyUI 的状态
         self.assertNotIn("comfyui", bar)
         self.assertNotIn("OFFLINE", bar)
+
+    def test_status_bar_never_mentions_nai(self):
+        """2026-10-25：模型从状态栏读到 nai，就去调不存在的 nai 工具。"""
+        from app import agent_prompt
+        with mock.patch.object(image_jobs, "queue_state", return_value=(0, 0)):
+            bar = agent_prompt.build_status_bar()
+        self.assertNotIn("nai", bar.lower())
 
 
 if __name__ == "__main__":

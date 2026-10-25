@@ -195,6 +195,129 @@ def _iter_xml_tool_calls(text):
         yield start, end, name, args
 
 
+# `<tool_call>` 里写 `name: x` + `arguments: {json}`，或干脆一坨 JSON。
+# 2026-10-25 一天内实测到**四种**写法（前两种是 [[TOOL:]] 和 <function=...>）：
+#   <tool_call>
+#   name: nai
+#   arguments: { "prompt": "...", "steps": 28 }
+#   </tool_call>
+#
+#   <tool_call>
+#   {"name": "mcp__tools__nai_generate", "arguments": {...}}
+#   </tool_call>
+#
+#   <tool_call>{"name": "search_tags", "arguments": {"query": "银发"}}
+#   <tool_call>{"name": "search_tags", "arguments": {"query": "蓝眼"}}
+#   ↑ 只开不闭，连着写六个。所以**不能按成对标签切**，得按开头标签切。
+#
+# 不认这些，整块留在正文里发给用户——看起来像「模型没调工具」。
+_NAMEARGS_OPEN_RE = re.compile(r"<\s*tool_calls?\s*>", re.IGNORECASE)
+_NAMEARGS_CLOSE_RE = re.compile(r"<\s*/\s*tool_calls?\s*>", re.IGNORECASE)
+# name 必须顶在行首：`<parameter name="prompt">` 里也有 name，行首锚定正好排除掉。
+_NAMEARGS_NAME_RE = re.compile(r"^\s*name\s*[:=]\s*[\"']?([A-Za-z_]\w*)",
+                               re.IGNORECASE | re.MULTILINE)
+_NAMEARGS_ARGS_RE = re.compile(r"arguments?\s*[:=]\s*", re.IGNORECASE)
+
+
+def _strip_mcp_prefix(name):
+    """去掉模型给工具名加的 MCP 前缀。
+
+    实测（2026-10-25）：模型写过 `mcp__tools__nai_generate`、
+    `mcp__tools__generate_image` —— 它把工具当成 MCP server 暴露的了。
+    不剥前缀，连 `generate_image` 都会因为「名字对不上」被白名单拦掉。
+    """
+    for pre in ("mcp__tools__", "mcp__"):
+        if name.startswith(pre):
+            return name[len(pre):]
+    return name
+
+
+def _braces_at(s):
+    """从 s 开头（已 lstrip）取一个配平的 {…}，取不到返回 None。"""
+    depth = 0
+    for i, ch in enumerate(s):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return s[:i + 1]
+    return None
+
+
+def _iter_name_args_tool_calls(text):
+    """产出 (start, end, name, args)：`<tool_call>` + 名字 + 参数 的各种写法。
+
+    按**开头标签**切段，不依赖闭合标签（模型经常只开不闭）。段内依次试：
+      1. 行首 `name: x` + `arguments: {json}`
+      2. 纯 JSON `{"name": "x", "arguments": {...}}`
+    都试不出来就跳过——`<tool_call><function=...>` 那种老格式会走这里，
+    必须让它安静地跳过，不能误伤。
+    """
+    known = _known_tool_names()
+    lower_map = {n.lower(): n for n in known}
+    opens = list(_NAMEARGS_OPEN_RE.finditer(text or ""))
+    for i, om in enumerate(opens):
+        seg_end = opens[i + 1].start() if i + 1 < len(opens) else len(text)
+        body = text[om.end():seg_end]
+        close_m = _NAMEARGS_CLOSE_RE.search(body)
+        if close_m:
+            body = body[:close_m.start()]
+            seg_end = om.end() + close_m.end()
+
+        # ① 行首 name: / arguments:
+        args_m = _NAMEARGS_ARGS_RE.search(body)
+        head = body[:args_m.start()] if args_m else body
+        nm = _NAMEARGS_NAME_RE.search(head)
+        if nm:
+            raw = _strip_mcp_prefix(nm.group(1))
+            name = raw if raw in known else lower_map.get(raw.lower(), raw)
+            args = {}
+            if args_m:
+                rest = body[args_m.end():].lstrip()
+                if rest.startswith("{"):
+                    got = _braces_at(rest)
+                    if got:
+                        try:
+                            args = json.loads(got)
+                        except json.JSONDecodeError:
+                            args = {}
+            yield om.start(), seg_end, name, args
+            continue
+
+        # ② 纯 JSON
+        stripped = body.strip()
+        obj = None
+        if stripped.startswith("{"):
+            got = _braces_at(stripped)
+            if got:
+                try:
+                    obj = json.loads(got)
+                except json.JSONDecodeError:
+                    obj = None
+        if isinstance(obj, dict) and isinstance(obj.get("name"), str):
+            raw = _strip_mcp_prefix(obj["name"])
+            name = raw if raw in known else lower_map.get(raw.lower(), raw)
+            a = obj.get("arguments")
+            yield om.start(), seg_end, name, a if isinstance(a, dict) else {}
+
+
+def _strip_name_args_blocks(text):
+    """去掉 `<tool_call>name: x + arguments: {json}</tool_call>` 整块。"""
+    spans = [(s, e) for s, e, _n, _a in _iter_name_args_tool_calls(text)]
+    if not spans:
+        return text
+    out = []
+    last = 0
+    for s, e in sorted(spans):
+        if s < last:
+            continue
+        out.append(text[last:s])
+        last = e
+    out.append(text[last:])
+    return "".join(out)
+
+
 def parse_tool_calls(text):
     """从 LLM 回复中解析所有工具调用（支持一次多个）
     兼容格式：
@@ -204,6 +327,7 @@ def parse_tool_calls(text):
     - [[name]]                       （小模型常见的省略前缀写法，需命中注册表）
     - <function=name><parameter=k>v</parameter></function>   （Anthropic 式 XML）
     - <｜｜DSML｜｜ invoke name="x">…（DeepSeek DSML，见 _normalize_dsml）
+    - <tool_call>name: x / arguments: {json}</tool_call>（见 _iter_name_args_tool_calls）
     """
     text = _normalize_dsml(text)
     found = []
@@ -236,6 +360,8 @@ def parse_tool_calls(text):
         found.append((m.start(), {"name": name, "args": args}))
     # 两族混在一段回复里时，按出现位置排，保持模型的原意顺序
     for start, _end, name, args in _iter_xml_tool_calls(text):
+        found.append((start, {"name": name, "args": args}))
+    for start, _end, name, args in _iter_name_args_tool_calls(text):
         found.append((start, {"name": name, "args": args}))
     found.sort(key=lambda p: p[0])
     return [call for _pos, call in found]
@@ -307,8 +433,8 @@ def _strip_tool_blocks(text):
 
     DSML 先归一成 XML 再剥（见 _normalize_dsml）——否则那堆
     `<｜｜DSML｜｜ …>` 会被原样留在正文里发给用户。"""
-    return _strip_xml_tool_blocks(_strip_bracket_tool_blocks(
-        _normalize_dsml(text)))
+    return _strip_name_args_blocks(_strip_xml_tool_blocks(
+        _strip_bracket_tool_blocks(_normalize_dsml(text))))
 
 
 # ─── 生图空头承诺守卫 ────────────────────────────────
@@ -349,7 +475,14 @@ _IMAGE_PROMISE_RE = re.compile(
     # 上游的「发群里」认不出「发**到**群里」「图在群里」「躺在群里」这些变体，
     # 实测漏 5 条；其中「两张都在群里躺着呢」正是群 1041079621 的翻车原句。
     r"已经发到群里|发到群里了|图在群里|在群里躺着|躺在群里|"
-    r"生成好了|生成完了|已经生成|图已经出来"
+    r"生成好了|生成完了|已经生成|图已经出来|"
+    # ── 「正在生成」型（2026-10-25 补）──────────────────────────────
+    # 实测原文（探针 r2）：「正在生成……」—— 一个字工具都没调。
+    # 上面那组只认完成态（生成好了 / 已经生成），进行态全漏了，
+    # 而模型最爱的恰恰是「正在生成……」「生成中……」这种假进度。
+    # 只收带「正在 / 中 / 马上」的完整说法，不收裸的「生成」——
+    # 「生成时间比较长」这种纯解释不能被误伤（同 2026-10-01 收窄的教训）。
+    r"正在生成|生成中|在生成中|马上生成|这就生成|正在跑|跑着呢"
 )
 _IMAGE_REFUSAL_RE = re.compile(
     r"画不了|不画|画不出|没法画|不能画|画不动|别画|不给画|画啥|"
@@ -364,6 +497,18 @@ _IMAGE_REFUSAL_RE = re.compile(
 # 个？」会先被「给你画」吃掉）。
 _IMAGE_OFFER_RE = re.compile(
     r"要不要|用不用|需不需要|需要我|要我|吗[？?]|[？?]\s*$"
+)
+
+# 用户**明确要求出图**的祈使句。只认「动词 + 量词」这种实指写法，
+# 不收裸的「画」——「怎么画」「画风」「画质」这些讨论不能算。
+# 2026-10-25 实测：用户说「帮我画一张：银发蓝眼女生穿白裙…」，模型回了一整套
+# 提示词 + 「如果你告诉我用哪个模型，我可以再精调一版」，一张图都不画。
+# 它没说什么「画着呢」，所以上面那道空头承诺守卫完全拦不到——这是另一类跑偏：
+# **把自己当提示词顾问**。
+_IMAGE_REQUEST_RE = re.compile(
+    r"帮我画|给我画|替我画|帮忙画|画一张|画个|画张|画一幅|"
+    r"来一张|来张|生成一张|生成个|出一张|跑一张|"
+    r"想要画|我要画"
 )
 
 # ⚠️ 2026-10-01：这道守卫的判据「**本轮**没调工具」是 run 级的，而 QQ 路径下
@@ -383,6 +528,22 @@ _IMAGE_CLAIM_NUDGE = (
     "[[TOOL:generate_image]]{\"prompt\": \"<英文标签串>\"}[[/TOOL]]\n"
     "画不了（本群关了 / ComfyUI 掉线 / 对方要的内容不能画）就照实说，"
     "别再说「画着呢」「跑着了」「已经出了」这种话。"
+)
+
+# 「对方明确要求出图，你却只给了提示词」时的退回文案（2026-10-25）。
+# 与上面那条的区别：那条管「谎称在画」，这条管「干脆不画、改成当顾问」。
+_IMAGE_ACTION_NUDGE = (
+    "系统：对方**明确要求画一张图**，但你这一轮只输出了提示词，"
+    "**没有调用 generate_image**。\n"
+    "你是会画图的机器人，不是提示词顾问——本机有 ComfyUI 和 18 个渠道，"
+    "提示词是给 generate_image 用的，不是拿来交付的。\n"
+    "现在二选一：\n"
+    "① 真要画：先 search_tags 查库，再调 generate_image（不传 skill 就是 "
+    "anima_clear）；\n"
+    "② 确实画不了（ComfyUI 掉线 / 对方要的内容不能画）就**直说画不了**，"
+    "别拿提示词糊弄过去。\n"
+    "**不要再问「用哪个模型 / 用 Midjourney 还是 SD」**——本机渠道是固定的，"
+    "没有这些选项。"
 )
 
 
@@ -1115,6 +1276,32 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
                                 "tool_name": "generate_image"})
                 yield {"type": "tool_result", "name": "generate_image",
                        "result": _IMAGE_CLAIM_NUDGE}
+                continue
+
+            # ─── 「要求画图却只给提示词」守卫 ───────────────
+            # 与上面那条的区别：那条管**谎称在画**，这条管**干脆不画、改当顾问**。
+            # 2026-10-25 实测原文：「如果你告诉我用哪个模型（NovelAI V3？
+            # SDXL？Midjourney？），我可以把 prompt 的 tag 格式再精调一版」——
+            # 用户明明说的是「帮我画一张」。
+            #
+            # 判据里 `"```" in reply_text` 是关键：正常的「报槽位等确认」
+            # （人设第二节要求的流程）是几句大白话，**不会用代码块**；
+            # 一旦拿 ``` 包一段提示词交付，就是在当顾问，不是在画图。
+            # 这样既拦得住跑偏，又不会误伤「这样可以吗」那种正常确认。
+            if (reply_text and not tool_calls and not image_tool_used
+                    and not image_nudged and can_generate_image
+                    and "```" in reply_text
+                    and _IMAGE_REQUEST_RE.search(user_input or "")
+                    and not _IMAGE_REFUSAL_RE.search(reply_text)
+                    and not _session_has_image_activity(session_key)):
+                image_nudged = True
+                log.warning("[image-action] 明确要求画图却只给提示词，退回重来：%r",
+                            reply_text[:60])
+                history.append({"role": "tool_result",
+                                "content": _IMAGE_ACTION_NUDGE,
+                                "tool_name": "generate_image"})
+                yield {"type": "tool_result", "name": "generate_image",
+                       "result": _IMAGE_ACTION_NUDGE}
                 continue
 
             if reply_text:

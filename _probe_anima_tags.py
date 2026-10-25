@@ -77,10 +77,19 @@ print("=" * 72)
 print("最终回复：\n" + (reply or "（空）"))
 if _hit:
     p = _hit[-1]
+    raw_prompt = str(p.get("prompt", ""))
+    # 探针拦在 generate_image **之前**，所以这里看到的是模型原样给的 prompt。
+    # 真实出图时 generate_image 内部还有一道质量词兜底（_ensure_quality_tags），
+    # 这里手动跑一遍，才能看出最终交给 ComfyUI 的是什么。
+    try:
+        from app.tools.normal.generate_image import _ensure_quality_tags
+        final_prompt = _ensure_quality_tags(raw_prompt)
+    except Exception:
+        final_prompt = raw_prompt
     print("\n出图参数：%s" % p)
-    # 这两项是官方 6 段里的第 1 段，缺了就是没按规范走——单独点出来，
-    # 免得淹没在一长串标签里看不出来。
-    low = str(p.get("prompt", "")).lower()
+    print("\n模型原样开头：%s" % raw_prompt[:80])
+    print("兜底之后开头：%s" % final_prompt[:80])
+    low = final_prompt.lower()
     print("\n质量词：%s" % ("有" if "masterpiece" in low or "best quality" in low
                           else "**缺**"))
     print("分级标签：%s" % next((t for t in ("nsfw", "explicit", "sensitive", "safe")

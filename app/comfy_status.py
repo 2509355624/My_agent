@@ -74,16 +74,22 @@ def reset_cache():
     _CACHE.update({"ts": 0.0, "online": None, "running": 0, "pending": 0})
 
 
-def nai_line():
-    """状态栏里 NAI 的那一行。
+def queue_line():
+    """状态栏里「本机生图队列」那一行。
 
-    队列有活就报数字，空闲也要明说——机器人对「NAI 跑完没有」的判断全靠这行，
-    不说死它就会去猜。注意这是 **agent 侧自己的队列**（image_jobs），不是
-    ComfyUI 的状态：NAI 是云端调用，ComfyUI 那边根本看不见。
+    队列有活就报数字，空闲也要明说——机器人对「画完没有」的判断全靠这行，
+    不说死它就会去猜。数据源是 **agent 侧自己的队列**（image_jobs），
+    不是 ComfyUI 的 /queue。
+
+    ⚠️ 这行原来叫 `nai_line()`，报的是 `skill == "nai"` 的任务数。NAI 渠道
+    早已下线（agent.json 白名单和 generate_image 的渠道表里都没有它），
+    所以那行**永远是「nai: 空闲（没有在画的 NAI 图）」**——每轮都往模型眼前
+    塞一个叫 nai 的东西，模型就真去调 `nai` / `nai_draw` / `nai_generate`。
+    2026-10-25 探针实测：模型直接说「如果之后绘图工具接上了」，然后不调任何
+    工具，只吐提示词。改成统计全部渠道、文案不提 nai。
     """
     from app import image_jobs     # 局部导入：image_jobs 较重，按需拉起
-    running, pending = image_jobs.nai_depth()
+    running, pending = image_jobs.queue_state()
     if running or pending:
-        return ("nai: 正在画 %d 张、排队 %d 张（NovelAI 云端，与本机 ComfyUI"
-                " 无关）" % (running, pending))
-    return "nai: 空闲（没有在画的 NAI 图）"
+        return "queue: 正在画 %d 张、排队 %d 张（本机 ComfyUI）" % (running, pending)
+    return "queue: 空闲"

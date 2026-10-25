@@ -59,10 +59,40 @@ def _drop_undeclared(tool, args):
     return args
 
 
+def _missing_required(tool, args):
+    """schema 里标了 required 但这次没给的参数名。
+
+    实测（2026-10-25）：模型连着发了 6 次 `search_tags`，`arguments` 全是
+    `{}`，拿到的是 `search_tags() missing 1 required positional argument:
+    'query'` —— 一句 Python 报错。模型看不懂这个，只会继续瞎试。
+
+    缺参数是「模型的输出格式没填全」，不是工具坏了。要回一句它看得懂的：
+    缺哪个、长什么样、补上再调。
+    """
+    req = (tool.get("parameters") or {}).get("required") or []
+    return [k for k in req if k not in args or args[k] in (None, "")]
+
+
 def execute_tool(name, args):
     """执行工具，返回结果字符串"""
     for tool in TOOLS:
         if tool["name"] == name:
+            missing = _missing_required(tool, args)
+            if missing:
+                props = (tool.get("parameters") or {}).get("properties") or {}
+                tips = []
+                for k in missing:
+                    desc = (props.get(k) or {}).get("description") or ""
+                    # 描述可能很长（generate_image.prompt 有几百字），全塞进回执
+                    # 会把上下文顶爆，也没人看得完。只留开头点明「是什么」。
+                    if len(desc) > 40:
+                        desc = desc[:40] + "…"
+                    tips.append("%s（%s）" % (k, desc) if desc else k)
+                log.warning("[tool] %s 缺必填参数：%s", name, missing)
+                return ("参数不全：%s 必须给 %s，这次没有。"
+                        "按上面的写法补上再调一次；**每次调用只填一组参数**，"
+                        "要查多个值就分多次调用。"
+                        % (name, "、".join(tips)))
             try:
                 return tool["function"](**_drop_undeclared(tool, args))
             except Exception as e:

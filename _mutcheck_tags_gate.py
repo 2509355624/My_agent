@@ -17,6 +17,7 @@ PY = r"D:/AI/my_env/Scripts/python.exe"
 AGENT = "app/agent.py"
 REGISTRY = "app/tools/registry.py"
 TAGS = "app/tools/normal/search_tags.py"
+GEN_IMAGE = "app/tools/normal/generate_image.py"
 PERSONA = "agents/qq/prompt.md"
 
 MUTATIONS = [
@@ -50,11 +51,56 @@ MUTATIONS = [
     ("M7 人设改回 NAI 助手", PERSONA,
      "本机渠道是 anima / SDXL，**不是 NovelAI，也没有 nai 这个工具**。",
      "anime / NAI 生图助手。"),
+
+    ("M8 第三种格式不解析", AGENT,
+     '    for start, _end, name, args in _iter_name_args_tool_calls(text):\n'
+     '        found.append((start, {"name": name, "args": args}))',
+     ""),
+
+    ("M9 质量词兜底删掉", GEN_IMAGE,
+     "    prompt = _ensure_quality_tags(prompt)\n",
+     ""),
+
+    ("M10 JSON 块不解析", AGENT,
+     '        if isinstance(obj, dict) and isinstance(obj.get("name"), str):\n'
+     '            raw = _strip_mcp_prefix(obj["name"])\n'
+     '            name = raw if raw in known else lower_map.get(raw.lower(), raw)\n'
+     '            a = obj.get("arguments")\n'
+     '            yield om.start(), seg_end, name, a if isinstance(a, dict) else {}',
+     "        pass"),
+
+    ("M11 MCP 前缀不剥", AGENT,
+     '    for pre in ("mcp__tools__", "mcp__"):\n'
+     "        if name.startswith(pre):\n"
+     "            return name[len(pre):]\n"
+     "    return name",
+     "    return name"),
+
+    ("M12 缺参检查删掉", REGISTRY,
+     "            missing = _missing_required(tool, args)\n"
+     "            if missing:",
+     "            missing = []\n"
+     "            if missing:"),
+
+    ("M13 生成中承诺词删掉", AGENT,
+     '    r"正在生成|生成中|在生成中|马上生成|这就生成|正在跑|跑着呢"',
+     '    r"ZZZ_NEVER_MATCH"'),
+
+    ("M14 只给提示词守卫删掉", AGENT,
+     '                    and "```" in reply_text\n'
+     '                    and _IMAGE_REQUEST_RE.search(user_input or "")',
+     "                    and False"),
+
+    ("M15 状态栏改回 nai", "app/comfy_status.py",
+     '    return "queue: 空闲"',
+     '    return "nai: 空闲（没有在画的 NAI 图）"'),
 ]
 
 
 def run_tests():
-    r = subprocess.run([PY, "_run_tests.py", "tests.test_image_tags_gate"],
+    # 三个模块都要跑：M13/M14 的用例在 test_image_claim，M15 在 test_comfy_status。
+    r = subprocess.run([PY, "_run_tests.py", "tests.test_image_tags_gate",
+                        "tests.test_image_claim", "tests.test_comfy_status"],
                        capture_output=True, text=True, encoding="utf-8",
                        errors="replace")
     return r.returncode == 0, (r.stdout or "") + (r.stderr or "")

@@ -164,6 +164,66 @@ class NoFalsePositiveTest(_GuardRunner):
         self.assertEqual(fake.calls, 1)
 
 
+class PromptOnlyInsteadOfDrawingTest(_GuardRunner):
+    """对方明确要图，模型却只交一份提示词——2026-10-25 实测。
+
+    原文：「如果你告诉我用哪个模型（NovelAI V3？SDXL？Midjourney？），
+    我可以把 prompt 的 tag 格式再精调一版」——用户明明说的是「帮我画一张」。
+    它一个字都没说「画着呢」，所以空头承诺守卫拦不到；这是另一类跑偏：
+    把自己当提示词顾问。
+    """
+
+    PROMPT_ONLY = ("**正向**\n```\n1girl, silver hair, blue eyes\n```\n"
+                   "**负向**\n```\nlowres, bad anatomy\n```\n"
+                   "如果你告诉我用哪个模型，我可以再精调一版")
+
+    def _action_nudges(self):
+        return [m for m in self.history
+                if m.get("role") == "tool_result"
+                and "不是提示词顾问" in (m.get("content") or "")]
+
+    def test_prompt_only_reply_is_blocked(self):
+        fake = self._patch_llm([
+            self.PROMPT_ONLY,
+            '[[TOOL:generate_image]]{"prompt": "1girl"}[[/TOOL]]',
+            "画上了",
+        ])
+        events = self._collect(user_input="帮我画一张银发女生")
+        self.assertNotIn(self.PROMPT_ONLY, self._texts(events))
+        self.assertEqual([e["name"] for e in events if e["type"] == "tool_call"],
+                         ["generate_image"])
+        self.assertEqual(fake.calls, 3)
+        self.assertEqual(len(self._action_nudges()), 1)
+
+    def test_nudge_tells_it_not_to_ask_which_model(self):
+        """「用 Midjourney 还是 SD」是本机不存在的选项，必须明确否掉。"""
+        self._patch_llm([self.PROMPT_ONLY, "画上了"])
+        self._collect(user_input="帮我画一张银发女生")
+        note = self._action_nudges()[0]["content"]
+        self.assertIn("Midjourney", note)
+        self.assertIn("anima_clear", note)
+
+    def test_short_slot_report_still_passes(self):
+        """人设第二节要求的「报槽位 + 问一句」不能被误伤——它不用代码块。"""
+        fake = self._patch_llm(["一个人；银发；白裙；教室窗边。行吗"])
+        events = self._collect(user_input="帮我画一张银发女生")
+        self.assertEqual(self._texts(events), ["一个人；银发；白裙；教室窗边。行吗"])
+        self.assertEqual(fake.calls, 1)
+
+    def test_prompt_advice_without_an_explicit_request_is_untouched(self):
+        """对方只是问「提示词怎么写」，给提示词就是对的。"""
+        fake = self._patch_llm([self.PROMPT_ONLY])
+        events = self._collect(user_input="这种画面提示词怎么写")
+        self.assertEqual(self._texts(events), [self.PROMPT_ONLY])
+        self.assertEqual(fake.calls, 1)
+
+    def test_refusal_passes_through(self):
+        fake = self._patch_llm(["画不了，ComfyUI 掉线了"])
+        events = self._collect(user_input="帮我画一张银发女生")
+        self.assertEqual(self._texts(events), ["画不了，ComfyUI 掉线了"])
+        self.assertEqual(fake.calls, 1)
+
+
 class HonestProgressIsNotABlankPromiseTest(_GuardRunner):
     """本会话真有图在跑时，「还在画 / 出了自动发」是实话，不能退回重来。
 
@@ -288,6 +348,26 @@ class DetectorTest(unittest.TestCase):
         """
         for s in ("好嘞 那就闷头跑 不回头了", "再跑一张", "给你跑一张"):
             self.assertTrue(agent._looks_like_image_promise(s), s)
+
+    def test_matches_generation_progress_claims(self):
+        """「正在生成……」型假进度（2026-10-25 探针实测）。
+
+        原文：模型回了一句「正在生成……」，**一个字工具都没调**。
+        上面那组只认「画」系和完成态的「生成好了 / 已经生成」，进行态全漏，
+        而模型最爱的恰恰是这种「正在生成……」「生成中……」。
+        """
+        for s in ("正在生成……", "生成中", "马上生成", "这就生成",
+                  "正在跑", "跑着呢"):
+            self.assertTrue(agent._looks_like_image_promise(s), s)
+
+    def test_plain_explanation_about_generation_is_not_a_promise(self):
+        """裸的「生成」不能算承诺。
+
+        「出图时间本来就比二档长不少」这种纯解释曾被误判（2026-10-01），
+        补进行态时不能把这个洞重新打开。
+        """
+        for s in ("生成时间比较长", "这个渠道生成质量好", "生成一张大概要四分钟"):
+            self.assertFalse(agent._looks_like_image_promise(s), s)
 
     def test_matches_completion_claims(self):
         """断言「图已经存在 / 已经发出去」——当晚三条假回执原样钉住。"""

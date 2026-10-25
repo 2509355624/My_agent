@@ -441,11 +441,15 @@ def build_status_bar(message_count=0, last_tool="none", agent_id=None):
         "session_messages: " + str(message_count),
         "last_tool: " + last_tool,
         "skills_available: " + str(skill_count),
-        # 状态栏里只留 NAI 队列行——它读的是 agent 侧自己的队列，不是 ComfyUI
-        # 的状态。ComfyUI 的实时死活不再给模型看（2026-09-29 用户要求）：入队
-        # 回执由 generate_image 的返回值给，跑完的回执由 image_jobs.recent_line
-        # 给，模型不需要、也不该从状态栏去猜本机画图服务的状态。
-        comfy_status.nai_line(),
+        # 状态栏里只留本机生图队列行——它读的是 agent 侧自己的队列，不是
+        # ComfyUI 的状态。ComfyUI 的实时死活不再给模型看（2026-09-29 用户要求）：
+        # 入队回执由 generate_image 的返回值给，跑完的回执由
+        # image_jobs.recent_line 给，模型不需要、也不该从状态栏去猜本机画图
+        # 服务的状态。
+        # ⚠️ 这行原来叫 nai_line()、内容是「nai: 空闲」——NAI 渠道早下线了，
+        # 那行恒为「空闲」，等于每轮给模型塞一个叫 nai 的工具名（2026-10-25
+        # 实测模型据此去调 nai / nai_draw）。已换成 queue_line()。
+        comfy_status.queue_line(),
         "</status_bar>",
     ]
     return "\n".join(lines)

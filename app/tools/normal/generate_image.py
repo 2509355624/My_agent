@@ -448,6 +448,25 @@ def _canvas_long_side(workflow):
     return None
 
 
+# 官方 model card 推荐的质量词。只认这几个：`very aesthetic` / `absurdres`
+# 是 NAI 那套的词，模型常顺手写，但它们**不算**官方质量词，不能当「已经写了」。
+_QUALITY_TAGS = ("masterpiece", "best quality", "score_7")
+_QUALITY_PREFIX = "masterpiece, best quality"
+
+
+def _ensure_quality_tags(prompt):
+    """prompt 里没有官方质量词就补在最前面。
+
+    为什么要在代码层兜：18 个渠道的模板全都没有质量词（见调用处的注释），
+    全靠模型自己写，而 flash 模型实测大约一半轮次会漏。漏了不会报错，
+    只是出图发素——这种「不报错的退化」最难发现，所以不赌模型自觉。
+    """
+    low = (prompt or "").lower()
+    if any(t in low for t in _QUALITY_TAGS):
+        return prompt
+    return _QUALITY_PREFIX + (", " + prompt if prompt else "")
+
+
 def _generate_image(prompt, skill=None, lora=None, source_image="",
                     denoise=None, seed=None, use_character=None):
     # `denoise`：**只有 NAI 图生图**消费它（见下面的 `_nai_strength(denoise)`）。
@@ -605,6 +624,13 @@ def _generate_image(prompt, skill=None, lora=None, source_image="",
     # __MULTI_PROMPTS__ 可以独占一个 JSON 字符串，也可以嵌在更大字符串里
     # （如节点 4 = "@kibro, __MULTI_PROMPTS__"，工作流自带固定画风/触发词前缀）。
     # 统一按「字符串内部转义替换」处理，两种都兼容。
+    # ─── 质量词兜底 ─────────────────────────────────────
+    # 官方 model card 要求 prompt 以 `masterpiece, best quality` 打头，而
+    # **18 个渠道的模板里一个都没内置**（anima 系是 `@kibro,
+    # __MULTI_PROMPTS__`，miao 只有睫毛细节，vivid 只有画师串）。
+    # 2026-10-25 探针实测：模型大约一半的轮次会漏写质量词，漏了出图明显发素。
+    # 这里兜一道——没有就补、有就不动。
+    prompt = _ensure_quality_tags(prompt)
     prompt_escaped = prompt.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n').replace('\r', '')
     workflow_str = workflow_str.replace("__MULTI_PROMPTS__", prompt_escaped)
     # 连引号一起换掉：ComfyUI 的 KSampler.seed 是 INT 字段，只替内容、留着引号

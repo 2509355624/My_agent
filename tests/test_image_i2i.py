@@ -421,7 +421,13 @@ class I2IFlowTest(_I2IRunner, unittest.TestCase):
         self.assertNotIn("垫的是", out)
         texts = [n["inputs"].get("text") for n in wf.values()
                  if n["class_type"] == "CLIPTextEncode"]
-        self.assertIn("@kibro, 1girl, solo", texts)   # 模板前缀没被弄丢
+        # 模板前缀（画师串）不能丢；质量词由 generate_image 的兜底补在最前面
+        # （18 个渠道模板都没内置质量词，见 _ensure_quality_tags）。
+        # 分开断言，不钉死拼接后的完整字符串——顺序变了不该红。
+        joined = " ".join(t for t in texts if t)
+        self.assertIn("@kibro,", joined)
+        self.assertIn("1girl, solo", joined)
+        self.assertIn("masterpiece, best quality", joined)
 
     def test_source_image_switches_to_i2i(self):
         """给了源图：骨架换成 LoadImage → VAEEncode → 一段采样。"""

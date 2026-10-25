@@ -239,6 +239,199 @@ class UndeclaredArgsTest(unittest.TestCase):
         self.assertEqual(called, {"a": 1})
 
 
+class NameArgsFormatTest(unittest.TestCase):
+    """第三种变体：`<tool_call>` + `name: x` + `arguments: {json}`。
+
+    实测（2026-10-25，第二次探针）：
+        <tool_call>
+        name: nai
+        arguments: { "prompt": "...", "steps": 28 }
+        </tool_call>
+    既不是 [[TOOL:]] 也不是 <function=...>，也不是 DSML。不认这种，
+    整块留在正文里，用户看到的就是一段像 JSON 的乱码。
+    """
+
+    RAW = (
+        "我来帮你画这张。\n\n"
+        "<tool_call>\n"
+        "name: generate_image\n"
+        'arguments: {\n  "prompt": "1girl, silver hair",\n  "steps": 28\n}\n'
+        "</tool_call>\n\n"
+        "出图后可以告诉我。"
+    )
+
+    def test_parses_name_and_arguments(self):
+        got = agent.parse_tool_calls(self.RAW)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["name"], "generate_image")
+        self.assertEqual(got[0]["args"]["prompt"], "1girl, silver hair")
+        self.assertEqual(got[0]["args"]["steps"], 28)
+
+    def test_block_is_stripped_from_the_visible_text(self):
+        out = agent._strip_tool_blocks(self.RAW)
+        self.assertNotIn("tool_call", out)
+        self.assertNotIn("arguments", out)
+        self.assertIn("我来帮你画这张", out)
+        self.assertIn("出图后可以告诉我", out)
+
+    def test_does_not_break_the_function_style_block(self):
+        """`<tool_call><function=...>` 是老格式，不能被新解析器抢走。"""
+        raw = ('<tool_call><function=generate_image>'
+               "<parameter=prompt>1girl</parameter></function></tool_call>")
+        got = agent.parse_tool_calls(raw)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["name"], "generate_image")
+        self.assertEqual(got[0]["args"]["prompt"], "1girl")
+
+    def test_parameter_name_is_not_mistaken_for_tool_name(self):
+        """`<parameter name="prompt">` 里也有 name，不能当成工具名。"""
+        raw = ('<tool_call>\n<function=generate_image>\n'
+               '<parameter name="prompt">1girl</parameter>\n'
+               "</function>\n</tool_call>")
+        got = agent.parse_tool_calls(raw)
+        self.assertEqual([c["name"] for c in got], ["generate_image"])
+
+    def test_unclosed_blocks_are_all_parsed(self):
+        """只开不闭、连着写好几个——2026-10-25 探针实测原文。
+
+        ```
+        <tool_call>
+        {"name": "search_tags", "arguments": {"query": "银发"}}
+        <tool_call>
+        {"name": "search_tags", "arguments": {"query": "蓝眼"}}
+        ```
+        六个 `<tool_call>`、零个闭合。按成对标签切的话一个都解析不到，
+        模型就会「查库 0 次」然后整段乱码发给用户。
+        """
+        raw = "\n".join('<tool_call>\n{"name": "search_tags", '
+                        '"arguments": {"query": "q%d"}}' % i for i in range(3))
+        got = agent.parse_tool_calls(raw)
+        self.assertEqual([c["args"]["query"] for c in got], ["q0", "q1", "q2"])
+        self.assertEqual(agent._strip_tool_blocks(raw).strip(), "")
+
+    def test_plain_text_is_not_touched(self):
+        self.assertEqual(agent.parse_tool_calls("今天天气不错"), [])
+        self.assertEqual(agent._strip_tool_blocks("今天天气不错"), "今天天气不错")
+
+    def test_json_block_with_mcp_prefix(self):
+        """第四种变体：块内是纯 JSON，工具名还带 MCP 前缀。
+
+        实测原文：`{"name": "mcp__tools__nai_generate", "arguments": {...}}`。
+        不剥前缀的话，连 `mcp__tools__generate_image` 都会被白名单拦掉——
+        名字对不上，模型却以为自己调对了。
+        """
+        raw = ('<tool_call>\n{"name": "mcp__tools__generate_image", '
+               '"arguments": {"prompt": "1girl"}}\n</tool_call>')
+        got = agent.parse_tool_calls(raw)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["name"], "generate_image")
+        self.assertEqual(got[0]["args"]["prompt"], "1girl")
+
+    def test_json_block_with_unknown_tool_keeps_raw_name(self):
+        """不存在的工具要原样透出，好让执行层回一句「没有这个工具」。"""
+        raw = ('<tool_call>\n{"name": "mcp__tools__nai_generate", '
+               '"arguments": {"prompt": "1girl"}}\n</tool_call>')
+        got = agent.parse_tool_calls(raw)
+        self.assertEqual(got[0]["name"], "nai_generate")
+
+
+class MissingRequiredArgsTest(unittest.TestCase):
+    """缺必填参数要回一句模型看得懂的话。
+
+    实测（2026-10-25）：模型连发 6 次 `search_tags`，`arguments` 全是 `{}`，
+    拿到的是 `missing 1 required positional argument: 'query'` —— 一句 Python
+    报错。模型看不懂，只会继续瞎试。
+    """
+
+    def test_missing_query_says_what_to_give(self):
+        from app.tools.registry import execute_tool
+        out = execute_tool("search_tags", {})
+        self.assertIn("参数不全", out)
+        self.assertIn("query", out)
+        self.assertNotIn("positional argument", out)
+
+    def test_missing_prompt_does_not_dump_the_whole_description(self):
+        """prompt 的描述有几百字，全塞回执会把上下文顶爆。"""
+        from app.tools.registry import execute_tool
+        out = execute_tool("generate_image", {})
+        self.assertIn("参数不全", out)
+        self.assertLess(len(out), 300)
+
+    def test_required_args_present_goes_through(self):
+        from app.tools.registry import execute_tool
+        out = execute_tool("search_tags", {"query": "长发"})
+        self.assertNotIn("参数不全", out)
+
+
+class QualityTagsTest(unittest.TestCase):
+    """质量词兜底：18 个渠道模板全都没内置质量词。
+
+    anima 系是 `@kibro, __MULTI_PROMPTS__`，miao 只有睫毛细节，vivid 只有
+    画师串——模型不写就真没有。实测大约一半轮次会漏，漏了不报错、只是出图
+    发素，属于最难发现的退化。
+    """
+
+    def test_adds_prefix_when_missing(self):
+        from app.tools.normal.generate_image import _ensure_quality_tags
+        self.assertEqual(_ensure_quality_tags("1girl, silver hair"),
+                         "masterpiece, best quality, 1girl, silver hair")
+
+    def test_keeps_prompt_that_already_has_it(self):
+        from app.tools.normal.generate_image import _ensure_quality_tags
+        p = "masterpiece, best quality, 1girl"
+        self.assertEqual(_ensure_quality_tags(p), p)
+
+    def test_score_7_counts_as_quality(self):
+        from app.tools.normal.generate_image import _ensure_quality_tags
+        p = "score_7, 1girl"
+        self.assertEqual(_ensure_quality_tags(p), p)
+
+    def test_absurdres_alone_does_not_count(self):
+        """NAI 那套的词不算官方质量词，不能因为写了它就不补。"""
+        from app.tools.normal.generate_image import _ensure_quality_tags
+        got = _ensure_quality_tags("very aesthetic, absurdres, 1girl")
+        self.assertTrue(got.startswith("masterpiece, best quality"))
+
+    def test_empty_prompt_still_gets_tags(self):
+        from app.tools.normal.generate_image import _ensure_quality_tags
+        self.assertEqual(_ensure_quality_tags(""), "masterpiece, best quality")
+
+    def test_generate_image_actually_calls_it(self):
+        """接线测试：只测 _ensure_quality_tags 抓不到「调用点被删了」。
+
+        2026-10-25 的 mutation check 就是这么漏的——函数还在、测试还绿，
+        但 _generate_image 里那行调用没了，等于白兜。
+        这里拦在 enqueue 之前，直接看交给 ComfyUI 的工作流里有没有质量词。
+        """
+        from app import image_jobs
+        from app.tools.normal import generate_image as gi
+
+        captured = {}
+
+        class _Job:
+            tag = "#1"
+
+            def wait(self):
+                return {"outputs": {}}
+
+        def _fake_enqueue(target, target_id, workflow, skill, **kw):
+            captured["wf"] = workflow
+            return _Job(), None
+
+        with mock.patch.object(image_jobs, "comfy_alive", lambda: True), \
+             mock.patch.object(image_jobs, "find_pending_duplicate",
+                               lambda *a, **k: None), \
+             mock.patch.object(image_jobs, "enqueue", _fake_enqueue), \
+             mock.patch.object(gi, "_charge_quota", lambda *a: ""), \
+             mock.patch.object(gi, "_send_submit_notice", lambda *a, **k: None):
+            gi._generate_image("1girl, silver hair", skill="anima_clear")
+
+        self.assertIn("wf", captured, "没走到 enqueue，用例前提不成立")
+        text = json.dumps(captured["wf"])
+        self.assertIn("masterpiece", text)
+        self.assertIn("best quality", text)
+
+
 class PersonaHasNoStaleChannelTest(unittest.TestCase):
     """人设里不能再有「NAI 生图助手」这种死指令。
 
