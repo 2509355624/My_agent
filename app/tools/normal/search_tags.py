@@ -47,6 +47,17 @@ def _iter_rows():
                 yield parts[0], parts[1], parts[2]
 
 
+def _norm(s):
+    """标签名归一：下划线 / 连字符 / 连续空白一律当单个空格，大小写不敏感。
+
+    库里的标签是 booru 写法（`silver-haired_girl`），而 prompt 里写的是
+    空格（`silver hair`）。模型自然按 prompt 的写法去查——2026-10-25 实测：
+    「silver hair」「blue eyes」「white dress」**全部零命中**，可它们明明就在
+    库里，只是分隔符不同。不归一的话模型查十几次有一半是白查。
+    """
+    return " ".join(s.replace("_", " ").replace("-", " ").lower().split())
+
+
 def _match(query, mode):
     """按模式过滤，返回 (精确命中, 模糊命中)。
 
@@ -55,13 +66,12 @@ def _match(query, mode):
     - mode=auto 两列都试（先精确后模糊）
     """
     q = (query or "").strip()
-    ql = q.lower()
+    ql = _norm(q)
     exact, fuzzy = [], []
     if not q:
         return exact, fuzzy
 
     for name, cn, cat in _iter_rows():
-        name_l = name.lower()
         hit_exact = False
         hit_fuzzy = False
         if mode in ("auto", "cn"):
@@ -70,9 +80,10 @@ def _match(query, mode):
             elif q in cn:
                 hit_fuzzy = True
         if not hit_exact and mode in ("auto", "en"):
-            if name_l == ql:
+            name_n = _norm(name)
+            if name_n == ql:
                 hit_exact = True
-            elif ql in name_l:
+            elif ql and ql in name_n:
                 hit_fuzzy = True
         if hit_exact:
             exact.append((name, cn, cat))

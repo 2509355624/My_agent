@@ -65,6 +65,58 @@ _XML_PARAM_RE = re.compile(
     re.DOTALL | re.IGNORECASE)
 
 
+_DSML_TAG_RE = re.compile(r"<(/)?[｜|]{2}\s*DSML\s*[｜|]{2}\s*([^>]*)>", re.IGNORECASE)
+
+
+def _normalize_dsml(text):
+    """把 DeepSeek 的 DSML 文本工具调用归一成标准 XML。
+
+    DeepSeek 系模型有时不走我们的 `[[TOOL:name]]` 文本协议，而是吐出它训练时
+    见过的 DSML：`<｜｜DSML｜｜ invoke name="generate_image">`（`｜` 是全角
+    竖线 U+FF5C）。不归一的话 parse_tool_calls 完全看不见这些调用——
+    2026-10-25 探针实测：模型明明输出了完整的一次生图调用，却被当成正文丢掉，
+    用户看到满屏乱码标签，还以为它"没调工具"。
+
+    归一目标就是下面那套正则本来就能认的形态：
+      `<｜｜DSML｜｜ calls>`                     → `<tool_call>`
+      `<｜｜DSML｜｜ invoke name="x">`            → `<invoke name="x">`
+      `<｜｜DSML｜｜ parameter name="k" string="true">` → `<parameter name="k">`
+      `</｜｜DSML｜｜ invoke>`                    → `</invoke>`
+
+    `string="true"` 这个属性必须摘掉：_XML_PARAM_RE 认的是
+    `<parameter name="k">`，多一个属性就匹配不上，参数会整段丢失。
+    """
+    if not text or "DSML" not in text:
+        return text
+
+    def _sub(m):
+        is_close = bool(m.group(1))
+        inner = m.group(2).strip()
+        if is_close:
+            # </｜｜DSML｜｜ calls> 要变 </tool_call>，其余按标签名闭合
+            return ("</tool_call>" if inner.lower() == "calls"
+                    else "</" + inner + ">")
+        if inner.lower() == "calls":
+            return "<tool_call>"
+        inner = re.sub(r'\s+string\s*=\s*"[^"]*"', "", inner)
+        return "<" + inner + ">"
+
+    return _DSML_TAG_RE.sub(_sub, text)
+
+
+def _tags_gate_on(agent_id):
+    """生图前是否强制「先查库」。
+
+    两个条件都满足才开：这个 agent 能画图、也能查库。只能画不能查的
+    （比如别的入口配了生图没配 search_tags）开了门就永远放不出去。
+
+    抽成函数是为了让「去重」「白名单」这些与查库无关的测试能单独 patch 掉它
+    ——它们本来就在假设「生图调用会直接执行」，不该被这条新规矩连坐。
+    """
+    return (agent_store.allows_tool(agent_id, "generate_image")
+            and agent_store.allows_tool(agent_id, "search_tags"))
+
+
 def _known_tool_names():
     """已注册工具名集合（懒加载，避免循环导入）"""
     global _TOOL_NAMES
@@ -151,7 +203,9 @@ def parse_tool_calls(text):
     - [[TOOL: name]] / [[TOOL:NAME]] （容忍空白与大小写）
     - [[name]]                       （小模型常见的省略前缀写法，需命中注册表）
     - <function=name><parameter=k>v</parameter></function>   （Anthropic 式 XML）
+    - <｜｜DSML｜｜ invoke name="x">…（DeepSeek DSML，见 _normalize_dsml）
     """
+    text = _normalize_dsml(text)
     found = []
     for m, name in _iter_tool_tags(text):
         rest = text[m.end():]
@@ -249,8 +303,12 @@ def _strip_tool_blocks(text):
 
     两族依次过：`[[TOOL:...]]` 家族沿用原来那套精确界定，Anthropic 式 XML
     家族（见 _iter_xml_tool_calls）另走一遍。分两遍而不是揉在一起，是为了
-    完全不改动已经在跑的方括号逻辑。"""
-    return _strip_xml_tool_blocks(_strip_bracket_tool_blocks(text))
+    完全不改动已经在跑的方括号逻辑。
+
+    DSML 先归一成 XML 再剥（见 _normalize_dsml）——否则那堆
+    `<｜｜DSML｜｜ …>` 会被原样留在正文里发给用户。"""
+    return _strip_xml_tool_blocks(_strip_bracket_tool_blocks(
+        _normalize_dsml(text)))
 
 
 # ─── 生图空头承诺守卫 ────────────────────────────────
@@ -355,6 +413,24 @@ _REPEAT_CALL_NOTE = (
     "再提交只会多出一张重复的图，所以被拦下了。"
     "**不要再调 generate_image**，也别跟对方解释什么「重复」；"
     "直接把想说的话说完就收尾（图会自己发到会话里）。"
+)
+
+# 生图前「先查库」门禁的拒绝话术（见循环里 generate_image 那个分支）。
+# 为什么要有这道门：人设第四节、_TOOL_HINTS、generate_image 的工具描述里
+# 一共写了 4 处「先查库」，2026-10-25 拿真模型探针实测——**一次都没查**，
+# 直接调 generate_image，还顺手塞了 negative_prompt / steps / cfg_scale
+# 这些本工具根本没有的参数（按 SD WebUI 的习惯猜的）。小模型对祈使句的
+# 遵循度就是这么低，所以改成执行层硬挡：第一次拦下、把该做什么说清楚，
+# 下一轮它真查过了才放行。
+_TAGS_GATE_NOTE = (
+    "系统：这次调用**没有执行**——这张图还没查过标签库。\n"
+    "按人设第四节的流程：先调 search_tags 把画面要素**逐个**查成库内真实标签"
+    "（中文查不到就换更短的词或英文片段再查一次），"
+    "再带着查到的标签重新调 generate_image。\n"
+    "例：query=\"长发\"、query=\"白裙\"、query=\"教室\"。\n"
+    "**查 4~6 次就够**（发色、瞳色、服装、动作、场景、光线各一次），"
+    "不要逐字查、也不要反复重查同一个词——每次 0.4 秒，查三十次光查库就要十几秒。\n"
+    "只传 prompt / skill / lora / source_image / seed 这几个参数，别的不要传。"
 )
 
 
@@ -897,6 +973,15 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
     # 该 agent 有没有生图工具——没有就根本不该触发这道守卫（写作 agent 说
     # 「画着呢」是另一回事，不归这里管）。
     can_generate_image = agent_store.allows_tool(agent_id, "generate_image")
+    # 生图前「先查库」门禁的状态（见 _TAGS_GATE_NOTE）。
+    # _turn_tools_ok：本轮**真正执行过**的工具名（被门禁/白名单拦下的不算）。
+    # _tags_gate_used：只挡一次。模型死活不查时不能把这条消息卡死——宁可
+    #   少查一次也要能出图，第二次直接放行并记日志。
+    # tags_gate_on：生图前要不要强制先查库（见 _tags_gate_on）。只能画不能查
+    #   的 agent 不开这道门，否则每次都挡、永远放不出去。
+    _turn_tools_ok = set()
+    _tags_gate_used = False
+    tags_gate_on = _tags_gate_on(agent_id)
     # 上一轮 LLM 调用的真实用量，供这一轮判断该不该压缩。
     # 初值给空 dict 而不是 None：None 会让 memory 回退去读「当前线程最近一次」，
     # 而 QQ 场景下线程是跨会话复用的，读到的可能是别的群刚留下的数。空 dict
@@ -1067,11 +1152,34 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
                 # 第二道白名单拦截：prompt 里不列出是「看不见」，这里是「调不动」。
                 # 少了这一道，「写作 agent 不能用生图」就只是名义上的隔离。
                 elif not agent_store.allows_tool(agent_id, name):
-                    result = "该工具在当前 agent 不可用：" + name
+                    # 区分「有但被这个 agent 禁了」和「压根没这个工具」。
+                    # 后者是小模型在编工具名——2026-10-25 实测：人设里残留
+                    # 「NAI 生图助手」字样，模型就真的去调 `nai`（本机根本没
+                    # 这个工具，只有 anima_* / vivid / miao 三个渠道）。只回
+                    # 一句「不可用」它还会再编，得明确说没这个工具。
+                    if name not in _known_tool_names():
+                        log.warning("[tool] 模型调用了不存在的工具：%s", name)
+                        result = ("没有 %s 这个工具。只能用 system prompt 里 "
+                                  "Available Tools 列出的那些，**不要自己编工具名**；"
+                                  "画图只有 generate_image 一个入口。" % name)
+                    else:
+                        result = "该工具在当前 agent 不可用：" + name
+                # 生图前门禁：本回合还没查过标签库就先挡一次（见 _TAGS_GATE_NOTE）。
+                # 放在白名单之后：不能查库的 agent 压根不该被这道门教育。
+                # 改图（source_image）豁免——那时 prompt 只是一句改动指令，
+                # 本来就没有可查的画面要素，挡了纯属添乱。
+                elif (name == "generate_image" and tags_gate_on
+                      and not _tags_gate_used
+                      and "search_tags" not in _turn_tools_ok
+                      and not args.get("source_image")):
+                    _tags_gate_used = True
+                    log.warning("[tags-gate] 生图前没查库，拦下一次，提示模型先 search_tags")
+                    result = _TAGS_GATE_NOTE
                 else:
                     if key is not None:
                         done_calls.add(key)
                     result = execute_tool(name, args)
+                    _turn_tools_ok.add(name)
                 if key is not None:
                     seen_now.add(key)
                 # 先入历史再出流：调用方把「事件出流」当作落盘时机，

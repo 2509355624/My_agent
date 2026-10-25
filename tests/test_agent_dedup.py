@@ -28,18 +28,28 @@ import app.comfy_status as comfy_status
 import app.config as config
 
 _comfy_patch = None
+_gate_patch = None
 
 
 def setUpModule():
-    global _comfy_patch
+    global _comfy_patch, _gate_patch
     _comfy_patch = mock.patch.object(
         comfy_status, "snapshot",
         return_value={"online": True, "running": 0, "pending": 0, "ts": 0.0})
     _comfy_patch.start()
+    # 关掉「生图前必须先查库」那道门（见 agent._tags_gate_on）。
+    # 本文件只关心**去重**：它的前提就是「generate_image 会被直接执行」。
+    # 门禁开着的话，所有用例的第一次生图都会被拦下、执行次数全对不上，
+    # 测的就不是去重了。门禁本身另有 test_image_tags_gate.py 专门覆盖。
+    _gate_patch = mock.patch.object(agent, "_tags_gate_on", lambda _aid: False)
+    _gate_patch.start()
 
 
 def tearDownModule():
-    global _comfy_patch
+    global _comfy_patch, _gate_patch
+    if _gate_patch is not None:
+        _gate_patch.stop()
+        _gate_patch = None
     if _comfy_patch is not None:
         _comfy_patch.stop()
         _comfy_patch = None

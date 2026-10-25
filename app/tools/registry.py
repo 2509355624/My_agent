@@ -8,6 +8,10 @@
   app/rag/           RAG 引擎层（向量存储、embedding、daemon，非 Agent 工具）
 """
 
+import logging
+
+log = logging.getLogger(__name__)
+
 TOOLS = []
 
 
@@ -32,12 +36,35 @@ def register_tool(name, description, function, parameters,
     TOOLS.append(entry)
 
 
+def _drop_undeclared(tool, args):
+    """丢掉 schema 里没声明的参数。
+
+    LLM 会按「别的工具的习惯」乱塞参数。2026-10-25 实测：模型调
+    generate_image 时塞了 negative_prompt / width / height / steps /
+    cfg_scale / sampler —— 那是 SD WebUI 的 API，本工具只有
+    prompt / skill / lora / source_image / seed。**kwargs 原样透传会抛
+    TypeError，被下面那句 except 兜成「工具执行失败」，整个功能直接挂掉，
+    用户看到的是「画不出来」，而不是「参数多了」。
+
+    多传参数是模型的常态（尤其中小模型），不该让它把功能搞坏。丢键 +
+    记一条日志：功能照常，日志里能看到模型在按什么习惯乱猜。
+    """
+    props = (tool.get("parameters") or {}).get("properties") or {}
+    if not props:
+        return args
+    extra = [k for k in args if k not in props]
+    if extra:
+        log.warning("[tool] %s 收到未声明的参数，已丢弃：%s", tool["name"], extra)
+        return {k: v for k, v in args.items() if k in props}
+    return args
+
+
 def execute_tool(name, args):
     """执行工具，返回结果字符串"""
     for tool in TOOLS:
         if tool["name"] == name:
             try:
-                return tool["function"](**args)
+                return tool["function"](**_drop_undeclared(tool, args))
             except Exception as e:
                 return "工具执行失败: " + str(e)
     return "未知工具: " + name
