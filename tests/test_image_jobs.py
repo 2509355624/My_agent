@@ -1074,8 +1074,16 @@ class GenerateImageSplitTest(unittest.TestCase):
         self.assertIn("/api/image/a.png", out)
 
     def test_web_reports_timeout(self):
-        out = self._call((None, None), error=TimeoutError(
-            "生成超时 (%ds)" % image_jobs.TASK_TIMEOUT))
+        """超时话术。**必须把探活也钉住**：`process` 在 TimeoutError 之后会调
+        `_comfy_up()` 分辨「画得慢」还是「ComfyUI 没了」，不 patch 就会真去探
+        8188——ComfyUI 开着时碰巧走超时分支、关着时走掉线分支，用例随环境飘
+        （2026-10-25 实测：ComfyUI 一停这条就红）。掉线分支另有
+        `ComfyGoneTest` 专门覆盖，这里只管超时。
+        """
+        with mock.patch.object(image_jobs, "_comfy_up",
+                               lambda timeout=3: True):
+            out = self._call((None, None), error=TimeoutError(
+                "生成超时 (%ds)" % image_jobs.TASK_TIMEOUT))
         self.assertIn("超时", out)
 
     def test_qq_queue_full_does_not_reach_comfyui(self):
