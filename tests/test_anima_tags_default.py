@@ -103,6 +103,26 @@ class PersonaDefaultsToAnimaTagsTest(_NeedsFiles):
         self.assertNotIn("artist_name", self.text,
                          "示例里的 artist_name 占位符会被模型当成真标签抄走")
 
+    def test_uses_the_official_six_section_order(self):
+        """官方 tag order 是 **6 段**，不是自造的「七块槽位」。
+
+        2026-10-25 之前人设写的是「画师串 → 主体特征 → 服饰 → 动作 → 色彩 →
+        氛围 → 场景」，那是自己编的，跟 Anima 官方 model card 的
+        `[quality/meta/year/safety] [count] [character] [series] [artist] [general]`
+        对不上：质量词和分级被漏掉、画师段位错、场景/氛围被抬成独立段。
+        """
+        self.assertIn("质量/安全级 → 人数 → 角色 → 系列 → 画师 → 一般标签",
+                      self.text)
+        self.assertNotIn("七块", self.text)
+
+    def test_says_quality_tags_are_the_models_job(self):
+        """anima 系工作流只内置画师标签、没有质量词，所以人设必须让模型写。"""
+        self.assertIn("质量词要你写", self.text)
+
+    def test_says_the_negative_is_built_in(self):
+        """负向词钉在渠道工作流里，`generate_image` 也没有 negative 参数。"""
+        self.assertIn("负向词不用写", self.text)
+
 
 class AnimaTagsSkillTest(_NeedsFiles):
     """SKILL.md 自身不能跟「默认使用」打架。"""
@@ -157,6 +177,35 @@ class AnimaTagsSkillTest(_NeedsFiles):
         """铁律 6「永不输出参数建议」不能让模型连 skill 都不敢传。"""
         self.assertRegex(self.text, r"skill.{0,20}渠道名|渠道名.{0,30}不算参数建议")
 
+    def test_cites_the_official_model_card(self):
+        """规范必须标出处——不然下次谁都能凭感觉改。
+
+        2026-10-25 用户要求「按互联网官方公认的来」，所以这里钉住来源链接，
+        防止以后又被改回「我印象里应该是这样」。
+        """
+        self.assertIn("circlestone-labs/Anima", self.text)
+
+    def test_has_the_official_six_section_tag_order(self):
+        for seg in ("[quality / meta / year / safety]", "[1girl/1boy/1other]",
+                    "[character]", "[series]", "[artist]", "[general tags]"):
+            self.assertIn(seg, self.text, "缺段：%s" % seg)
+
+    def test_no_longer_demands_a_negative_block(self):
+        """旧模板要求输出「正向/负向」两个代码块 —— 负向是白给的，会误导用户。"""
+        self.assertNotIn("默认输出只有以下两个代码块", self.text)
+        self.assertNotIn("The default output is exactly these two blocks", self.text)
+
+    def test_says_the_negative_is_baked_into_the_channel(self):
+        self.assertIn("负向：不用你写", self.text)
+
+    def test_keeps_the_artist_at_sign_rule(self):
+        """官方强调：artist 不加 @ 效果很弱。"""
+        self.assertIn("You must put @ in front of the artist", self.text)
+
+    def test_keeps_the_tag_dropout_rule(self):
+        """官方说不用写满所有标签——堆标签只会互相稀释。"""
+        self.assertIn("tag dropout", self.text)
+
 
 class GenerateImageDescriptionTest(unittest.TestCase):
     """工具描述也要跟上——模型是照着它写参数的。"""
@@ -178,7 +227,19 @@ class GenerateImageDescriptionTest(unittest.TestCase):
         self.assertRegex(self.desc, r"4 人以上")
 
     def test_description_forbids_stacking_artist_tags(self):
-        self.assertIn("不要再加 artist tag", self.desc)
+        self.assertIn("画师标签不要写", self.desc)
+
+    def test_description_asks_for_quality_tags(self):
+        """anima 系工作流只内置了 `@kibro`，**没有质量词** —— 得模型自己写。
+
+        2026-10-25 我一度写成「质量词已写死在渠道里、别再加 masterpiece」，
+        那对 anima 系是错的：模型照做就会丢掉质量词，出图变素。
+        """
+        self.assertIn("质量词要自己写", self.desc)
+        self.assertIn("masterpiece, best quality", self.desc)
+
+    def test_description_says_no_negative_needed(self):
+        self.assertIn("负向词不用写", self.desc)
 
     def test_prompt_param_mentions_count(self):
         self.assertIn("人数标签", self.prompt_desc)
