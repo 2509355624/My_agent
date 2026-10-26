@@ -151,6 +151,76 @@ class PrepareTest(unittest.TestCase):
         got = self._run(exc=OSError("connection refused"), fmt="png")
         self.assertIn("/view?filename=Anima_00001_.png", got)
 
+    def test_png_encode_uses_fast_compress_level(self):
+        """png 重编码不许再用 `optimize=True`。
+
+        它等于 zlib 9 级 + 逐 filter 试：56.6 MP 上实测 64 秒（省 3 MB），
+        而 compress_level=6 只要 7 秒——而那张图本来就超上限要降 jpg，
+        等于白烧一分钟。这条钉住「别再改回去」。
+        """
+        real_save = Image.Image.save
+        calls = []
+
+        def spy(self, fp, format=None, **kw):
+            calls.append((format, dict(kw)))
+            return real_save(self, fp, format, **kw)
+
+        # 素材要在打桩**之前**造好：_png_bytes 自己也走 Image.save，
+        # 放在 with 里会先被 spy 抓到一次，看着像「调了两次 PNG」。
+        src = _png_bytes()
+        with mock.patch.object(Image.Image, "save", spy):
+            self._run(_Resp(src), fmt="png")
+
+        png_calls = [kw for fmt, kw in calls if fmt == "PNG"]
+        self.assertEqual(len(png_calls), 1, calls)
+        self.assertNotIn("optimize", png_calls[0], "png 又用上 optimize 了")
+        self.assertEqual(png_calls[0].get("compress_level"),
+                         image_out.PNG_COMPRESS_LEVEL)
+
+    def test_png_over_the_upload_limit_falls_back_to_jpg(self):
+        """超过 QQ 上传上限的 png 必须就地降 jpg，不能让图发不出去。
+
+        实测：28.73 MB 能发，32.03 MB 报 `error_code=323` 秒失败；
+        56.6 MP 的 png 是 40 MB，硬发就是必挂。这里把上限压到 10 字节
+        来触发同一条分支——不必真造一张 30 MB 的图。
+        """
+        src = _png_bytes(size=(64, 48))
+        with mock.patch.object(image_out, "PNG_MAX_SEND_BYTES", 10):
+            got = self._run(_Resp(src), fmt="png")
+        self.assertTrue(got.lower().endswith(".jpg"), got)
+        with Image.open(got) as im:
+            self.assertEqual(im.format, "JPEG")
+            self.assertEqual(im.size, (64, 48))
+            # 降级也得把工作流甩掉，不能因为换了格式就漏
+            self.assertNotIn("prompt", im.info)
+
+    def test_png_fallback_flattens_alpha(self):
+        """降级那条路也得铺白底：RGBA 直接存 JPEG 会抛，图就卡住了。"""
+        im = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+        with mock.patch.object(image_out, "PNG_MAX_SEND_BYTES", 10):
+            got = self._run(_Resp(buf.getvalue()), fmt="png")
+        self.assertTrue(got.lower().endswith(".jpg"), got)
+        with Image.open(got) as out:
+            self.assertEqual(out.format, "JPEG")
+            self.assertTrue(all(c > 240 for c in out.convert("RGB").getpixel((8, 8))))
+
+    def test_png_fallback_removes_the_oversized_file(self):
+        """降级后不能把那个 40 MB 的 png 留在 temp 里——它没人会再读。"""
+        before = set(os.listdir(self.d))
+        with mock.patch.object(image_out, "PNG_MAX_SEND_BYTES", 10):
+            got = self._run(_Resp(_png_bytes()), fmt="png")
+        new = set(os.listdir(self.d)) - before
+        self.assertEqual([n for n in new if n.lower().endswith(".png")], [],
+                         "超限的 png 没删：%s" % new)
+        self.assertTrue(got.lower().endswith(".jpg"))
+
+    def test_png_limit_stays_under_the_measured_ceiling(self):
+        """上限别往上调：30 MiB 是实测的 QQ 硬线，调高了等于让图必挂。"""
+        self.assertLess(image_out.PNG_MAX_SEND_BYTES, 30 * 1024 * 1024)
+        self.assertGreater(image_out.PNG_MAX_SEND_BYTES, 5 * 1024 * 1024)
+
     def test_sweep_drops_expired_and_keeps_fresh(self):
         old = os.path.join(self.d, "old.jpg")
         fresh = os.path.join(self.d, "fresh.jpg")
