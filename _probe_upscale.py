@@ -3,7 +3,7 @@
 ⚠️ **别在本机试 4×**：2026-10-26 实测 `hd_3_clear` 的 `scale_by=4`（latent
 512×768 = 39 万 token）跑了 **24 分 47 秒都没出图**，两次 `POST /interrupt`
 都返回 200 但任务不停，最后只能 `taskkill` 强杀 ComfyUI。要更大的图请走
-**像素域超分**（见 `_set_hd3_upscale.py`），不要动这个数。
+**像素域超分**（见 `_make_hd4_channel.py`），不要动这个数。
 
 顺带记一个坑：GPU 被占满时 `/system_stats` 会阻塞到 HTTP 超时（它要读
 `torch.cuda.mem_get_info`），**不能用它判断 ComfyUI 死活**——`/interrupt`

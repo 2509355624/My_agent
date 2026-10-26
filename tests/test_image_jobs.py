@@ -2117,9 +2117,12 @@ class QqWhitelistTest(unittest.TestCase):
     它们下线是有理由的（跑不动 / 已被替代）。
     """
 
-    # QQ 提供的：16 个动漫渠道（4 画风 × 4 尺寸档）+ vivid + miao
+    # QQ 提供的：20 个动漫渠道（4 画风 × 5 尺寸档）+ vivid + miao
+    #
+    # 2026-10-26 加第四档 `hd_4_*`（末端像素域 4× 超分，6144×9216）——白名单
+    # 漏了它，模型连「有这个渠道」都不知道，工具描述里写了也白写。
     VISIBLE = tuple("%s_%s" % (tier, style)
-                    for tier in ("anima", "hd_fast", "hd_2", "hd_3")
+                    for tier in ("anima", "hd_fast", "hd_2", "hd_3", "hd_4")
                     for style in ("clear", "soft", "gloss", "curvy")) + ("vivid", "miao")
     # QQ 不提供的：已归档的老名字 + 别的族（本次下线）+ draw 专用 / 未上线
     HIDDEN = ("anima", "anima_2", "anima_realskin",

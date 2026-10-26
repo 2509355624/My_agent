@@ -107,18 +107,21 @@ HD_TIERS = {
     "fast": (1024, 1536, 1.0, 1024, 1536, "er_sde", 10, 5),
     "2":    (1024, 1536, 1.3, 1328, 2000, "dpmpp_2m", 10, 5),
     "3":    (1024, 1536, 1.5, 1536, 2304, "er_sde", 10, 10),
+    # 2026-10-26 第四档：采样跟三档**逐字节相同**，末端多一次像素域 4× 超分
+    "4":    (1024, 1536, 1.5, 6144, 9216, "er_sde", 10, 10),
 }
 
-# `hd_3_*` 末端还有一次**像素域** 4× 超分（节点 `30` / `31`）。
-# 上面 `HD_TIERS` 里的「输出宽 / 高」只算到 latent 那一段（1536×2304），
-# 真正落盘的尺寸要再乘这个数 → **6144×9216**。
+# 每个尺寸档的**像素域**超分倍数（1 = 没有超分节点）。
 #
-# 2026-10-26 用户要求「最后用像素放大，倍率 4×」。**不是**把 latent 撑大：
-# `LatentUpscaleBy` 改 4 实测跑 24 分 47 秒都没出图（DiT 的注意力 token 数按
-# 面积涨），中途 `/interrupt` 也不响应，只能强杀。像素域超分不动采样，
-# 实测整张 207.7 秒、PNG 46.9 MB。
-HD3_PIXEL_UPSCALE = 4
-HD3_UPSCALE_MODEL = "4x-AnimeSharp.pth"
+# 2026-10-26 用户要求「最后用像素放大，倍率 4×」，但**没有**直接改 `hd_3_*`：
+# 他原话是「要不把这个作为 4 档吧，我还没有测试这个私聊是否可以正常发送呢」。
+# 所以 4× 单独成第四档，三档保持 1536×2304。
+#
+# ⚠️ **不要**用把 `LatentUpscaleBy` 的 `scale_by` 改大的方式做放大：实测
+# 改 4 跑了 24 分 47 秒都没出图（DiT 的注意力 token 数按面积涨），
+# 两次 `/interrupt` 都不响应，只能强杀 ComfyUI。
+HD_PIXEL_UPSCALE = {"fast": 1, "2": 1, "3": 1, "4": 4}
+HD4_UPSCALE_MODEL = "4x-AnimeSharp.pth"
 # 画风 → (一段底模前缀, 二段底模前缀)——跟 CHANNELS 那四个是同一套组合。
 HD_STYLES = {
     "clear": ("miaomiaoRealskin_anima13", "miaomiaoRealskin_anima13"),
@@ -855,7 +858,7 @@ class HdChannelTest(unittest.TestCase):
                             "%s 二段底模：期望 %s*，实际 %r" % (name, base2, got2))
 
     def test_resolution_matches_the_tier(self):
-        """画布恒为 1024×1536，放大倍率按档位走，输出 = 画布 × scale_by。
+        """画布恒为 1024×1536，放大倍率按档位走，输出 = 画布 × scale_by × 像素超分。
 
         这条锁住「别把高清渠道的画布 / 放大倍率调歪」——它们比常规渠道重得多，
         画布一旦往上调就会重演 2026-09-27 把整机拖黑屏的事故。
@@ -863,13 +866,15 @@ class HdChannelTest(unittest.TestCase):
         for name in HD_CHANNELS:
             tier = name.split("_")[1]
             cw, ch, scale, ow, oh, _, _, _ = HD_TIERS[tier]
+            factor = HD_PIXEL_UPSCALE[tier]
             wf = _load(name)
             latent = wf[_one(wf, "EmptyLatentImage")]["inputs"]
             self.assertEqual((latent["width"], latent["height"]), (cw, ch), name)
             up = wf[_upscale(wf)]
             self.assertEqual(up["inputs"]["upscale_method"], "nearest-exact", name)
             self.assertAlmostEqual(up["inputs"]["scale_by"], scale, msg=name)
-            got = (round(cw / 8 * scale) * 8, round(ch / 8 * scale) * 8)
+            got = (round(cw / 8 * scale) * 8 * factor,
+                   round(ch / 8 * scale) * 8 * factor)
             self.assertEqual(got, (ow, oh),
                              "%s 输出：期望 %r，按公式算得 %r" % (name, (ow, oh), got))
 
@@ -933,24 +938,27 @@ class HdChannelTest(unittest.TestCase):
                             "%s 的 skill.md 标题没以渠道名开头：%r" % (name, first))
             self.assertIn(base1, text, "%s 的 skill.md 没列一段底模 %s" % (name, base1))
             self.assertIn(base2, text, "%s 的 skill.md 没列二段底模 %s" % (name, base2))
-            self.assertIn("_make_hd_channels.py", text,
+            # 四档是 `_make_hd4_channel.py` 从三档复制出来的，生成脚本不是同一个
+            script = "_make_hd4_channel.py" if tier == "4" else "_make_hd_channels.py"
+            self.assertIn(script, text,
                           "%s 的 skill.md 没说明是生成脚本产物" % name)
 
-    def test_tool_description_covers_all_eighteen(self):
-        """工具描述要写全 18 个渠道（16 anima 系 + vivid + miao），且数对齐。
+    def test_tool_description_covers_all_twenty_two(self):
+        """工具描述要写全 22 个渠道（16 anima 系 + vivid + miao + 4 个 hd_4）。
 
         2026-10-06 私有化瘦身：这段描述从 1973 token 压到约 550，措辞由
         「16 个动漫渠道」变成「共 16 个 = 4 画风 × 4 尺寸档」。同时 qwen /
         krea2 / SD / nai 等非动漫渠道的说明整体删除——小小怪只有 anima 一族。
-        2026-10-23 加 `vivid`（SDXL 单段）+ `miao`（SDXL 皮肤质感）后变 18 个：
-        anima 系仍是 16 个，所以「16 个」和「18 个」**都要在**。
+        2026-10-23 加 `vivid`（SDXL 单段）+ `miao`（SDXL 皮肤质感）后变 18 个。
+        2026-10-26 加第四档 `hd_4_*`（像素域 4× 超分）后变 22 个：
+        anima 系仍是 16 个，所以「16 个」和「22 个」**都要在**。
         """
         from app.tools.normal.generate_image import tool
         desc = tool["description"]
-        self.assertIn("18 个", desc)
+        self.assertIn("22 个", desc)
         self.assertIn("16 个", desc)     # anima 系那 16 个
         self.assertIn("4 画风", desc)
-        for prefix in ("hd_fast_", "hd_2_", "hd_3_"):
+        for prefix in ("hd_fast_", "hd_2_", "hd_3_", "hd_4_"):
             self.assertIn(prefix, desc, "描述里没提到档位 %s" % prefix)
         self.assertIn(DEFAULT_CHANNEL, desc)
         for extra in ("vivid", "miao"):
@@ -1210,36 +1218,31 @@ class MiaoChannelTest(unittest.TestCase):
         self.assertEqual(image_timeout(None), IMAGE_GEN_TIMEOUT)
 
 
-class Hd3PixelUpscaleTest(unittest.TestCase):
-    """`hd_3_*` 末端的**像素域 4× 超分**（2026-10-26 用户要求）。
+class Hd4PixelUpscaleTest(unittest.TestCase):
+    """`hd_4_*` 末端的**像素域 4× 超分**（2026-10-26 用户要求）。
 
-    ## 为什么不能靠 latent 放大
+    ## 为什么单开一档，而不是改 `hd_3_*`
 
-    用户原话是「最后用像素放大，倍率 4×」。先试的是把 `LatentUpscaleBy` 的
-    `scale_by` 从 1.5 改到 4 —— latent 512×768 = 39 万 token，**跑了 24 分
-    47 秒都没出图**，两次 `/interrupt` 都返回 200 但任务不停，最后只能强杀
-    ComfyUI。像素域超分不动采样（还是 1536×2304），代价小两个数量级：
-    实测整张 207.7 秒、PNG 46.9 MB（转 JPEG 发出去 4.05 MB）。
+    用户原话：「要不把这个作为 4 档吧，我还没有测试这个私聊是否可以正常
+    发送呢」。56.6 MP 的图能不能过 QQ 还没验证，所以留了 `hd_3_*`
+    （1536×2304）这条退路——**三档一个超分节点都不许有**，这条同样要锁。
 
-    ## 锁什么
+    ## 为什么不能用 latent 放大
 
-    - 4 个 `hd_3_*` 都有 `UpscaleModelLoader` + `ImageUpscaleWithModel`，
-      且 `SaveImage` 吃的是**超分后**的图；
-    - 模型是 4× 的（换成 2× 就悄悄缩水一半）；
-    - latent 那一段**没被顺手改掉**（还是 1.5）；
-    - `hd_fast_*` / `hd_2_*` **没有**超分节点（按前缀加超时 / 加节点别误伤）；
-    - 出图尺寸 = 画布 × 1.5 × 4 = 6144×9216；
-    - 超时够长（实测 207.7 秒 > 全局 180 秒）。
+    先试的是把 `LatentUpscaleBy` 的 `scale_by` 从 1.5 改到 4 —— latent
+    512×768 = 39 万 token，**跑了 24 分 47 秒都没出图**，两次 `/interrupt`
+    都返回 200 但任务不停，最后只能强杀 ComfyUI。像素域超分不动采样
+    （还是 1536×2304），实测整张 207.7 秒、PNG 46.9 MB（转 JPEG 4.05 MB）。
     """
 
-    CHANNELS = ["hd_3_" + s for s in HD_STYLES]
+    CHANNELS = ["hd_4_" + s for s in HD_STYLES]
 
     def test_four_channels_have_the_upscale_chain(self):
         for name in self.CHANNELS:
             wf = _load(name)
             loader = _one(wf, "UpscaleModelLoader")
-            self.assertEqual(wf[loader]["inputs"]["model_name"], HD3_UPSCALE_MODEL,
-                             name)
+            self.assertEqual(wf[loader]["inputs"]["model_name"],
+                             HD4_UPSCALE_MODEL, name)
 
     def test_save_image_consumes_the_upscaler(self):
         """超分节点必须真的接在 SaveImage 前面——接成孤儿节点等于没加。"""
@@ -1265,33 +1268,35 @@ class Hd3PixelUpscaleTest(unittest.TestCase):
             self.assertAlmostEqual(wf[_upscale(wf)]["inputs"]["scale_by"], 1.5,
                                    msg=name)
 
-    def test_other_tiers_have_no_upscale(self):
-        for tier in ("hd_fast", "hd_2"):
+    def test_only_the_fourth_tier_has_upscale(self):
+        """前三档一个超分节点都不许有——`hd_3_*` 是留给「发不出去」时的退路。"""
+        for tier in ("hd_fast", "hd_2", "hd_3"):
             for style in HD_STYLES:
                 name = "%s_%s" % (tier, style)
                 wf = _load(name)
                 self.assertEqual(_all(wf, "ImageUpscaleWithModel"), [],
                                  "%s 不该有超分节点" % name)
+                self.assertEqual(_all(wf, "UpscaleModelLoader"), [],
+                                 "%s 不该有超分模型加载节点" % name)
 
     def test_final_size_is_6144x9216(self):
         for name in self.CHANNELS:
             wf = _load(name)
             latent = wf[_one(wf, "EmptyLatentImage")]["inputs"]
             scale = wf[_upscale(wf)]["inputs"]["scale_by"]
-            w = latent["width"] * scale * HD3_PIXEL_UPSCALE
-            h = latent["height"] * scale * HD3_PIXEL_UPSCALE
+            w = latent["width"] * scale * 4
+            h = latent["height"] * scale * 4
             self.assertEqual((w, h), (6144, 9216), name)
 
     def test_timeout_covers_the_measured_run(self):
-        """实测 207.7 秒，全局 180 秒会把它每张都掐掉。"""
+        """实测 207.7 秒，全局 180 秒会把它每张都掐掉；三档仍走全局时限。"""
         from app.config import IMAGE_GEN_TIMEOUT, image_timeout
-        self.assertGreater(IMAGE_GEN_TIMEOUT, 0)
         for name in self.CHANNELS:
             self.assertGreater(image_timeout(name), 207.7,
                                "%s 的时限撑不住实测耗时" % name)
             self.assertGreater(image_timeout(name), IMAGE_GEN_TIMEOUT, name)
-        # 前缀别误伤：hd_fast / hd_2 还是全局时限
-        for name in ("hd_fast_clear", "hd_2_clear", "anima_clear"):
+        # 前缀别误伤：前三档还是全局时限
+        for name in ("hd_fast_clear", "hd_2_clear", "hd_3_clear", "anima_clear"):
             self.assertEqual(image_timeout(name), IMAGE_GEN_TIMEOUT, name)
 
     def test_description_states_the_size(self):

@@ -1,9 +1,9 @@
-"""mutation check：确认 `Hd3PixelUpscaleTest` 真抓得住回归。
+"""mutation check：确认 `Hd4PixelUpscaleTest` / 白名单用例真抓得住回归。
 
-每条把关键处**故意改坏**，跑一遍 `tests.test_image_channels`，期望它变红。
-存活（仍然绿）= 那条测试没真正咬住。
+每条把关键处**故意改坏**，跑一遍 `tests.test_image_channels` +
+`tests.test_image_jobs`，期望它变红。存活（仍然绿）= 那条测试没真正咬住。
 
-    python _mutcheck_hd3.py
+    python _mutcheck_hd4.py
 """
 
 import json
@@ -12,13 +12,14 @@ import subprocess
 import sys
 
 PY = sys.executable
-SKILLS = "skills"
-TESTS = ["tests.test_image_channels"]
+TESTS = ["tests.test_image_channels", "tests.test_image_jobs"]
 
-WF = "skills/hd_3_clear/workflow.json"
-WF2 = "skills/hd_2_clear/workflow.json"
+WF4 = "skills/hd_4_clear/workflow.json"
+WF3 = "skills/hd_3_clear/workflow.json"
+MD4 = "skills/hd_4_clear/skill.md"
 CFG = "app/config.py"
 GEN = "app/tools/normal/generate_image.py"
+AGENT = "agents/qq/agent.json"
 
 
 def _read(p):
@@ -46,6 +47,7 @@ def mut_wf(path, fn):
 
 def m_no_upscale(wf):
     del wf["31"]
+    del wf["30"]
     wf["23"]["inputs"]["images"] = ["3", 0]
 
 
@@ -65,7 +67,8 @@ def m_upscale_feeds_sampler(wf):
     wf["31"]["inputs"]["image"] = ["19", 0]
 
 
-def m_add_to_hd2(wf):
+def m_add_upscale(wf):
+    """往 `hd_3_*` 里塞超分——那档是「56 MP 发不出去」时的退路，不许被动。"""
     wf["30"] = {"class_type": "UpscaleModelLoader",
                 "inputs": {"model_name": "4x-AnimeSharp.pth"}}
     wf["31"] = {"class_type": "ImageUpscaleWithModel",
@@ -74,17 +77,21 @@ def m_add_to_hd2(wf):
 
 
 CASES = [
-    ("M1 hd_3 删掉超分节点", WF, "wf", m_no_upscale),
-    ("M2 hd_3 换成 2x 模型", WF, "wf", m_2x_model),
-    ("M3 SaveImage 绕过超分", WF, "wf", m_save_bypasses),
-    ("M4 hd_3 latent 也放大到 4", WF, "wf", m_latent_4x),
-    ("M5 超分吃错源（接成二段 KSampler）", WF, "wf", m_upscale_feeds_sampler),
-    ("M6 hd_2 也塞超分节点", WF2, "wf", m_add_to_hd2),
-    ("M7 hd_3 前缀超时删掉", CFG, "text",
-     ("    \"hd_3_\": int(os.getenv(\"IMAGE_GEN_TIMEOUT_HD3\", \"420\")),\n", "")),
-    ("M8 前缀超时改成误伤 hd_", CFG, "text",
-     ("\"hd_3_\": int(os.getenv", "\"hd_\": int(os.getenv")),
-    ("M9 描述里的尺寸删掉", GEN, "text", ("（6144×9216，要 3~4 分钟）", "")),
+    ("M1 hd_4 删掉超分节点", WF4, "wf", m_no_upscale),
+    ("M2 hd_4 换成 2x 模型", WF4, "wf", m_2x_model),
+    ("M3 hd_4 SaveImage 绕过超分", WF4, "wf", m_save_bypasses),
+    ("M4 hd_4 latent 也放大到 4", WF4, "wf", m_latent_4x),
+    ("M5 hd_4 超分吃错源", WF4, "wf", m_upscale_feeds_sampler),
+    ("M6 hd_3 也被塞进超分（退路被污染）", WF3, "wf", m_add_upscale),
+    ("M7 hd_4 前缀超时删掉", CFG, "text",
+     ("    \"hd_4_\": int(os.getenv(\"IMAGE_GEN_TIMEOUT_HD4\", \"420\")),\n", "")),
+    ("M8 前缀超时误伤到 hd_", CFG, "text",
+     ("\"hd_4_\": int(os.getenv", "\"hd_\": int(os.getenv")),
+    ("M9 描述里的尺寸删掉", GEN, "text", ("6144×9216", "6144x9216")),
+    ("M10 白名单删掉 hd_4_clear", AGENT, "text",
+     ("    \"hd_4_clear\",\n", "")),
+    ("M11 hd_4 skill.md 写成老生成脚本", MD4, "text",
+     ("_make_hd4_channel.py", "_make_hd_channels.py")),
 ]
 
 
@@ -105,6 +112,9 @@ def main():
             else:
                 old, new = payload
                 assert old in orig, "%s：原文里找不到要替换的片段" % label
+                # **全量**替换，不是只换第一处：这两个片段在文件里出现多次
+                # （描述里两处提尺寸、skill.md 里正文和 bat 块各提一次脚本名），
+                # 只换第一处的话测试照样绿，会误判成「测试没咬住」（2026-10-26 踩过）。
                 _write(path, orig.replace(old, new))
             ok, out = run_tests()
         finally:
@@ -118,7 +128,7 @@ def main():
                 if line.startswith(("FAIL:", "ERROR:")):
                     first = line.strip()
                     break
-            print("%-40s 杀掉  %s" % (label, first[:90]))
+            print("%-40s 杀掉  %s" % (label, first[:88]))
 
     print("\n%d/%d 被杀，存活 %d" % (len(CASES) - survived, len(CASES), survived))
     return 1 if survived else 0
