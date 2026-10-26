@@ -2119,7 +2119,7 @@ class QqWhitelistTest(unittest.TestCase):
 
     # QQ 提供的：20 个动漫渠道（4 画风 × 5 尺寸档）+ vivid + miao
     #
-    # 2026-10-26 加第四档 `hd_4_*`（末端像素域 4× 超分，6144×9216）——白名单
+    # 2026-10-26 加第四档 `hd_4_*`（末端像素域 3× 超分，4608×6912）——白名单
     # 漏了它，模型连「有这个渠道」都不知道，工具描述里写了也白写。
     VISIBLE = tuple("%s_%s" % (tier, style)
                     for tier in ("anima", "hd_fast", "hd_2", "hd_3", "hd_4")

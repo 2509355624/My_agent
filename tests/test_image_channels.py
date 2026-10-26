@@ -107,21 +107,29 @@ HD_TIERS = {
     "fast": (1024, 1536, 1.0, 1024, 1536, "er_sde", 10, 5),
     "2":    (1024, 1536, 1.3, 1328, 2000, "dpmpp_2m", 10, 5),
     "3":    (1024, 1536, 1.5, 1536, 2304, "er_sde", 10, 10),
-    # 2026-10-26 第四档：采样跟三档**逐字节相同**，末端多一次像素域 4× 超分
-    "4":    (1024, 1536, 1.5, 6144, 9216, "er_sde", 10, 10),
+    # 2026-10-26 第四档：采样跟三档**逐字节相同**，末端多一段像素域 3× 超分
+    "4":    (1024, 1536, 1.5, 4608, 6912, "er_sde", 10, 10),
 }
 
 # 每个尺寸档的**像素域**超分倍数（1 = 没有超分节点）。
 #
-# 2026-10-26 用户要求「最后用像素放大，倍率 4×」，但**没有**直接改 `hd_3_*`：
+# 2026-10-26 用户要求「最后用像素放大」，但**没有**直接改 `hd_3_*`：
 # 他原话是「要不把这个作为 4 档吧，我还没有测试这个私聊是否可以正常发送呢」。
-# 所以 4× 单独成第四档，三档保持 1536×2304。
+# 所以超分单独成第四档，三档保持 1536×2304。
+#
+# 倍数先是 4×，当晚改成 3×——**不是因为画质，是因为发不出去**：4× 出
+# 6144×9216，PNG 40~46 MB，实测 QQ 上传在 offset=0 就 `error_code=323`
+# 硬拒（真实上限 32 MiB）。3× 出 4608×6912、PNG 约 27 MB，才送得到对方手上。
 #
 # ⚠️ **不要**用把 `LatentUpscaleBy` 的 `scale_by` 改大的方式做放大：实测
 # 改 4 跑了 24 分 47 秒都没出图（DiT 的注意力 token 数按面积涨），
 # 两次 `/interrupt` 都不响应，只能强杀 ComfyUI。
-HD_PIXEL_UPSCALE = {"fast": 1, "2": 1, "3": 1, "4": 4}
+HD_PIXEL_UPSCALE = {"fast": 1, "2": 1, "3": 1, "4": 3}
+
+# 本机没有 3× 模型，所以链路是「4× 模型 → ImageScaleBy ×0.75」。
 HD4_UPSCALE_MODEL = "4x-AnimeSharp.pth"
+HD4_MODEL_FACTOR = 4
+HD4_DOWNSCALE_BY = 0.75
 # 画风 → (一段底模前缀, 二段底模前缀)——跟 CHANNELS 那四个是同一套组合。
 HD_STYLES = {
     "clear": ("miaomiaoRealskin_anima13", "miaomiaoRealskin_anima13"),
@@ -136,8 +144,8 @@ BUILTIN_NODES = {
     "VAELoader", "KSampler", "VAEDecode", "CLIPTextEncode", "UNETLoader",
     "CLIPLoader", "EmptyLatentImage", "LoraLoaderModelOnly", "SaveImage",
     "LatentUpscaleBy",
-    # `hd_3_*` 末端像素超分用的两个，都是 ComfyUI 内建（`miao` 也在用）
-    "UpscaleModelLoader", "ImageUpscaleWithModel",
+    # `hd_4_*` 末端像素超分用的三个，都是 ComfyUI 内建（`miao` 也在用前两个）
+    "UpscaleModelLoader", "ImageUpscaleWithModel", "ImageScaleBy",
 }
 
 LORA_NODES = ("LoraLoaderModelOnly", "LoraLoader")
@@ -950,7 +958,7 @@ class HdChannelTest(unittest.TestCase):
         「16 个动漫渠道」变成「共 16 个 = 4 画风 × 4 尺寸档」。同时 qwen /
         krea2 / SD / nai 等非动漫渠道的说明整体删除——小小怪只有 anima 一族。
         2026-10-23 加 `vivid`（SDXL 单段）+ `miao`（SDXL 皮肤质感）后变 18 个。
-        2026-10-26 加第四档 `hd_4_*`（像素域 4× 超分）后变 22 个：
+        2026-10-26 加第四档 `hd_4_*`（像素域 3× 超分）后变 22 个：
         anima 系仍是 16 个，所以「16 个」和「22 个」**都要在**。
         """
         from app.tools.normal.generate_image import tool
@@ -1219,20 +1227,33 @@ class MiaoChannelTest(unittest.TestCase):
 
 
 class Hd4PixelUpscaleTest(unittest.TestCase):
-    """`hd_4_*` 末端的**像素域 4× 超分**（2026-10-26 用户要求）。
+    """`hd_4_*` 末端的**像素域 3× 超分**（2026-10-26）。
 
     ## 为什么单开一档，而不是改 `hd_3_*`
 
     用户原话：「要不把这个作为 4 档吧，我还没有测试这个私聊是否可以正常
-    发送呢」。56.6 MP 的图能不能过 QQ 还没验证，所以留了 `hd_3_*`
-    （1536×2304）这条退路——**三档一个超分节点都不许有**，这条同样要锁。
+    发送呢」。大图能不能过 QQ 还没验证，所以留了 `hd_3_*`（1536×2304）
+    这条退路——**三档一个超分节点都不许有**，这条同样要锁。
+
+    ## 为什么倍数从 4× 降成 3×
+
+    4× 出 6144×9216、PNG 40~46 MB。实测 QQ 的 highway 上传在 `offset=0`
+    就 `error_code=323` 硬拒，真实上限 **32 MiB**（31.88 MiB 过、32.03 MiB 挂），
+    图根本到不了对方。3× 出 4608×6912、PNG 约 27 MB，才送得出去。
+    **这个尺寸是「能不能送达」定下来的，不是审美选择**——别看着「四档」
+    就把倍数调回去。
+
+    ## 为什么是「4× 模型 + ×0.75」而不是直接 3×
+
+    本机只有 4×（`4x-AnimeSharp.pth`）和 2× 两个超分模型，没有 3× 的成品。
+    直接 `ImageScaleBy 3×`（纯插值、不过模型）更省时，但细节软一档。
 
     ## 为什么不能用 latent 放大
 
     先试的是把 `LatentUpscaleBy` 的 `scale_by` 从 1.5 改到 4 —— latent
     512×768 = 39 万 token，**跑了 24 分 47 秒都没出图**，两次 `/interrupt`
     都返回 200 但任务不停，最后只能强杀 ComfyUI。像素域超分不动采样
-    （还是 1536×2304），实测整张 207.7 秒、PNG 46.9 MB（转 JPEG 4.05 MB）。
+    （还是 1536×2304），实测整张 201.2 秒、PNG 27.5 MB。
     """
 
     CHANNELS = ["hd_4_" + s for s in HD_STYLES]
@@ -1244,16 +1265,32 @@ class Hd4PixelUpscaleTest(unittest.TestCase):
             self.assertEqual(wf[loader]["inputs"]["model_name"],
                              HD4_UPSCALE_MODEL, name)
 
-    def test_save_image_consumes_the_upscaler(self):
-        """超分节点必须真的接在 SaveImage 前面——接成孤儿节点等于没加。"""
+    def test_save_image_consumes_the_downscaler(self):
+        """链路必须是 VAEDecode → 超分 → 降采样 → SaveImage，一环都不能断。
+
+        接成孤儿节点等于没加；跳过降采样就回到 4×（PNG 40 MB，发不出去）。
+        """
         for name in self.CHANNELS:
             wf = _load(name)
             up = _one(wf, "ImageUpscaleWithModel")
-            self.assertEqual(wf[_one(wf, "SaveImage")]["inputs"]["images"][0], up,
-                             "%s：SaveImage 没吃超分后的图" % name)
+            scale = _one(wf, "ImageScaleBy")
+            self.assertEqual(wf[_one(wf, "SaveImage")]["inputs"]["images"][0],
+                             scale, "%s：SaveImage 没吃降采样后的图" % name)
+            self.assertEqual(wf[scale]["inputs"]["image"][0], up,
+                             "%s：降采样没接在超分后面" % name)
             # 超分的输入必须是 VAEDecode，别接成第二个 KSampler
             self.assertEqual(wf[up]["inputs"]["image"][0], _one(wf, "VAEDecode"),
                              name)
+
+    def test_downscale_lands_on_3x(self):
+        """4× 模型 + ×0.75 = 净 3×。这个 0.75 就是「图发得出去」的那一刀。"""
+        for name in self.CHANNELS:
+            wf = _load(name)
+            kw = wf[_one(wf, "ImageScaleBy")]["inputs"]
+            self.assertAlmostEqual(kw["scale_by"], HD4_DOWNSCALE_BY, msg=name)
+            self.assertEqual(kw["upscale_method"], "lanczos", name)
+            self.assertAlmostEqual(HD4_MODEL_FACTOR * HD4_DOWNSCALE_BY,
+                                   HD_PIXEL_UPSCALE["4"], msg=name)
 
     def test_model_is_4x(self):
         for name in self.CHANNELS:
@@ -1269,30 +1306,35 @@ class Hd4PixelUpscaleTest(unittest.TestCase):
                                    msg=name)
 
     def test_only_the_fourth_tier_has_upscale(self):
-        """前三档一个超分节点都不许有——`hd_3_*` 是留给「发不出去」时的退路。"""
+        """前三档一个超分 / 缩放节点都不许有——`hd_3_*` 是留给退路的那一档。"""
         for tier in ("hd_fast", "hd_2", "hd_3"):
             for style in HD_STYLES:
                 name = "%s_%s" % (tier, style)
                 wf = _load(name)
-                self.assertEqual(_all(wf, "ImageUpscaleWithModel"), [],
-                                 "%s 不该有超分节点" % name)
-                self.assertEqual(_all(wf, "UpscaleModelLoader"), [],
-                                 "%s 不该有超分模型加载节点" % name)
+                for node in ("ImageUpscaleWithModel", "UpscaleModelLoader",
+                             "ImageScaleBy"):
+                    self.assertEqual(_all(wf, node), [],
+                                     "%s 不该有 %s 节点" % (name, node))
 
-    def test_final_size_is_6144x9216(self):
+    def test_final_size_is_4608x6912(self):
+        """4608×6912 = 31.8 MP，PNG 约 27 MB —— 刚好在 QQ 的 32 MiB 上传线内。
+
+        调到 4×（6144×9216）PNG 就是 40~46 MB，`error_code=323` 必挂。
+        """
         for name in self.CHANNELS:
             wf = _load(name)
             latent = wf[_one(wf, "EmptyLatentImage")]["inputs"]
             scale = wf[_upscale(wf)]["inputs"]["scale_by"]
-            w = latent["width"] * scale * 4
-            h = latent["height"] * scale * 4
-            self.assertEqual((w, h), (6144, 9216), name)
+            factor = HD_PIXEL_UPSCALE["4"]
+            w = latent["width"] * scale * factor
+            h = latent["height"] * scale * factor
+            self.assertEqual((w, h), (4608, 6912), name)
 
     def test_timeout_covers_the_measured_run(self):
-        """实测 207.7 秒，全局 180 秒会把它每张都掐掉；三档仍走全局时限。"""
+        """实测 201.2 秒，全局 180 秒会把它每张都掐掉；三档仍走全局时限。"""
         from app.config import IMAGE_GEN_TIMEOUT, image_timeout
         for name in self.CHANNELS:
-            self.assertGreater(image_timeout(name), 207.7,
+            self.assertGreater(image_timeout(name), 201.2,
                                "%s 的时限撑不住实测耗时" % name)
             self.assertGreater(image_timeout(name), IMAGE_GEN_TIMEOUT, name)
         # 前缀别误伤：前三档还是全局时限
@@ -1301,7 +1343,9 @@ class Hd4PixelUpscaleTest(unittest.TestCase):
 
     def test_description_states_the_size(self):
         from app.tools.normal.generate_image import tool
-        self.assertIn("6144×9216", tool["description"])
+        self.assertIn("4608×6912", tool["description"])
+        # 4× 那版尺寸不该再出现在工具描述里——模型会照着它跟用户许诺
+        self.assertNotIn("6144×9216", tool["description"])
 
 
 if __name__ == "__main__":

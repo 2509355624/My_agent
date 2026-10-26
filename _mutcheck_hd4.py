@@ -46,8 +46,8 @@ def mut_wf(path, fn):
 
 
 def m_no_upscale(wf):
-    del wf["31"]
-    del wf["30"]
+    for nid in ("32", "31", "30"):
+        wf.pop(nid, None)
     wf["23"]["inputs"]["images"] = ["3", 0]
 
 
@@ -59,6 +59,19 @@ def m_save_bypasses(wf):
     wf["23"]["inputs"]["images"] = ["3", 0]
 
 
+def m_no_downscale(wf):
+    """跳过降采样：回到 4× = 6144×9216，PNG 40 MB，QQ 上传必挂。"""
+    wf["23"]["inputs"]["images"] = ["31", 0]
+
+
+def m_downscale_one(wf):
+    wf["32"]["inputs"]["scale_by"] = 1.0
+
+
+def m_downscale_half(wf):
+    wf["32"]["inputs"]["scale_by"] = 0.5
+
+
 def m_latent_4x(wf):
     wf["18"]["inputs"]["scale_by"] = 4
 
@@ -68,12 +81,15 @@ def m_upscale_feeds_sampler(wf):
 
 
 def m_add_upscale(wf):
-    """往 `hd_3_*` 里塞超分——那档是「56 MP 发不出去」时的退路，不许被动。"""
+    """往 `hd_3_*` 里塞超分——那档是「大图发不出去」时的退路，不许被动。"""
     wf["30"] = {"class_type": "UpscaleModelLoader",
                 "inputs": {"model_name": "4x-AnimeSharp.pth"}}
     wf["31"] = {"class_type": "ImageUpscaleWithModel",
                 "inputs": {"upscale_model": ["30", 0], "image": ["3", 0]}}
-    wf["23"]["inputs"]["images"] = ["31", 0]
+    wf["32"] = {"class_type": "ImageScaleBy",
+                "inputs": {"image": ["31", 0],
+                           "upscale_method": "lanczos", "scale_by": 0.75}}
+    wf["23"]["inputs"]["images"] = ["32", 0]
 
 
 CASES = [
@@ -83,14 +99,19 @@ CASES = [
     ("M4 hd_4 latent 也放大到 4", WF4, "wf", m_latent_4x),
     ("M5 hd_4 超分吃错源", WF4, "wf", m_upscale_feeds_sampler),
     ("M6 hd_3 也被塞进超分（退路被污染）", WF3, "wf", m_add_upscale),
-    ("M7 hd_4 前缀超时删掉", CFG, "text",
+    ("M7 hd_4 跳过降采样（回到 4×）", WF4, "wf", m_no_downscale),
+    ("M8 hd_4 降采样倍数改成 1.0", WF4, "wf", m_downscale_one),
+    ("M9 hd_4 降采样倍数改成 0.5", WF4, "wf", m_downscale_half),
+    ("M10 hd_4 前缀超时删掉", CFG, "text",
      ("    \"hd_4_\": int(os.getenv(\"IMAGE_GEN_TIMEOUT_HD4\", \"420\")),\n", "")),
-    ("M8 前缀超时误伤到 hd_", CFG, "text",
+    ("M11 前缀超时误伤到 hd_", CFG, "text",
      ("\"hd_4_\": int(os.getenv", "\"hd_\": int(os.getenv")),
-    ("M9 描述里的尺寸删掉", GEN, "text", ("6144×9216", "6144x9216")),
-    ("M10 白名单删掉 hd_4_clear", AGENT, "text",
+    ("M12 描述里的尺寸改错", GEN, "text", ("4608×6912", "4608x6912")),
+    ("M13 描述里还留着 4× 的尺寸", GEN, "text",
+     ("hd_4_ 最大（4608×6912", "hd_4_ 最大（6144×9216")),
+    ("M14 白名单删掉 hd_4_clear", AGENT, "text",
      ("    \"hd_4_clear\",\n", "")),
-    ("M11 hd_4 skill.md 写成老生成脚本", MD4, "text",
+    ("M15 hd_4 skill.md 写成老生成脚本", MD4, "text",
      ("_make_hd4_channel.py", "_make_hd_channels.py")),
 ]
 

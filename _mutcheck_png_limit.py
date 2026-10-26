@@ -5,9 +5,10 @@
 
     python _mutcheck_png_limit.py
 
-背景（2026-10-26 实测）：QQ 的 highway 上传超过 30 MiB 左右会在 offset=0
-硬拒（`error_code=323`），56.6 MP 的 png 是 40 MB，必挂。这条分支存在的
-唯一理由就是「别让图发不出去」，所以它必须被测试咬死。
+背景（2026-10-26 实测）：QQ 的 highway 上传超过 **32 MiB** 会在 offset=0
+硬拒（`error_code=323`：31.88 MiB 过、32.03 MiB 挂）。四档已经为这条线从
+4× 降到 3×（4608×6912，PNG 27 MB）。这条分支存在的唯一理由就是
+「别让图发不出去」，所以它必须被测试咬死。
 """
 
 import subprocess
@@ -52,13 +53,13 @@ def m_keep_png_ext(src):
 
 def m_limit_too_high(src):
     """把上限调到 40 MiB（比实测的 QQ 硬线还高）：等于关掉这条保护。"""
-    return src.replace("PNG_MAX_SEND_BYTES = 25 * 1024 * 1024",
+    return src.replace("PNG_MAX_SEND_BYTES = 30 * 1024 * 1024",
                        "PNG_MAX_SEND_BYTES = 40 * 1024 * 1024")
 
 
 def m_limit_too_low(src):
     """上限压到 1 MiB：三档 2.9 MB 的 png 也会被降级，等于永远发不出 png。"""
-    return src.replace("PNG_MAX_SEND_BYTES = 25 * 1024 * 1024",
+    return src.replace("PNG_MAX_SEND_BYTES = 30 * 1024 * 1024",
                        "PNG_MAX_SEND_BYTES = 1 * 1024 * 1024")
 
 

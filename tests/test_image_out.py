@@ -217,9 +217,13 @@ class PrepareTest(unittest.TestCase):
         self.assertTrue(got.lower().endswith(".jpg"))
 
     def test_png_limit_stays_under_the_measured_ceiling(self):
-        """上限别往上调：30 MiB 是实测的 QQ 硬线，调高了等于让图必挂。"""
-        self.assertLess(image_out.PNG_MAX_SEND_BYTES, 30 * 1024 * 1024)
-        self.assertGreater(image_out.PNG_MAX_SEND_BYTES, 5 * 1024 * 1024)
+        """上限别往上调：32 MiB 是实测的 QQ 硬线（31.88 过、32.03 挂）。
+
+        调高等于让图必挂。下限也不能太低——四档 3× 的 png 是 27 MB，
+        压到 25 MiB 以下它就会被白白降级成 jpg。
+        """
+        self.assertLess(image_out.PNG_MAX_SEND_BYTES, 32 * 1024 * 1024)
+        self.assertGreater(image_out.PNG_MAX_SEND_BYTES, 28 * 1024 * 1024)
 
     def test_sweep_drops_expired_and_keeps_fresh(self):
         old = os.path.join(self.d, "old.jpg")
