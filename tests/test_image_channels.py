@@ -108,6 +108,17 @@ HD_TIERS = {
     "2":    (1024, 1536, 1.3, 1328, 2000, "dpmpp_2m", 10, 5),
     "3":    (1024, 1536, 1.5, 1536, 2304, "er_sde", 10, 10),
 }
+
+# `hd_3_*` 末端还有一次**像素域** 4× 超分（节点 `30` / `31`）。
+# 上面 `HD_TIERS` 里的「输出宽 / 高」只算到 latent 那一段（1536×2304），
+# 真正落盘的尺寸要再乘这个数 → **6144×9216**。
+#
+# 2026-10-26 用户要求「最后用像素放大，倍率 4×」。**不是**把 latent 撑大：
+# `LatentUpscaleBy` 改 4 实测跑 24 分 47 秒都没出图（DiT 的注意力 token 数按
+# 面积涨），中途 `/interrupt` 也不响应，只能强杀。像素域超分不动采样，
+# 实测整张 207.7 秒、PNG 46.9 MB。
+HD3_PIXEL_UPSCALE = 4
+HD3_UPSCALE_MODEL = "4x-AnimeSharp.pth"
 # 画风 → (一段底模前缀, 二段底模前缀)——跟 CHANNELS 那四个是同一套组合。
 HD_STYLES = {
     "clear": ("miaomiaoRealskin_anima13", "miaomiaoRealskin_anima13"),
@@ -122,6 +133,8 @@ BUILTIN_NODES = {
     "VAELoader", "KSampler", "VAEDecode", "CLIPTextEncode", "UNETLoader",
     "CLIPLoader", "EmptyLatentImage", "LoraLoaderModelOnly", "SaveImage",
     "LatentUpscaleBy",
+    # `hd_3_*` 末端像素超分用的两个，都是 ComfyUI 内建（`miao` 也在用）
+    "UpscaleModelLoader", "ImageUpscaleWithModel",
 }
 
 LORA_NODES = ("LoraLoaderModelOnly", "LoraLoader")
@@ -1195,6 +1208,95 @@ class MiaoChannelTest(unittest.TestCase):
         self.assertEqual(image_timeout("anima_clear"), IMAGE_GEN_TIMEOUT)
         self.assertEqual(image_timeout("vivid"), IMAGE_GEN_TIMEOUT)
         self.assertEqual(image_timeout(None), IMAGE_GEN_TIMEOUT)
+
+
+class Hd3PixelUpscaleTest(unittest.TestCase):
+    """`hd_3_*` 末端的**像素域 4× 超分**（2026-10-26 用户要求）。
+
+    ## 为什么不能靠 latent 放大
+
+    用户原话是「最后用像素放大，倍率 4×」。先试的是把 `LatentUpscaleBy` 的
+    `scale_by` 从 1.5 改到 4 —— latent 512×768 = 39 万 token，**跑了 24 分
+    47 秒都没出图**，两次 `/interrupt` 都返回 200 但任务不停，最后只能强杀
+    ComfyUI。像素域超分不动采样（还是 1536×2304），代价小两个数量级：
+    实测整张 207.7 秒、PNG 46.9 MB（转 JPEG 发出去 4.05 MB）。
+
+    ## 锁什么
+
+    - 4 个 `hd_3_*` 都有 `UpscaleModelLoader` + `ImageUpscaleWithModel`，
+      且 `SaveImage` 吃的是**超分后**的图；
+    - 模型是 4× 的（换成 2× 就悄悄缩水一半）；
+    - latent 那一段**没被顺手改掉**（还是 1.5）；
+    - `hd_fast_*` / `hd_2_*` **没有**超分节点（按前缀加超时 / 加节点别误伤）；
+    - 出图尺寸 = 画布 × 1.5 × 4 = 6144×9216；
+    - 超时够长（实测 207.7 秒 > 全局 180 秒）。
+    """
+
+    CHANNELS = ["hd_3_" + s for s in HD_STYLES]
+
+    def test_four_channels_have_the_upscale_chain(self):
+        for name in self.CHANNELS:
+            wf = _load(name)
+            loader = _one(wf, "UpscaleModelLoader")
+            self.assertEqual(wf[loader]["inputs"]["model_name"], HD3_UPSCALE_MODEL,
+                             name)
+
+    def test_save_image_consumes_the_upscaler(self):
+        """超分节点必须真的接在 SaveImage 前面——接成孤儿节点等于没加。"""
+        for name in self.CHANNELS:
+            wf = _load(name)
+            up = _one(wf, "ImageUpscaleWithModel")
+            self.assertEqual(wf[_one(wf, "SaveImage")]["inputs"]["images"][0], up,
+                             "%s：SaveImage 没吃超分后的图" % name)
+            # 超分的输入必须是 VAEDecode，别接成第二个 KSampler
+            self.assertEqual(wf[up]["inputs"]["image"][0], _one(wf, "VAEDecode"),
+                             name)
+
+    def test_model_is_4x(self):
+        for name in self.CHANNELS:
+            wf = _load(name)
+            model = wf[_one(wf, "UpscaleModelLoader")]["inputs"]["model_name"]
+            self.assertTrue(model.startswith("4x"), "%s 用的是 %r" % (name, model))
+
+    def test_latent_stage_is_untouched(self):
+        """像素超分不能顺手把 latent 那一段也放大——那才是会 OOM 的那条路。"""
+        for name in self.CHANNELS:
+            wf = _load(name)
+            self.assertAlmostEqual(wf[_upscale(wf)]["inputs"]["scale_by"], 1.5,
+                                   msg=name)
+
+    def test_other_tiers_have_no_upscale(self):
+        for tier in ("hd_fast", "hd_2"):
+            for style in HD_STYLES:
+                name = "%s_%s" % (tier, style)
+                wf = _load(name)
+                self.assertEqual(_all(wf, "ImageUpscaleWithModel"), [],
+                                 "%s 不该有超分节点" % name)
+
+    def test_final_size_is_6144x9216(self):
+        for name in self.CHANNELS:
+            wf = _load(name)
+            latent = wf[_one(wf, "EmptyLatentImage")]["inputs"]
+            scale = wf[_upscale(wf)]["inputs"]["scale_by"]
+            w = latent["width"] * scale * HD3_PIXEL_UPSCALE
+            h = latent["height"] * scale * HD3_PIXEL_UPSCALE
+            self.assertEqual((w, h), (6144, 9216), name)
+
+    def test_timeout_covers_the_measured_run(self):
+        """实测 207.7 秒，全局 180 秒会把它每张都掐掉。"""
+        from app.config import IMAGE_GEN_TIMEOUT, image_timeout
+        self.assertGreater(IMAGE_GEN_TIMEOUT, 0)
+        for name in self.CHANNELS:
+            self.assertGreater(image_timeout(name), 207.7,
+                               "%s 的时限撑不住实测耗时" % name)
+            self.assertGreater(image_timeout(name), IMAGE_GEN_TIMEOUT, name)
+        # 前缀别误伤：hd_fast / hd_2 还是全局时限
+        for name in ("hd_fast_clear", "hd_2_clear", "anima_clear"):
+            self.assertEqual(image_timeout(name), IMAGE_GEN_TIMEOUT, name)
+
+    def test_description_states_the_size(self):
+        from app.tools.normal.generate_image import tool
+        self.assertIn("6144×9216", tool["description"])
 
 
 if __name__ == "__main__":

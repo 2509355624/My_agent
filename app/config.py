@@ -444,10 +444,35 @@ SKILL_TIMEOUTS = {
     "miao": int(os.getenv("IMAGE_GEN_TIMEOUT_MIAO", "420")),
 }
 
+# ─── 按**前缀**覆盖（同一尺寸档的 4 个画风共用一个值）───────────
+#
+# `hd_3_*`（clear / soft / gloss / curvy）2026-10-26 起末端加了**像素域 4× 超分**
+# （`4x-AnimeSharp.pth`，节点 30/31），出图从 1536×2304 变成 6144×9216。
+# 采样本身没变，多出来的是超分那一段：本机实测**整张 207.7 秒**，比 180 秒长出
+# 15%，不改的话每张都必被掐掉。
+#
+# 写成前缀而不是 4 条字面量，是因为这 4 个渠道由同一份骨架生成、耗时只差画风
+# 那点底模差异——列 4 条迟早漏一条（`_make_hd_channels.py` 每次重生成都会
+# 覆盖它们）。想调设环境变量 `IMAGE_GEN_TIMEOUT_HD3`。
+#
+# 420 = 实测 207.7s 的 2 倍，冷启动要现加载超分模型（67 MB）也够。
+SKILL_TIMEOUT_PREFIXES = {
+    "hd_3_": int(os.getenv("IMAGE_GEN_TIMEOUT_HD3", "420")),
+}
+
 
 def image_timeout(skill=None):
-    """该渠道的等图时限（秒）。没单独配就走全局 IMAGE_GEN_TIMEOUT。"""
-    return SKILL_TIMEOUTS.get(skill or "", IMAGE_GEN_TIMEOUT)
+    """该渠道的等图时限（秒）。
+
+    优先级：精确名（`SKILL_TIMEOUTS`）→ 前缀（`SKILL_TIMEOUT_PREFIXES`）→ 全局。
+    """
+    name = skill or ""
+    if name in SKILL_TIMEOUTS:
+        return SKILL_TIMEOUTS[name]
+    for prefix, secs in SKILL_TIMEOUT_PREFIXES.items():
+        if name.startswith(prefix):
+            return secs
+    return IMAGE_GEN_TIMEOUT
 
 # ─── ComfyUI 内存水位（自动重启）─────────────────────
 #
@@ -533,7 +558,8 @@ QWEN_COOLDOWN = float(os.getenv("QWEN_COOLDOWN", "90"))
 # 2026-10-01 起把**尺寸档**独立成 3 档，跟 4 个画风正交，凑成 16 个生图渠道：
 # 普通档 `anima_<画风>`（728~768×1024，默认不放大）+ 大图档 `hd_fast_<画风>`
 # （1024×1536，不放大，最快）/ `hd_2_<画风>`（1328×2000，1.3× 放大，中间档）/
-# `hd_3_<画风>`（1536×2304，1.5× 放大，最大最慢、最吃显存）。hd_* 三档**比普通档
+# `hd_3_<画风>`（6144×9216，1.5× latent + 末端 4× 像素超分，最大最慢、最吃显存）。
+# hd_* 三档**比普通档
 # 重得多**（`hd_2` 起就明显慢、`hd_3` 最吃显存），还没经过长期稳定性验证——
 # 显存吃紧时优先走普通档。
 #
