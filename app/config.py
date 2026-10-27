@@ -440,8 +440,18 @@ IMAGE_GEN_TIMEOUT = int(os.getenv("IMAGE_GEN_TIMEOUT", "180"))
 #
 # 420 是实测 253s 的 1.66 倍，留了冷启动（模型不在显存里要现加载 20~40s）的
 # 余量。想调就设环境变量 `IMAGE_GEN_TIMEOUT_MIAO`。
+#
+# `anima_lines`（anima 线条，2026-10-27 加）同理，而且更险：**两段用的不是同一
+# 块底模**（一段 `miaomiaoRealskin_anima13` 4.0 GB、二段
+# `silvermoonmixAnimaEvolved_v2329BTurbo` 5.6 GB），6 GB 显存里装不下两块，
+# 二段开跑前必须把一段整个换出去、跑完再换回来。实测同一台机器上：
+#   第一次（模型刚从磁盘读进来）149.0 秒
+#   紧接着第二次 **211.8 秒**，直接被全局 180 秒掐掉
+# 两次都没超 420，但 180 明显不够——所以按渠道覆盖，别去抬全局。
+# 想调设 `IMAGE_GEN_TIMEOUT_ANIMA_LINES`。
 SKILL_TIMEOUTS = {
     "miao": int(os.getenv("IMAGE_GEN_TIMEOUT_MIAO", "420")),
+    "anima_lines": int(os.getenv("IMAGE_GEN_TIMEOUT_ANIMA_LINES", "420")),
 }
 
 # ─── 按**前缀**覆盖（同一尺寸档的 4 个画风共用一个值）───────────
@@ -569,7 +579,14 @@ QWEN_COOLDOWN = float(os.getenv("QWEN_COOLDOWN", "90"))
 # 再 `ImageScaleBy` ×0.75 落回 3×）。
 # 用户当时的要求是「要不把这个作为 4 档吧，我还没有测试这个私聊是否可以
 # 正常发送呢」——所以没有直接改 `hd_3_*`，而是单开一档，用不用由模型按
-# 对方要求挑。共 22 个生图渠道。
+# 对方要求挑。
+#
+# 2026-10-27 再加第 23 个 `anima_lines`（anima 线条）：Anima 架构，但**两段
+# 用的不是同一块底模**——一段 `miaomiaoRealskin_anima13` 串 6 个画风 LoRA，
+# 二段换成 `silvermoonmixAnimaEvolved_v2329BTurbo`（5.6 GB，裸底模不接 LoRA）
+# 精修，末端 2x 超分 → 出图 **2464×3680**。本机实测 149~212 秒，所以也单独配
+# 了 420 秒时限（见上面 `SKILL_TIMEOUTS`）。不支持垫图。
+# 共 23 个生图渠道。
 #
 # **为什么是 3× 不是 4×**（同日晚上改的）：4× 出 6144×9216，PNG 40~46 MB，
 # 实测 QQ 上传在 `offset=0` 就 `error_code=323` 硬拒（真实上限 32 MiB），
@@ -607,7 +624,8 @@ QWEN_COOLDOWN = float(os.getenv("QWEN_COOLDOWN", "90"))
 # 同日按用户要求**去掉超分**：画布 1024×1536 → 832×1216，`UpscaleModelLoader` +
 # `ImageUpscaleWithModel` 两个节点从工作流里删掉，现在单段直出 832×1216
 # （跟 qwen / SD 一个尺寸）。"本机最大输出"这个说法已经作废——最大的是 `hd_4_*`
-# （4608×6912，末端 3× 像素超分；次大是 `hd_3_*` 1536×2304）。
+# （4608×6912，末端 3× 像素超分；次大是 `miao` 3072×4608、`anima_lines` 2464×3680、
+# 然后才是 `hd_3_*` 1536×2304）。
 #
 # **image_gen_v1（SD / SDXL）**：2026-10-01 同日写进工具描述、并加进 QQ 白名单，
 # 跟 `agents/draw` 共用。832×1216 单段 30 步，它跟 krea2 都只算**普通权重**（1）。

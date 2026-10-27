@@ -86,6 +86,11 @@ CHANNELS = {
 # **换它要连累一批地方**，见 DefaultChannelTest 的说明。
 DEFAULT_CHANNEL = "anima_clear"
 
+# 名字以 `anima_` 开头、但**不属于**「4 画风 × 4 尺寸」那一族的渠道。
+# 现在只有 `anima_lines`：底模组合完全另起一套（二段换成 silvermoonmix），
+# 既不是画风档也不是尺寸档，`anima_<画风>` 拼不出它。
+STANDALONE_ANIMA = {"anima_lines"}
+
 # 归档到 skills/_archive_20260930/ 的老渠道——一个都不许再冒出来。
 #
 # ⚠️ `image_gen_v1` **不在这个名单里**：2026-10-01 用户拍板「qwen 解封、image_gen_v1
@@ -234,7 +239,12 @@ class ChannelSetTest(unittest.TestCase):
     """恰好四个动漫渠道，老渠道一个都不许回来。"""
 
     def test_exactly_the_four_channels_exist(self):
-        found = [s for s in list_skills() if s.startswith("anima_")]
+        # `anima_lines`（2026-10-27 加）**不在这四个里面**：它不是「画风 × 尺寸」
+        # 那一族的成员，底模组合整个另起一套，是独立渠道（见 AnimaLinesTest）。
+        # 所以这里按名字排除，而不是把它塞进 CHANNELS —— 塞进去会让下面几条
+        # 「四渠道共用骨架」的断言对它误判。
+        found = [s for s in list_skills()
+                 if s.startswith("anima_") and s not in STANDALONE_ANIMA]
         self.assertEqual(sorted(found), sorted(CHANNELS),
                          "动漫渠道集合变了——加/删渠道是有意为之吗？")
 
@@ -620,7 +630,9 @@ class VisibilityTest(unittest.TestCase):
             self.assertIn(style, desc, "描述里缺了画风 %s" % style)
         for prefix in ("hd_fast_", "hd_2_", "hd_3_"):
             self.assertIn(prefix, desc, "描述里缺了尺寸档 %s" % prefix)
-        self.assertIsNone(re.search(r"\banima\b", desc),
+        # 「anima 线条」是 `anima_lines` 的中文名（2026-10-27 加），不是老渠道
+        # `anima`。先把中文名换成渠道名再查，否则会被这条误伤。
+        self.assertIsNone(re.search(r"\banima\b", desc.replace("anima 线条", "anima_lines")),
                           "描述里还留着裸的旧渠道名 anima")
         for name in ("anima_realskin", "anima_2"):
             self.assertNotIn(name, desc, "描述里还留着老渠道 %s" % name)
@@ -951,25 +963,26 @@ class HdChannelTest(unittest.TestCase):
             self.assertIn(script, text,
                           "%s 的 skill.md 没说明是生成脚本产物" % name)
 
-    def test_tool_description_covers_all_twenty_two(self):
-        """工具描述要写全 22 个渠道（16 anima 系 + vivid + miao + 4 个 hd_4）。
+    def test_tool_description_covers_all_twenty_three(self):
+        """工具描述要写全 23 个渠道（16 anima 系 + vivid + miao + anima_lines）。
 
         2026-10-06 私有化瘦身：这段描述从 1973 token 压到约 550，措辞由
         「16 个动漫渠道」变成「共 16 个 = 4 画风 × 4 尺寸档」。同时 qwen /
         krea2 / SD / nai 等非动漫渠道的说明整体删除——小小怪只有 anima 一族。
         2026-10-23 加 `vivid`（SDXL 单段）+ `miao`（SDXL 皮肤质感）后变 18 个。
-        2026-10-26 加第四档 `hd_4_*`（像素域 3× 超分）后变 22 个：
-        anima 系仍是 16 个，所以「16 个」和「22 个」**都要在**。
+        2026-10-26 加第四档 `hd_4_*`（像素域 3× 超分）后变 22 个。
+        2026-10-27 加 `anima_lines` 后变 23 个：anima 系仍是 16 个，
+        所以「16 个」和「23 个」**都要在**。
         """
         from app.tools.normal.generate_image import tool
         desc = tool["description"]
-        self.assertIn("22 个", desc)
+        self.assertIn("23 个", desc)
         self.assertIn("16 个", desc)     # anima 系那 16 个
         self.assertIn("4 画风", desc)
         for prefix in ("hd_fast_", "hd_2_", "hd_3_", "hd_4_"):
             self.assertIn(prefix, desc, "描述里没提到档位 %s" % prefix)
         self.assertIn(DEFAULT_CHANNEL, desc)
-        for extra in ("vivid", "miao"):
+        for extra in ("vivid", "miao", "anima_lines"):
             self.assertIn(extra, desc, "描述里没提新渠道 %s" % extra)
             self.assertIn(extra,
                           tool["parameters"]["properties"]["skill"]["description"])
@@ -1346,6 +1359,192 @@ class Hd4PixelUpscaleTest(unittest.TestCase):
         self.assertIn("4608×6912", tool["description"])
         # 4× 那版尺寸不该再出现在工具描述里——模型会照着它跟用户许诺
         self.assertNotIn("6144×9216", tool["description"])
+
+
+class AnimaLinesTest(unittest.TestCase):
+    """`anima_lines`（anima 线条，2026-10-27 加）。
+
+    来源 `Downloads\anima线条.zip`（用户 2026-10-27 给的包），原话「模型和 lora 还有
+    工作流都准备好了，就等你搭建起来即可」。
+
+    ## 它跟 `anima_*` 那 16 个的本质区别
+
+    **两段用的不是同一块底模**：一段 `miaomiaoRealskin_anima13` 串 6 个画风
+    LoRA，二段整个换成 `silvermoonmixAnimaEvolved_v2329BTurbo`（5.6 GB）并且
+    **绕过整条 LoRA 链**。所以它既不是画风档也不是尺寸档，`anima_<画风>` 拼不出
+    它来，必须单开一个渠道目录。
+
+    这条「二段绕过 LoRA」看着像接线错误，其实是用户在 ComfyUI 里就这么连的，
+    **有意如此**——把它「修」成接链尾会直接变成另一张图，所以这里锁死。
+
+    ## 为什么 cfg 必须是 1
+
+    两块底模都是 distilled / turbo，cfg 1 是设计工作点。调高会过曝、硬边、色彩崩。
+    这跟 `anima_*`（cfg 5）**方向相反**，最容易被「顺手统一」掉，所以单独锁一条。
+
+    ## 已知怪点（没改，只记录）
+
+    `anima_context_detailer_base10` 在链上挂了两次（节点 16 @0.35、节点 30 @0.8），
+    等效强度约 1.15。源 UI 版就是这样，不确定是不是故意的，所以照抄。
+    """
+
+    NAME = "anima_lines"
+    BASE1 = "miaomiaoRealskin_anima13"
+    BASE2 = "silvermoonmixAnimaEvolved_v2329BTurbo"
+
+    # 一段 LoRA 链，**从底模往外**的顺序：(文件名, strength_model)
+    LORA_CHAIN = [
+        ("anima_context_detailer_base10.safetensors", 0.35),
+        ("star cat-000022.safetensors", 0.35),
+        ("ANIMA_MODARE_V2.safetensors", 0.3),
+        ("_cowani_epoch_10.safetensors", 0.8),
+        ("anima_context_detailer_base10.safetensors", 0.8),
+        ("reina_v1_epoch14.safetensors", 0.8),
+    ]
+
+    def test_two_stages_use_different_base_models(self):
+        """两段必须是**两块不同**的底模——这是它存在的全部理由。"""
+        wf = _load(self.NAME)
+        base1 = _base_file(wf, wf[_stage1(wf)]["inputs"]["model"])
+        base2 = _base_file(wf, wf[_stage2(wf)]["inputs"]["model"])
+        self.assertTrue((base1 or "").startswith(self.BASE1),
+                        "一段底模不对：%r" % base1)
+        self.assertTrue((base2 or "").startswith(self.BASE2),
+                        "二段底模不对：%r" % base2)
+        self.assertNotEqual(base1, base2,
+                            "两段用成同一块底模了，那它就跟 anima_* 没区别")
+
+    def test_six_loras_all_on_the_first_stage(self):
+        """6 个 LoRA 全挂一段；二段的 model 必须**直接**来自 UNETLoader。"""
+        wf = _load(self.NAME)
+        self.assertEqual(len(_all(wf, "LoraLoaderModelOnly")), 6,
+                         "一段的 LoRA 数量变了：%r" % _all(wf, "LoraLoaderModelOnly"))
+        self.assertEqual(len(_all(wf, "LoraLoader")), 0,
+                         "本渠道只该有 LoraLoaderModelOnly（不接 CLIP）")
+        # 二段的 model 来源不能是 LoRA 节点
+        src = wf[_stage2(wf)]["inputs"]["model"][0]
+        self.assertEqual(wf[src]["class_type"], "UNETLoader",
+                         "二段接进 LoRA 链了——用户的工作流是绕过链尾的，别改")
+
+    def test_lora_chain_order_and_strengths(self):
+        """链上顺序和强度照抄用户工作流。`_lora_chain` 是从采样器往里走的，反过来比。"""
+        wf = _load(self.NAME)
+        base_node, chain = _lora_chain(wf)
+        self.assertEqual(wf[base_node]["inputs"]["unet_name"].split(".")[0],
+                         self.BASE1, "一段链头不是 %s" % self.BASE1)
+        got = [(name, strength) for _nid, name, strength in chain]
+        self.assertEqual(list(reversed(got)), self.LORA_CHAIN,
+                         "一段 LoRA 链跟源工作流不一致了")
+
+    def test_context_detailer_is_stacked_twice(self):
+        """同一个 LoRA 挂了两次（0.35 + 0.8）。**锁住，别顺手去重**。
+
+        这是源工作流的原样，去掉一条画风就变了。真觉得细节糊，该降的是 0.35
+        那条（skill.md 里写了），不是删。
+        """
+        wf = _load(self.NAME)
+        names = [n["inputs"]["lora_name"]
+                 for n in wf.values()
+                 if n.get("class_type") == "LoraLoaderModelOnly"]
+        self.assertEqual(
+            names.count("anima_context_detailer_base10.safetensors"), 2,
+            "context_detailer 应该挂两次（0.35 + 0.8），现在 %d 次" % names.count(
+                "anima_context_detailer_base10.safetensors"))
+
+    def test_cfg_is_one_on_both_stages(self):
+        """distilled 底模的工作点是 cfg 1。调高会过曝崩色。"""
+        wf = _load(self.NAME)
+        for sid in (_stage1(wf), _stage2(wf)):
+            self.assertEqual(wf[sid]["inputs"]["cfg"], 1,
+                             "KSampler(%s) 的 cfg 不是 1" % sid)
+
+    def test_stage2_eats_the_upscaled_latent(self):
+        """LatentUpscaleBy 必须夹在两段中间，1.2×。"""
+        wf = _load(self.NAME)
+        up = _upscale(wf)
+        self.assertEqual(wf[up]["inputs"]["samples"][0], _stage1(wf),
+                         "放大节点没吃一段的输出")
+        self.assertEqual(wf[_stage2(wf)]["inputs"]["latent_image"][0], up,
+                         "二段没吃放大后的 latent")
+        self.assertAlmostEqual(wf[up]["inputs"]["scale_by"], 1.2)
+
+    def test_final_size_is_2464x3680(self):
+        """1024×1536 → latent 128×192 → ×1.2 → 154×230 → 2x → 2464×3680。"""
+        wf = _load(self.NAME)
+        latent = wf[_one(wf, "EmptyLatentImage")]["inputs"]
+        self.assertEqual((latent["width"], latent["height"]), (1024, 1536))
+        scale = wf[_upscale(wf)]["inputs"]["scale_by"]
+        up = _one(wf, "UpscaleModelLoader")
+        model = wf[up]["inputs"]["model_name"]
+        self.assertTrue(model.startswith("2x"), "末端不是 2x 超分：%r" % model)
+        w = round(latent["width"] / 8 * scale) * 8 * 2
+        h = round(latent["height"] / 8 * scale) * 8 * 2
+        self.assertEqual((w, h), (2464, 3680))
+
+    def test_save_image_consumes_the_upscaler(self):
+        """末端超分必须真的接在 SaveImage 前面——接成孤儿节点等于没加。"""
+        wf = _load(self.NAME)
+        up = _one(wf, "ImageUpscaleWithModel")
+        self.assertEqual(wf[_one(wf, "SaveImage")]["inputs"]["images"][0], up)
+        self.assertEqual(wf[up]["inputs"]["image"][0], _one(wf, "VAEDecode"),
+                         "超分没吃 VAEDecode 的输出")
+
+    def test_timeout_covers_the_measured_run(self):
+        """实测 149.0 / 211.8 秒。全局 180 秒把第二次直接掐掉了，所以单独配时限。"""
+        from app.config import IMAGE_GEN_TIMEOUT, image_timeout
+        self.assertGreater(image_timeout(self.NAME), 211.8,
+                           "时限撑不住实测的 211.8 秒")
+        self.assertGreater(image_timeout(self.NAME), IMAGE_GEN_TIMEOUT)
+        # 别误伤：没配覆盖的渠道还是全局时限（hd_4_ 也配了 420，不在此列）
+        for name in ("anima_clear", "hd_3_clear", "hd_fast_clear"):
+            self.assertEqual(image_timeout(name), IMAGE_GEN_TIMEOUT, name)
+
+    def test_positive_has_no_trigger_prefix(self):
+        """正向模板就是 `__MULTI_PROMPTS__` 本身——6 个 LoRA 都不靠触发词。"""
+        wf = _load(self.NAME)
+        pos = wf[_stage1(wf)]["inputs"]["positive"][0]
+        self.assertEqual(wf[pos]["class_type"], "CLIPTextEncode")
+        text = wf[pos]["inputs"]["text"]
+        self.assertEqual(text, "__MULTI_PROMPTS__",
+                         "正向被加了前缀，重导时忘了传 --prefix \"\"？")
+
+    def test_not_in_i2i_and_rejects_source_image(self):
+        from app.tools.normal import generate_image as gi
+        self.assertNotIn(self.NAME, gi._I2I_SKILLS)
+        self.assertFalse(os.path.exists(
+            os.path.join(SKILLS, self.NAME, "workflow_i2i.json")),
+            "本渠道不该有图生图工作流")
+
+    def test_only_builtin_nodes(self):
+        wf = _load(self.NAME)
+        extra = {n["class_type"] for n in wf.values()} - BUILTIN_NODES
+        self.assertEqual(extra, set(), "混进了非内建节点：%r" % extra)
+
+    def test_skill_md_documents_the_channel(self):
+        path = os.path.join(SKILLS, self.NAME, "skill.md")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        first = [l for l in text.splitlines() if l.startswith("# ")][0]
+        self.assertIn(self.NAME, first, "skill.md 标题没写渠道名：%r" % first)
+        for base in (self.BASE1, self.BASE2):
+            self.assertIn(base, text, "skill.md 没列底模 %s" % base)
+        self.assertIn("2464×3680", text, "skill.md 没写出图尺寸")
+        # 重导命令得带 --prefix ""，不然会报「没识别出触发词前缀」
+        self.assertIn('--prefix ""', text)
+
+    def test_description_mentions_it(self):
+        from app.tools.normal.generate_image import tool
+        self.assertIn(self.NAME, tool["description"])
+        self.assertIn(self.NAME,
+                      tool["parameters"]["properties"]["skill"]["description"])
+        self.assertIn("2464×3680", tool["description"])
+
+    def test_whitelisted_for_qq(self):
+        """白名单漏了它，模型连「有这个渠道」都不知道，工具描述里写了也白写。"""
+        path = os.path.join(os.path.dirname(SKILLS), "agents", "qq", "agent.json")
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        self.assertIn(self.NAME, data["skills"])
 
 
 if __name__ == "__main__":

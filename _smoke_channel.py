@@ -62,6 +62,11 @@ EXPECT = {
     # `BatchPromptImageGenerator` 内部），主采样 1024×1536 → hires 1536×2304
     # → 2x 超分 → **3072×4608**。全套 ~60~70 秒。
     "miao": (3072, 4608),
+    # 2026-10-27 新增：anima 线条。Anima 架构但**两段两块不同底模**（一段
+    # miaomiaoRealskin_anima13 + 6 LoRA，二段 silvermoonmixAnimaEvolved 裸底模），
+    # 画布 1024×1536 → latent ×1.2（1232×1840）→ 2x 超分 → **2464×3680**。
+    # 实测 149.0 / 211.8 秒，所以 `config.SKILL_TIMEOUTS` 给它单独配了 420 秒。
+    "anima_lines": (2464, 3680),
 }
 
 _args = [a for a in sys.argv[1:] if not a.startswith("--")]

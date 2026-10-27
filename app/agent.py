@@ -535,7 +535,7 @@ _IMAGE_CLAIM_NUDGE = (
 _IMAGE_ACTION_NUDGE = (
     "系统：对方**明确要求画一张图**，但你这一轮只输出了提示词，"
     "**没有调用 generate_image**。\n"
-    "你是会画图的机器人，不是提示词顾问——本机有 ComfyUI 和 22 个渠道，"
+    "你是会画图的机器人，不是提示词顾问——本机有 ComfyUI 和 23 个渠道，"
     "提示词是给 generate_image 用的，不是拿来交付的。\n"
     "现在二选一：\n"
     "① 真要画：先 search_tags 查库，再调 generate_image（不传 skill 就是 "
