@@ -24,7 +24,7 @@ recent.py 的滚动缓存只装得下「刚才在聊什么」（200 条），再
 - **摘要失败只记日志**：archive 里的原文还在，这批消息没有丢，只是这轮
   没生成记忆。绝不影响聊天主链路。
 - **provider/model 显式取自 agent 配置**：这是后台隐形调用，漏传会回退
-  全局默认（火山），见 interject.decide 里同一处注释。
+  全局默认（`.env` 的 `LLM_PROVIDER`），见 interject.decide 里同一处注释。
 """
 
 import json
