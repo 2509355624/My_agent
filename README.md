@@ -11,7 +11,7 @@
 
 ## 功能特性
 
-- **多模型热切换**：火山方舟（ARK）/ 豆包 / DeepSeek 官方 / Ollama 本地，
+- **多模型热切换**：hfapi 网关 / 火山方舟（ARK）/ 豆包 / DeepSeek 官方 / Ollama 本地，
   在网页右侧「模型设置」面板里切换，无需重启服务。
 - **自研文本工具协议**：`[[TOOL:name]]{json}[[/TOOL]]`，**刻意不走 OpenAI function
   calling**。协议层带宽容解析（大小写、空白、省略 `TOOL:` 前缀、缺关闭标签都能认），
@@ -135,7 +135,10 @@ agent_my_test/
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `LLM_PROVIDER` | `volc` | 默认 provider：`volc` / `doubao` / `deepseek` / `ollama` |
+| `LLM_PROVIDER` | `hfapi` | 默认 provider：`hfapi` / `volc` / `doubao` / `deepseek` / `ollama` |
+| `HFAPI_API_KEY` | — | hfapi 网关 Key（默认降级链第一优先级） |
+| `HFAPI_BASE_URL` | `https://hfapi.cloud/v1` | 网关的 OpenAI 兼容地址 |
+| `HFAPI_MODEL` | `deepseek-v4.1-flash` | 1M 上下文 / 原生多模态 |
 | `VOLC_API_KEY` | — | 火山方舟 API Key（volc 与 doubao 共用） |
 | `VOLC_BASE_URL` | `https://ark.cn-beijing.volces.com/api/v3` | 方舟兼容 OpenAI 接口地址 |
 | `VOLC_CHAT_MODEL` | `deepseek-v4-flash-ga-260731` | 火山引擎默认模型；也可填控制台的 `ep-xxxx` 接入点 ID |

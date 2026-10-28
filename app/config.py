@@ -15,7 +15,10 @@ if os.path.exists(_env_path):
 
 # ─── LLM Provider ────────────────────────────────────
 
-LLM_PROVIDER = os.getenv("LLM_PROVIDER", "volc").lower()
+# 2026-10-29 从 "volc" 改成 "hfapi"：火山的 key 已经没额度，留在默认位上
+# 等于每次不指定 provider 的调用（互评、长期记忆摘要、识图兜底）都先白撞
+# 一次 429。.env 里的 LLM_PROVIDER 同样要改（它有更高优先级）。
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "hfapi").lower()
 
 # Volcengine (Doubao)
 VOLC_API_KEY = os.getenv("VOLC_API_KEY", "")
@@ -49,27 +52,42 @@ MIMO_API_KEY = os.getenv("MIMO_API_KEY", "")
 MIMO_BASE_URL = os.getenv("MIMO_BASE_URL", "https://api.xiaomimimo.com/v1")
 MIMO_MODEL = os.getenv("MIMO_MODEL", "mimo-v2.6-flash")
 
+# hfapi 网关（hfapi.cloud，OpenAI 兼容端点）。2026-10-29 用户接入，取代火山
+# 成为降级链第一优先级（火山与超算两家的 key 都已无额度）。
+# deepseek-v4.1-flash 的实测参数（`GET /v1/models` 的自述，逐条验过）：
+#   - 1M 上下文 / 128K 输出，原生多模态（vision=true，塞 base64 实测能读字）
+#   - tool_calls=true，流式与非流式都通，首字约 1.2 秒
+#   - `thinking` 与 `stream_options` 两个扩展字段都收（实测 200），所以
+#     llm._EXTRA_FIELDS_PROVIDERS 里也带上了它，用量统计不至于断
+#   - ⚠️ **always_thinking**：官方自述「思考型模型，无法关闭推理」，
+#     max_tokens 小于 512 时推理会吃光预算、正文为空。本机流式调用不设
+#     max_tokens，不受影响；但别再往这里加 max_tokens=1 之类的探针。
+HFAPI_API_KEY = os.getenv("HFAPI_API_KEY", "")
+HFAPI_BASE_URL = os.getenv("HFAPI_BASE_URL", "https://hfapi.cloud/v1")
+HFAPI_MODEL = os.getenv("HFAPI_MODEL", "deepseek-v4.1-flash")
+
 # ─── 主备模型降级链 ──────────────────────────────────
 # 一次请求失败（额度不足 / 超时 / 5xx / 模型退役）时依次往下试的顺序。
 # 格式 "provider:model,provider:model"，第一项是主模型；留空 = 关闭降级。
 # 调用方指定了 provider/model（管理页、agent 配置）时，那一项会排在链头，
 # 链里重复的项自动去掉——所以管理页手动切换依然优先。
 #
-# 本机（走正常 API 路线）2026-10-04 起的顺序：
-#   ① 火山 volc（4 个模型依次试，主用 deepseek-v4-flash / pro）→
-#   ② 超算 SCNet（scnet 用第一把 key、scnet2 用第二把 key；用户已更新两把 key）→
-#   ③ 小米 mimo（按量兜底）→
-#   ④ deepseek 官方（最后保底）。
-# 超算两把 key 各 1000~2000 万免费 credits；写 provider 不带模型 =
-# 用 config 默认模型（scnet→DeepSeek-V4.1-Flash-Event / scnet2→DeepSeek-V4.1-Flash）。
+# 本机 2026-10-29 起的顺序：
+#   ① hfapi 网关（`deepseek-v4.1-flash`，1M 上下文 + 原生多模态）→
+#   ② 小米 mimo（按量兜底）→
+#   ③ deepseek 官方（最后保底）。
+#
+# **火山 volc 与超算 scnet / scnet2 已经从链里摘掉**（2026-10-29 用户：
+# 「火山引擎和超算的降级链路可以去掉了，这两个没 token 了」）。它们仍然留在
+# PROVIDERS 里——管理页还能选、老配置读进来不至于报错、用户私有渠道的
+# `platform: "scnet"` 也还认；但**不要再往这条链里加回去**，加了就是每次
+# 请求先白撞一次 429（429 会拉黑一整天，日志里天天刷）。
+#
+# 注意：这里只是**代码默认值**。`.env` 里有一条显式 `LLM_FALLBACK_CHAIN`，
+# 优先级更高，改链必须两边一起改（本机 .env 已同步）。
 LLM_FALLBACK_CHAIN = os.getenv(
     "LLM_FALLBACK_CHAIN",
-    "volc:deepseek-v4-flash-ga-260731,"
-    "volc:deepseek-v4-pro-ga-260813,"
-    "volc:doubao-seed-2-1-turbo-260628,"
-    "volc:glm-5-2-260617,"
-    "scnet,"
-    "scnet2,"
+    "hfapi:deepseek-v4.1-flash,"
     "mimo:mimo-v2.6-flash,"
     "deepseek:deepseek-flash")
 
@@ -87,7 +105,11 @@ LLM_FALLBACK_TTL = float(os.getenv("LLM_FALLBACK_TTL", "600"))
 LLM_RATE_LIMIT_TTL = float(os.getenv("LLM_RATE_LIMIT_TTL", "86400"))
 
 # 动态 API 地址和模型名（根据 provider 切换）
-if LLM_PROVIDER == "deepseek":
+if LLM_PROVIDER == "hfapi":
+    API_URL = HFAPI_BASE_URL.rstrip("/") + "/chat/completions"
+    API_KEY = HFAPI_API_KEY
+    MODEL = HFAPI_MODEL
+elif LLM_PROVIDER == "deepseek":
     API_URL = DEEPSEEK_BASE_URL.rstrip("/") + "/chat/completions"
     API_KEY = DEEPSEEK_API_KEY
     MODEL = DEEPSEEK_MODEL
@@ -111,7 +133,22 @@ OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
 # ReadTimeout 卡满 180 秒）——模型把 base64 当普通文本读，token 涨到几万，
 # 服务端一直不返回。这是"必须预处理"而不是"预处理效果更好"。
 PROVIDERS = {
-    # 火山引擎（deepseek 开源模型托管）
+    # hfapi 网关（2026-10-29 接入，现在是降级链第一优先级）
+    #
+    # vision=True 是**实测**过的，不是照抄自述：拿一张写着 "HELLO 42" 的图
+    # 走 data URL 下发，回的就是 "HELLO 42"。这跟火山那条线正好相反——
+    # 火山托管的 deepseek 是纯文本模型，塞 base64 不报错而是整条请求挂死
+    # （见本文件上面那段注释），所以那边必须 vision=False。
+    "hfapi": {
+        "label": "hfapi 网关",
+        "base_url": HFAPI_BASE_URL,
+        "model": HFAPI_MODEL,
+        "api_key": HFAPI_API_KEY,
+        "needs_key": False,   # 用 .env 里配置的 key
+        "vision": True,
+    },
+    # 火山引擎（deepseek 开源模型托管）。**key 已无额度**（2026-10-29），
+    # 已从降级链摘掉，留着只为管理页还能选、老配置能读。
     "volc": {
         "label": "火山引擎",
         "base_url": VOLC_BASE_URL,
@@ -150,6 +187,8 @@ PROVIDERS = {
     # SCNet 超算互联网（国家超算 Token Plan，免费 credits 计费）。模型是
     # DeepSeek-V4.1-Flash（带深度思考），套餐页面只承诺文本生成/深度思考，
     # 没提图像理解 → vision 按 False 走识图预处理，稳妥。
+    # **credits 已用完**（2026-10-29），已从降级链摘掉；留着是因为用户私有
+    # 渠道里 `platform: "scnet"` 还要靠它取 label/base_url。
     "scnet": {
         "label": "SCNet 超算",
         "base_url": SCNET_BASE_URL,

@@ -698,13 +698,19 @@ def _call_ollama(base_url, body, timeout):
 # thinking / stream_options 这两个扩展字段只在火山方舟侧确认支持；DeepSeek
 # 官方的思考能力由模型自身决定，塞未知字段可能被判 400。所以按 provider
 # 白名单下发，并在真撞上 400 时降级重试一次。
-_EXTRA_FIELDS_PROVIDERS = ("volc", "doubao")
+#
+# hfapi（2026-10-29 接入）实测两个字段都收：带 `thinking` + `stream_options`
+# 打流式，200 且末帧回 usage。它必须进来——不进的话流式调用拿不到 usage，
+# memory.py 的压缩判断就只能靠估算。
+_EXTRA_FIELDS_PROVIDERS = ("volc", "doubao", "hfapi")
 
 
 def _thinking_type(provider, model):
-    """火山系模型 thinking 字段的取值（None = 不带这个字段）。
+    """火山系 / hfapi 网关模型 thinking 字段的取值（None = 不带这个字段）。
 
-    - deepseek 系（火山托管）：默认关思维链，必须显式 enabled 才有思考。
+    - deepseek 系（火山托管 / hfapi 网关）：默认关思维链，必须显式 enabled
+      才有思考。hfapi 上的 `deepseek-v4.1-flash` 是 always_thinking（关不掉），
+      发 enabled 与不发效果一样，实测都 200。
     - 豆包系：默认就带思考，聊天场景要快，显式 disabled 压掉
       （2026-09-27 用户实测「太慢了」）。
     - 其他（glm 等）：字段习惯没验证过，不带，走模型默认。

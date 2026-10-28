@@ -339,6 +339,64 @@ class EmptyChainTest(_ChainBase):
         self.assertEqual(llm.candidates("volc", "m"), [("volc", "m")])
 
 
+class DefaultChainTest(unittest.TestCase):
+    """**线上那条链长什么样**（不 patch，读真实配置）。
+
+    2026-10-29 用户拍板：「把这个（hfapi 网关）作为小小怪的降级链路的第一
+    优先级，然后火山引擎和超算的降级链路可以去掉了，这两个没 token 了，
+    我说的是公共的部分哈」。
+
+    这条测试锁的就是那句话。它读的是**实际生效**的 `LLM_FALLBACK_CHAIN`
+    ——`.env` 里有一条显式值会覆盖 `config.py` 的默认值，两边都必须长这样，
+    所以这里不 mock，谁写回去就红给谁看。
+
+    **为什么值得专门锁**：把一家没额度的 provider 写回链头，不会有任何报错，
+    只会让每次请求先白撞一次 429；而 429 会被拉黑一整天，日志里天天刷同一行。
+    功能看着「正常」（后面还有兜底），只是每次多等一个来回。
+    """
+
+    # 用户明确说没 token 的两家（连带它们的变体）。
+    RETIRED = {"volc", "doubao", "scnet", "scnet2"}
+
+    def test_head_is_the_hfapi_gateway(self):
+        chain = llm.parse_chain(config.LLM_FALLBACK_CHAIN)
+        self.assertTrue(chain, "降级链是空的")
+        self.assertEqual(chain[0], ("hfapi", "deepseek-v4.1-flash"),
+                         "链头必须是 hfapi 网关的 deepseek-v4.1-flash")
+
+    def test_retired_providers_are_gone(self):
+        chain = llm.parse_chain(config.LLM_FALLBACK_CHAIN)
+        bad = [c for c in chain if c[0] in self.RETIRED]
+        self.assertEqual(bad, [],
+                         "火山/超算已经没额度，不该再出现在公共降级链里：%r" % (bad,))
+
+    def test_lower_fallbacks_are_kept(self):
+        """摘掉两家之后仍要留保底——链只剩一项等于关掉降级。"""
+        chain = [c[0] for c in llm.parse_chain(config.LLM_FALLBACK_CHAIN)]
+        self.assertIn("mimo", chain)
+        self.assertIn("deepseek", chain)
+
+    def test_hfapi_provider_is_registered(self):
+        cfg = config.PROVIDERS.get("hfapi")
+        self.assertIsNotNone(cfg, "hfapi 没进 PROVIDERS，parse_chain 会把它丢掉")
+        self.assertEqual(cfg["base_url"], "https://hfapi.cloud/v1")
+        self.assertEqual(cfg["model"], "deepseek-v4.1-flash")
+
+    def test_hfapi_is_marked_as_vision(self):
+        """实测能读图（喂一张写着 HELLO 42 的图，回的就是它）。
+
+        标错的两种代价不对称：真能读图标成 False 只是多跑一道识图预处理；
+        不能读图标成 True 会把 base64 塞进纯文本模型、整条请求挂死
+        （火山那条线就是这么死的，见 config.PROVIDERS 里的注释）。
+        """
+        self.assertTrue(config.PROVIDERS["hfapi"]["vision"])
+        self.assertTrue(config.provider_vision("hfapi", "deepseek-v4.1-flash"))
+
+    def test_hfapi_gets_the_extra_fields(self):
+        """thinking / stream_options 实测都收，不进白名单就拿不到 usage。"""
+        self.assertIn("hfapi", llm._EXTRA_FIELDS_PROVIDERS)
+
+
 class LogFormatTest(unittest.TestCase):
     """模型调用行走的是 logging（logger 名 `llm`），不是 print。
 
