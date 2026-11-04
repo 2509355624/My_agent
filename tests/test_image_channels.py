@@ -111,8 +111,9 @@ RETIRED = ("anima", "anima_realskin", "anima_2")
 HD_TIERS = {
     "fast": (1024, 1536, 1.0, 1024, 1536, "er_sde", 10, 5),
     "2":    (1024, 1536, 1.3, 1328, 2000, "dpmpp_2m", 10, 5),
-    "3":    (1024, 1536, 1.5, 1536, 2304, "er_sde", 10, 10),
-    # 2026-10-26 第四档：采样跟三档**逐字节相同**，末端多一段像素域 3× 超分
+    "3":    (1024, 1536, 1.5, 1536, 2304, "er_sde", 20, 20),
+    # 2026-10-26 第四档：末端多一段像素域 3× 超分。
+    # 2026-11-01 三档步数提到 20/20 后，第四档**不再**跟三档逐字节相同（仍是 10/10）。
     "4":    (1024, 1536, 1.5, 4608, 6912, "er_sde", 10, 10),
 }
 
@@ -1344,15 +1345,21 @@ class Hd4PixelUpscaleTest(unittest.TestCase):
             self.assertEqual((w, h), (4608, 6912), name)
 
     def test_timeout_covers_the_measured_run(self):
-        """实测 201.2 秒，全局 180 秒会把它每张都掐掉；三档仍走全局时限。"""
+        """实测 201.2 秒，全局 180 秒会把它每张都掐掉。
+
+        三档从 2026-11-01 起两段 20/20，约 300 秒，同样必须走前缀时限。
+        """
         from app.config import IMAGE_GEN_TIMEOUT, image_timeout
         for name in self.CHANNELS:
             self.assertGreater(image_timeout(name), 201.2,
                                "%s 的时限撑不住实测耗时" % name)
             self.assertGreater(image_timeout(name), IMAGE_GEN_TIMEOUT, name)
-        # 前缀别误伤：前三档还是全局时限
-        for name in ("hd_fast_clear", "hd_2_clear", "hd_3_clear", "anima_clear"):
+        # 前缀别误伤：一二档还是全局时限
+        for name in ("hd_fast_clear", "hd_2_clear", "anima_clear"):
             self.assertEqual(image_timeout(name), IMAGE_GEN_TIMEOUT, name)
+        # 三档 20/20 步之后也超了全局时限，必须单独放宽
+        for name in ("hd_3_clear", "hd_3_soft", "hd_3_gloss", "hd_3_curvy"):
+            self.assertGreater(image_timeout(name), 250, name)
 
     def test_description_states_the_size(self):
         from app.tools.normal.generate_image import tool
@@ -1495,8 +1502,8 @@ class AnimaLinesTest(unittest.TestCase):
         self.assertGreater(image_timeout(self.NAME), 211.8,
                            "时限撑不住实测的 211.8 秒")
         self.assertGreater(image_timeout(self.NAME), IMAGE_GEN_TIMEOUT)
-        # 别误伤：没配覆盖的渠道还是全局时限（hd_4_ 也配了 420，不在此列）
-        for name in ("anima_clear", "hd_3_clear", "hd_fast_clear"):
+        # 别误伤：没配覆盖的渠道还是全局时限（hd_4_ / hd_3_ 都配了 420，不在此列）
+        for name in ("anima_clear", "hd_fast_clear", "hd_2_clear"):
             self.assertEqual(image_timeout(name), IMAGE_GEN_TIMEOUT, name)
 
     def test_positive_has_no_trigger_prefix(self):

@@ -48,6 +48,13 @@ SKILLS = os.path.join(HERE, "skills")
 SOURCE_TIER = "hd_3"
 NEW_TIER = "hd_4"
 
+# 四档的采样步数**自己钉住**，不再跟着 `hd_3_*` 走。
+#
+# 2026-11-01 三档两段从 10/10 提到 20/20（修虹膜彩噪）。如果这里只是照抄源工作流，
+# 重跑本脚本就会把四档一起带成 20/20——出图更大更慢，PNG 也更接近 32 MiB 的
+# QQ 上限。用户当时只要求改三档，所以四档固定 10/10。
+HD4_STEPS = 10
+
 UPSCALE_MODEL = "4x-AnimeSharp.pth"
 LOADER_ID = "30"
 UPSCALE_ID = "31"
@@ -100,6 +107,10 @@ kind: 生图
 四档 = 三档的采样骨架 + **末端一次像素域 3× 超分**。画风跟 `hd_3_{style}`
 **逐字节相同**（同一套底模、同一份提示词模板），只是出图大 3 倍。
 
+> ⚠️ 采样步数跟三档**不一样**：三档 2026-11-01 起两段都是 20 步，本档仍是
+> 10/10（见下表）。本档没有跟着提步数，是**有意**的——四档 PNG 已经 26 MiB，
+> 贴着 QQ 的 32 MiB 上限，步数再涨体积还会往上走。
+
 | | 本渠道 |
 |---|---|
 | 一段底模 | `{s1}` |
@@ -145,7 +156,8 @@ cd /d D:\\AI\\My_agent
 python _make_hd4_channel.py --write
 ```
 
-**改采样参数改 `hd_3_*`，改超分改这个脚本**，然后重跑。
+**改采样参数改 `hd_3_*`，改超分改这个脚本**，然后重跑。步数是例外：
+`HD4_STEPS` 会把两段都钉回 10 步，所以三档调步数不会带跑本档。
 """
 
 
@@ -164,6 +176,10 @@ def _dump(path, wf):
 
 def build_workflow(src):
     wf = json.loads(json.dumps(src))       # 深拷贝
+    # 采样步数钉死（见 HD4_STEPS 的注释）：源工作流涨到 20 步时别把四档带跑。
+    for node in wf.values():
+        if "KSampler" in node.get("class_type", ""):
+            node["inputs"]["steps"] = HD4_STEPS
     for nid in (LOADER_ID, UPSCALE_ID, DOWNSCALE_ID):
         wf.pop(nid, None)
     wf[LOADER_ID] = {

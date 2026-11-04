@@ -506,9 +506,12 @@ SKILL_TIMEOUTS = {
 #
 # 420 = 实测 201.2s 的 2 倍，冷启动要现加载超分模型（67 MB）也够。
 #
-# `hd_3_*` **不在**这里：它还是 1536×2304、约 150 秒，180 秒够用。
+# `hd_3_*`（2026-11-01 起）**也在这里**：两段步数从 10/10 提到 20/20 之后，
+# 实测耗时从约 150 秒翻到约 300 秒，全局 180 秒会把每一张都掐掉。它没有超分
+# 节点，多出来的是纯采样时间。想调设 `IMAGE_GEN_TIMEOUT_HD3`。
 SKILL_TIMEOUT_PREFIXES = {
     "hd_4_": int(os.getenv("IMAGE_GEN_TIMEOUT_HD4", "420")),
+    "hd_3_": int(os.getenv("IMAGE_GEN_TIMEOUT_HD3", "420")),
 }
 
 
