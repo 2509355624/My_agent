@@ -177,12 +177,18 @@ def sniff_mime(raw):
     return "image/jpeg"
 
 
-def shrink_image(raw):
-    """把图片压到最长边 VISION_MAX_EDGE，返回 (字节, mime)。
+def shrink_image(raw, max_edge=None):
+    """把图片压到最长边 max_edge（不传用 VISION_MAX_EDGE），返回 (字节, mime)。
+
+    max_edge 存在的理由：**原生多模态**（模型自己看图）要读细节——反推提示词
+    时小道具、服饰纹理、图内文字都在长边上，1024 会糊；而「识图转文字」那条
+    路只需要一段描述，1024 足够。调用方按当前链路决定传不传（见 qq_bot
+    _prepare_images 与 config.QQ_IMAGE_ATTACH_MAX_EDGE）。
 
     PIL 不可用或图无法解码时原样返回——宁可让请求自己失败，也不要在这里
     抛异常把整轮对话打断（调用方按"看不到这张图"降级）。
     """
+    limit_edge = VISION_MAX_EDGE if max_edge is None else int(max_edge)
     try:
         from PIL import Image
     except ImportError:
@@ -198,8 +204,8 @@ def shrink_image(raw):
 
     w, h = im.size
     long_edge = max(w, h)
-    if long_edge > VISION_MAX_EDGE > 0:
-        scale = VISION_MAX_EDGE / float(long_edge)
+    if long_edge > limit_edge > 0:
+        scale = limit_edge / float(long_edge)
         im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))),
                        Image.LANCZOS)
 
@@ -224,9 +230,12 @@ def _encode_jpeg(im, quality):
     return buf.getvalue()
 
 
-def to_data_url(raw):
-    """原始图片字节 → 可直接放进 messages 的 data URL。"""
-    data, mime = shrink_image(raw)
+def to_data_url(raw, max_edge=None):
+    """原始图片字节 → 可直接放进 messages 的 data URL。
+
+    max_edge 见 shrink_image：原生多模态链路传大一点，识图转文字链路不传。
+    """
+    data, mime = shrink_image(raw, max_edge)
     return "data:%s;base64,%s" % (mime, base64.b64encode(data).decode("ascii"))
 
 

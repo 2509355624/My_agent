@@ -54,6 +54,7 @@ from app.config import (
     QQ_PENDING_MAX_CHARS, QQ_PENDING_MAX_ITEMS,
     QQ_PRIVATE_ENABLE, QQ_QUOTE_MAX_CHARS, QQ_TOKEN, QQ_TURN_TIMEOUT,
     QQ_WHITELIST_GROUPS, QQ_WHITELIST_USERS, QQ_WS_URL,
+    QQ_IMAGE_ATTACH_MAX_EDGE, provider_vision,
 )
 from app.memory import load_history, save_history
 
@@ -873,11 +874,14 @@ class SessionRunner:
                 self.batch_senders = []
 
     @staticmethod
-    def _prepare_images(urls):
+    def _prepare_images(urls, max_edge=None):
         """下载图片并转成 data URL，返回 (可用列表, 被丢弃的张数)。
 
         单张失败只记日志、跳过——一张图挂了不该让整轮对话停住，这正是
         「看不到这张图」的降级路径（模型会如实说看不到，而不是编内容）。
+
+        max_edge：原生多模态链路传大一点（config.QQ_IMAGE_ATTACH_MAX_EDGE），
+        反推提示词要靠它看清小道具和图内文字；识图转文字链路不传，走 1024。
         """
         from app.config import QQ_IMAGE_MAX_COUNT
         from app.vision import fetch_image, to_data_url
@@ -888,7 +892,7 @@ class SessionRunner:
         out = []
         for i, url in enumerate(picked, 1):
             try:
-                out.append(to_data_url(fetch_image(url)))
+                out.append(to_data_url(fetch_image(url), max_edge))
             except Exception as exc:
                 log.warning("取图失败（第 %d 张）：%s", i, exc)
         return out, len(urls) - len(picked)
@@ -983,7 +987,19 @@ class SessionRunner:
         if not text and not image_urls:
             return
 
-        data_urls, dropped = self._prepare_images(image_urls)
+        # 原生多模态链路给大图：反推提示词要靠它看清小道具 / 服饰细节 / 图内
+        # 文字。识图转文字链路（模型没视觉）仍走 1024——那边只要一段描述，
+        # 大图纯属多烧 token（2026-11-03 用户反馈反推「不是一个级别」的根因之一）。
+        _attach_edge = None
+        try:
+            _aid = _effective_agent(self.session_key)
+            _acfg = agent_store.agent_config(_aid)
+            if provider_vision(_acfg.get("provider"), _acfg.get("model")):
+                _attach_edge = QQ_IMAGE_ATTACH_MAX_EDGE
+        except Exception:
+            log.exception("判断视觉能力失败，按小图处理 %s", self.session_key)
+
+        data_urls, dropped = self._prepare_images(image_urls, _attach_edge)
         if dropped > 0:
             text = (text + "\n（另有 %d 张图片超过单条上限，未读取）"
                     % dropped).strip()
