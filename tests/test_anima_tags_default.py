@@ -110,9 +110,17 @@ class PersonaDefaultsToAnimaTagsTest(_NeedsFiles):
         氛围 → 场景」，那是自己编的，跟 Anima 官方 model card 的
         `[quality/meta/year/safety] [count] [character] [series] [artist] [general]`
         对不上：质量词和分级被漏掉、画师段位错、场景/氛围被抬成独立段。
+
+        2026-11-03 人设重写为「专家提示词助手」，第 1 段写成
+        「质量/年代/安全级」（把 year 归回官方第 1 段）、画师写成 `@画师`，
+        并加了方括号。这里改成**在 tag order 那一行内按段名校验顺序**，
+        不再钉死整句措辞 —— 否则每次润色人设都要来改测试。
         """
-        self.assertIn("质量/安全级 → 人数 → 角色 → 系列 → 画师 → 一般标签",
-                      self.text)
+        m = re.search(
+            r"质量[^\n]*?→[^\n]*?人数[^\n]*?→[^\n]*?角色[^\n]*?→"
+            r"[^\n]*?系列[^\n]*?→[^\n]*?画师[^\n]*?→[^\n]*?一般标签",
+            self.text)
+        self.assertIsNotNone(m, "没找到按官方 6 段排列的 tag order 行")
         self.assertNotIn("七块", self.text)
 
     def test_says_quality_tags_are_the_models_job(self):

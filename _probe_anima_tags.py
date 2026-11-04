@@ -23,6 +23,7 @@ sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="repla
 
 from app import tools as tools_pkg
 from app.agent import run_agent_stream
+from app.agent_prompt import build_system_prompt
 from app.tools.registry import TOOLS
 
 # ─── 拦截 generate_image ───────────────────────────────
@@ -52,7 +53,14 @@ print("=" * 72)
 
 seq = []
 reply = ""
-for ev in run_agent_stream(ask, [], agent_id="qq",
+# ⚠️ 必须自己塞 system 人设：run_agent_stream **不会**内部构建 system prompt，
+# 它默认 history[0] 已经是调用方拼好的 system 头（QQ / 网页端都这样）。
+# 2026-11-03 之前这里传的是 `[]`，等于在**裸模型**上测——模型看不到人设、
+# 看不到工具说明，于是回「我无法直接生成图片」，看着像人设失效，其实是探针
+# 测错了对象。
+_history = [{"role": "system",
+             "content": build_system_prompt(0, "none", "qq")}]
+for ev in run_agent_stream(ask, _history, agent_id="qq",
                            session_key="private_546587874"):
     kind = ev.get("type")
     if kind == "tool_call":
