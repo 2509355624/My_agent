@@ -1080,12 +1080,19 @@ class SessionRunner:
         # 走 extra_context 这条「每轮现取现用、出流即弃」的通道，不写回
         # history——库有 50 张，钉进历史等于每轮白背一遍。
         # 私聊也注入：库是全 agent 共享的，私聊里照样可以甩群里收的表情。
+        # ⚠️ 2026-11-03：改成「白名单里有 send_sticker 才注入」。人设改成
+        # 「专家提示词 + 生图助手」后表情包工具已从 agent.json 摘掉，但这行
+        # 菜单是**无条件**注入的，菜单末尾写着「想甩表情就调 send_sticker 报编号」
+        # ——模型会看到一个自己根本没有的工具名，然后去调它。这正是「人设里
+        # 不能出现白名单外工具名」那个坑的代码版。
         try:
-            from app import stickers
-            menu = stickers.catalog(QQ_AGENT_ID)
-            if menu:
-                extra_context = (extra_context + "\n\n" + menu
-                                 if extra_context else menu)
+            from app import agents as agent_store
+            if agent_store.allows_tool(QQ_AGENT_ID, "send_sticker"):
+                from app import stickers
+                menu = stickers.catalog(QQ_AGENT_ID)
+                if menu:
+                    extra_context = (extra_context + "\n\n" + menu
+                                     if extra_context else menu)
         except Exception:
             log.exception("表情包清单注入失败 %s", self.session_key)
 
