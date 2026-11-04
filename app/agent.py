@@ -1129,6 +1129,13 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
     # 「退回重来」最多一次，不会无限拦。
     image_tool_used = False
     image_nudged = False
+    # 「过程叙述」的兜底暂存（2026-11-01）。一次 run 里模型往往**每轮都写一段
+    # 话再调工具**——那些话不是最终答复，全拼进同一条回复就变成「agent 在反复
+    # 重做同一件事」（QQ 侧 join 成一条、网页侧连成几个气泡，都很难看）。
+    # 所以：跟着工具调用产出的正文只记下来、不出流；整轮要是始终没产出最终
+    # 答复（最后一轮只调了工具就收尾），再拿最后这一段兜底，不能一声不吭。
+    interim_text = ""
+    final_emitted = False
     # 同一次 run 内**已经执行过**的工具调用键（见 _DEDUP_TOOLS / _call_key）。
     # 跨迭代存活、run 结束即丢：下一条用户消息是全新的一次 run，重新放行。
     done_calls = set()
@@ -1306,7 +1313,13 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
                 continue
 
             if reply_text:
-                yield {"type": "assistant", "content": reply_text}
+                if tool_calls:
+                    # 这一轮紧接着要调工具 → 这是过程叙述，不是最终答复。
+                    # 只留作兜底，不上屏/不发送（见 interim_text 的注释）。
+                    interim_text = reply_text
+                else:
+                    final_emitted = True
+                    yield {"type": "assistant", "content": reply_text}
 
             if not tool_calls:
                 # 无工具调用，结束
@@ -1399,8 +1412,15 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
             # 异常捕获：至少返回错误，不要断循环。
             # 文案交给 _error_reply：额度耗尽要明确告诉用户去切模型，而不是
             # 丢一句"出错了"让人去翻日志。
+            final_emitted = True
             yield {"type": "assistant", "content": _error_reply(e)}
             break
+
+    # 兜底：整轮没产出任何「最终答复」时（例如最后一轮只调了工具就收尾、
+    # 或空回复重试耗尽），把最后一段过程叙述发出去，别让用户一个字都收不到。
+    if not final_emitted and interim_text:
+        final_emitted = True
+        yield {"type": "assistant", "content": interim_text}
 
     if aborted:
         # 中断也走正常收尾：先把说明写进历史再出流（调用方以事件出流为落盘时机）

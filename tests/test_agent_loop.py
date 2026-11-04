@@ -201,6 +201,45 @@ class AgentLoopTest(unittest.TestCase):
         events = self._collect("几点")
         self.assertEqual([e["type"] for e in events].count("assistant"), 1)
 
+    # ─── 过程叙述不上屏（2026-11-01）─────────────────────
+    # 用户反馈：一次请求里模型每轮都写一段话再调工具，最后全拼进同一条回复，
+    # 看起来像 agent 在反复重做同一件事。规则：跟着工具调用产出的正文只留作
+    # 兜底，只把**最终答复**发出去。
+
+    def test_interim_text_is_not_emitted(self):
+        self._patch_llm([
+            '我先查一下时间。\n[[TOOL:get_time]][[/TOOL]]',
+            '现在是 12:00。',
+        ])
+        events = self._collect("几点了")
+        texts = [e["content"] for e in events if e["type"] == "assistant"]
+        self.assertEqual(texts, ["现在是 12:00。"])
+
+    def test_interim_text_still_goes_into_history(self):
+        """不上屏 ≠ 不记档：过程叙述仍要进历史，否则模型会重做已做过的事。"""
+        self._patch_llm([
+            '我先查一下时间。\n[[TOOL:get_time]][[/TOOL]]',
+            '现在是 12:00。',
+        ])
+        self._collect("几点了")
+        contents = [m.get("content") or "" for m in self.history
+                    if m.get("role") == "assistant"]
+        self.assertTrue(any("我先查一下时间" in c for c in contents), contents)
+        self.assertTrue(any("现在是 12:00。" in c for c in contents), contents)
+
+    def test_interim_text_falls_back_when_no_final_reply(self):
+        """最后一轮只调工具就收尾 → 用最后一段过程叙述兜底，不能一声不吭。"""
+        self._patch_llm([
+            '我查一下。\n[[TOOL:get_time]][[/TOOL]]',
+            "", "",
+        ])
+        p = mock.patch.object(agent, "candidates", return_value=[("p", "m")])
+        p.start()
+        self.addCleanup(p.stop)
+        events = self._collect("几点了", provider="p", model="m")
+        texts = [e["content"] for e in events if e["type"] == "assistant"]
+        self.assertEqual(texts, ["我查一下。"])
+
     def test_multiple_tools_in_one_reply(self):
         self._patch_llm([
             '[[TOOL:get_time]][[/TOOL]]\n[[TOOL:list_skills]][[/TOOL]]',
