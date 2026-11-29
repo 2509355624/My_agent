@@ -268,7 +268,7 @@ def _translate_prompt(skill, prompt):
 
 # 列表展示顺序：最常用的排前面，其余按名字。QQ 那边渠道词一堆，这里只挑
 # 头部的几个——其余字母序也够找。
-_HEAD = ("silver", "silver-hd", "hd_3_clear", "hd_3_curvy", "hd_3_gloss",
+_HEAD = ("silver", "hd_3_clear", "hd_3_curvy", "hd_3_gloss",
          "hd_3_soft", "anima-line", "anima-2s", "anima-real",
          "qwen_image_v1", "qwen-charsheet", "krea2-jiguang",
          "nai", "nai_wide", "cunny", "miao", "jank", "nffa")
@@ -438,6 +438,10 @@ def _public(job):
                                     # 「前面还有几张」（2026-11-27）：
                                     # 排队阶段说人话用，见 ahead_by_tag()。
                                     "ahead",
+                                    # 按来源拆的两栏 + 「拆得准不准」（2026-11-29）：
+                                    # 见 ahead_split_by_tag()。少了白名单这两栏
+                                    # 会被这里静默吞掉，前端永远看到 undefined。
+                                    "ahead_qq", "ahead_web", "ahead_split_ok",
                                     "steps", "steps_label", "cfg",
                                     "negative", "width", "height",
                                     "size_label", "secs", "landscape",
@@ -1626,6 +1630,16 @@ def api_submit():
     # （adopt）时按 owner 找不到自己那张，兜底写档也会写到别人那一档去。
     # 访客的身份头只有工作台发来的请求才有，跑图台照旧无副作用。
     owner = chat_routes._owner() or "__anonymous__"
+    # 访客额度（2026-11-28）：重画 / 画同款 / 换种子重画全走这条 submit，原先
+    # 只有 `api_ask`（一句话）和 `api_batch`（直达）挡了额度，submit 一条没挡
+    # ——用户实测「今天 5 张用完」之后，卡片上的「重画」照样能无限排图，
+    # 额度做成了摆设。这里补上，口径跟那两条一致：先判够不够，**建 job 成功
+    # 之后才扣**（排不上—名额满—就不白扣一张）。
+    gid = _visitor.current()["id"]
+    if gid and _visitor.remaining(gid) <= 0:
+        return jsonify({"ok": False, "visitor": True,
+                        "error": "访客每天 %d 张，今天已经用完了"
+                                 % _visitor.IMG_PER_DAY}), 403
     # 「同步发 QQ」（2026-11-27）：重画 / 画同款 / 换种子重画都走 submit。
     # 前端开关在这里也要读，不然勾着发的图只有第一张（ask）会到 QQ。
     # qq 只认 `chat_routes._who()`——网关从 cookie 注入的那个，不信请求体。
@@ -1648,7 +1662,14 @@ def api_submit():
         else "workspace")
     if job is None:
         return jsonify({"ok": False, "busy": True, "error": busy}), 429
-    return jsonify({"ok": True, "job": _public(job)})
+    out = _public(job)
+    if gid:
+        # 排上了才扣（跟 ask / batch 一致）；`consume` 失败只可能是同一秒
+        # 另一路把最后一张抢走了，图已经建好，不撤，照实回剩余数。
+        _visitor.consume(gid)
+        out["visitor"] = True
+        out["visitor_left"] = _visitor.remaining(gid)
+    return jsonify({"ok": True, "job": out})
 
 
 def _enqueue_job(spec, owner, user_text="", lowres_on=False, src="workspace"):
@@ -1947,6 +1968,15 @@ def api_status():
         # 「前面还有几张」：前端拿它把「正在提交」说成「前面还有 3 张」
         # （2026-11-27）。后台算，因为只有队列那边知道谁排在谁前面。
         job["ahead"] = image_jobs.ahead_by_tag(job["id"], job.get("skill"))
+        # 再按 QQ / 网页拆开（2026-11-29 用户要「哪边空就去哪边跑」）。
+        # 只在真排队（>0）时给这两栏：0 的时候前端说「画好会自动弹出来」，
+        # 摆两个 0 反而多话。
+        _sp = image_jobs.ahead_split_by_tag(job["id"], job.get("skill"))
+        if _sp:
+            job["ahead_qq"] = _sp["qq"]
+            job["ahead_web"] = _sp["web"]
+            # 总数和两栏对不上 = 有认不出来源的老格式计数，前端退回老句式。
+            job["ahead_split_ok"] = _sp["total"] == _sp["qq"] + _sp["web"]
     return jsonify({"ok": True, "jobs": [_public(j) for j in jobs],
                     "queue_depth": depth, "comfy_online": _comfy_up})
 

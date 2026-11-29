@@ -112,13 +112,19 @@ class DirectReceiptTest(_SubmitHarness):
         self.assertEqual(image_jobs.receipt_line(out), gi._RECEIPT_WAITING)
 
     def test_queued_receipt_carries_the_backend_count(self):
-        """张数是后台 `ahead_of` 现算的，不是模型猜的。"""
+        """张数是后台 `ahead_of` 现算的，不是模型猜的。
+
+        2026-11-29 起同一条还要带**两栏**（QQ / 网页），让群友知道去哪边排；
+        本测试进程是网页那一栏，所以是「QQ 0 张，网页 1 张」。
+        """
         with mock.patch.object(qq_api, "current_context",
                                return_value=("group", "9")):
             gi.tool["function"]("a cat")          # 先占住队首
             out = gi.tool["function"]("a dog")    # 这一张排在后面
-        self.assertEqual(self.sent[-1][2].splitlines()[0],
-                         "任务已提交，前面还有 1 张在排队。")
+        first = self.sent[-1][2].splitlines()[0]
+        self.assertTrue(first.startswith("任务已提交，前面还有 1 张在排队"), first)
+        self.assertIn("QQ 0 张", first)
+        self.assertIn("网页 1 张", first)
         self.assertTrue(out.startswith(MARK))
 
     def test_private_chat_goes_to_the_private_session(self):

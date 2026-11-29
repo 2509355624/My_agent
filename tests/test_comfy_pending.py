@@ -323,5 +323,94 @@ class AheadOfTest(unittest.TestCase):
         self.assertEqual(comfy_gate.pending_mine(), 1, "只有第一张算数")
 
 
+class AheadSplitTest(unittest.TestCase):
+    """按 QQ / 网页两栏报数（2026-11-29 用户拍板）。
+
+    用户要的是「任务已提交，前面还有 10 张在排队（QQ 10 张，网页 0 张）」，
+    好让群友看哪边空就去哪边排。所以钉三件事：
+      1. 别人的两栏各自算对，本进程那几张只算自己这一栏；
+      2. 老格式计数（没有 -qq / -web 段）记进 unknown，**不许**被塞进某一栏；
+      3. 两边对不上时 `total` 会大于 qq + web —— 回执据此退回老句式。
+    """
+
+    def setUp(self):
+        _clear_dir(comfy_gate.pending_dir())
+        comfy_gate._pending_path[0] = ""
+        comfy_gate._proc_src[0] = ""
+        image_jobs._reset()
+        self._worker = image_jobs._ensure_worker
+        image_jobs._ensure_worker = lambda: None
+
+    def tearDown(self):
+        image_jobs._ensure_worker = self._worker
+        comfy_gate._proc_src[0] = ""
+        image_jobs._reset()
+        _clear_dir(comfy_gate.pending_dir())
+        comfy_gate._pending_path[0] = ""
+
+    def _fake_other(self, n, src, pid=888888):
+        """伪造另一个进程在 src 那一栏排着 n 张。"""
+        os.makedirs(comfy_gate.pending_dir(), exist_ok=True)
+        fp = os.path.join(comfy_gate.pending_dir(),
+                          "%08d-feedface-%s.cnt" % (pid, src))
+        with open(fp, "w", encoding="utf-8") as f:
+            f.write(str(n))
+        return fp
+
+    def _enqueue(self, target_id="10001"):
+        job, reason = image_jobs.enqueue("private", target_id, {},
+                                         skill="anima-line")
+        self.assertIsNone(reason)
+        return job
+
+    def test_split_puts_others_in_their_own_columns(self):
+        self._fake_other(3, "web")
+        self._fake_other(2, "qq", pid=888889)
+        comfy_gate.set_proc_src("qq")            # 本进程是 QQ 机器人
+        job = self._enqueue()
+        sp = image_jobs.ahead_split(job)
+        self.assertEqual((sp["qq"], sp["web"]), (2, 3))
+        self.assertEqual(sp["total"], 5)
+        self.assertEqual(sp["unknown"], 0)
+
+    def test_my_own_queue_lands_in_my_column(self):
+        """本进程排在我前面的那几张，算**我这一栏**——别人看到的栏位才对。"""
+        self._fake_other(3, "web")               # 别人：网页 3 张
+        comfy_gate.set_proc_src("qq")
+        self._enqueue("10001")                   # 我这边先排一张
+        second = self._enqueue("10002")          # 这一张前面 = 自己 1 + 网页 3
+        sp = image_jobs.ahead_split(second)
+        self.assertEqual(sp["qq"], 1)
+        self.assertEqual(sp["web"], 3)
+        self.assertEqual(sp["total"], 4)
+
+    def test_legacy_file_goes_to_unknown_only(self):
+        """老格式文件（还没重启的旧进程）只进总数：猜一边就是给对方假数字。"""
+        fp = os.path.join(comfy_gate.pending_dir(), "00009999-deadbeef.cnt")
+        os.makedirs(comfy_gate.pending_dir(), exist_ok=True)
+        with open(fp, "w", encoding="utf-8") as f:
+            f.write("2")
+        comfy_gate.set_proc_src("web")
+        job = self._enqueue()
+        sp = image_jobs.ahead_split(job)
+        self.assertEqual(sp["unknown"], 2)
+        self.assertEqual((sp["qq"], sp["web"]), (0, 0))
+        self.assertEqual(sp["total"], 2)
+        # 回执的判据：两栏之和对不上总数 → 退回老句式（见 generate_image._split_for）
+        self.assertNotEqual(sp["total"], sp["qq"] + sp["web"])
+
+    def test_ahead_by_tag_split_matches_ahead_of(self):
+        """HTTP 层用的 `ahead_split_by_tag` 与回执用的 `ahead_split` 同口径。"""
+        self._fake_other(4, "web")
+        comfy_gate.set_proc_src("qq")
+        self._enqueue("10001")
+        job = self._enqueue("10002")
+        a = image_jobs.ahead_split(job)
+        b = image_jobs.ahead_split_by_tag(job.tag, "anima-line")
+        self.assertEqual(a, b)
+        self.assertEqual(a["total"], image_jobs.ahead_of(job))
+        self.assertEqual(b["total"], image_jobs.ahead_by_tag(job.tag, "anima-line"))
+
+
 if __name__ == "__main__":
     unittest.main()

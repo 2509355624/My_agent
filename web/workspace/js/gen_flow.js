@@ -140,7 +140,17 @@
       card.rec.job = "";
       if (H.save) H.save(null);
     }
+    clearFrom(card);
     if (H.scroll) H.scroll();
+  }
+
+  /* 重画出来的那张有结果了：把「源头」那张卡下留着的「已提交重画，正在
+     排队…」收掉（2026-11-28）。没有这一步，那行会一直挂成假消息——图已经
+     出来了它还说在排队。失败时同样收：新卡自己会往新气泡下挂新的提示。 */
+  function clearFrom(card) {
+    if (card && card.fromCard && card.fromCard.userNode && global.WSCard) {
+      global.WSCard.clearFailLine(card.fromCard.userNode);
+    }
   }
 
   /* 失败 / 超时：卡住给重试，普通失败给重画。 */
@@ -174,6 +184,7 @@
       card.rec.job = "";
       if (H.save) H.save(null);
     }
+    clearFrom(card);
     if (H.scroll) H.scroll();
   }
 
@@ -365,9 +376,16 @@
         /* 限流（还在画 / 人太多）：只是一次性提示，不落失败行、不留卡。
            否则连点几下就挂一摞「上一张还在画」的红字，越积越多。 */
         if (d && d.busy) {
+          clearFrom(card);          // 旧卡那行「已提交重画…」别留着假排队
           if (H.dropCard) H.dropCard(card, rec);
           if (H.busyTip) H.busyTip(d.error || "前面还有图在画，等一下再发");
           return;
+        }
+        /* 服务端说「访客额度用完了」（2026-11-28）：把本地的额度数一起归零，
+           输入栏那两个发送键才会跟着变灰。否则它会一直亮着，用户还能接着点，
+           只是每次都被后端退一张小字——就是这次实测的那条 bug。 */
+        if (d && d.visitor && global.WSVisitor) {
+          global.WSVisitor.syncLeft(0);
         }
         /* 没拿到应答 ≠ 服务端说不行（2026-11-26）。这条必须先分流，否则
            一次断网就把「其实已经排上队、甚至已经出图」的那张写成了失败卡
@@ -546,6 +564,15 @@
              + 别的进程（QQ / 漫画台）压着的一起算，比前端自己数准。0 或不给 =
              下一个就轮到它，统一说「正在跑」（用户：「前面 0 张就统一正在跑」）。 */
           var ahead = (typeof job.ahead === "number") ? job.ahead : 0;
+          /* 按来源拆的两栏（2026-11-29 用户要「哪边空就去哪边跑」）：
+             `ahead_qq` / `ahead_web` 是服务端算的，`ahead_split_ok` 为假 =
+             有认不出来源的老计数，这时只说总数，不硬拆（跟 QQ 回执同一口径）。 */
+          var aheadSplit = "";
+          if (ahead > 0 && job.ahead_split_ok
+              && typeof job.ahead_qq === "number"
+              && typeof job.ahead_web === "number") {
+            aheadSplit = "（QQ " + job.ahead_qq + " 张，网页 " + job.ahead_web + " 张）";
+          }
           /* 外观统一（2026-11-27 用户拍板）：「排队 → 开画」原来是胶囊掉回一行
              灰字，看着像坏了。现在从提交到出图始终是同一张粉紫胶囊，只有徽章
              和正文在变——排队说「前面还有 N 张」，开画说「画好会自动弹出来」。
@@ -554,7 +581,7 @@
                    : ph === "running" ? "正在画了" : "正在跑";
           var text = ph === "lost"
             ? "这一张没在跑了（服务那边已经没有它），重新发一次吧"
-            : ahead > 0 ? "前面还有 " + ahead + " 张"
+            : ahead > 0 ? "前面还有 " + ahead + " 张" + aheadSplit
             : "画好会自动弹出来" + tail;
           if (ph === "running") H.spawn(card);
           paintNote(card, text, ph === "lost", ph !== "lost",

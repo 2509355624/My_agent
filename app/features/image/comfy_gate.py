@@ -70,6 +70,7 @@ import atexit
 import json
 import logging
 import os
+import sys
 import threading
 import time
 import uuid
@@ -521,8 +522,59 @@ PENDING_STALE = 60.0
 # ⚠️ 必须是 **RLock**：add_pending / release_pending 持锁后还会调 `_write_mine`
 # → `_pending_file`，非可重入锁会自己把自己锁死。
 _pending_lock = threading.RLock()
-_pending_path = [""]            # [0] = 本进程的计数文件路径
+# [0] = 本进程的文件名主干（`<pid>-<随机>`）。**只存主干**，来源段按需拼，
+# 见 `_pending_file`。测试直接把它清成 "" 来重置，保持老形状别改成 dict。
+_pending_path = [""]
 _pending_beat_started = [False]
+
+# ─── 来源分栏（2026-11-29 用户拍板）────────────────────────────
+#
+# 用户原话：「任务已提交，前面还有 10 张在排队。QQ 十张，网页零张。」他要
+# 拿这个数决定去哪边排。所以计数从「每进程一个整数」变成「每进程每来源一个
+# 整数」——文件名 `...-qq.cnt` / `...-web.cnt`。老格式（没有来源段的
+# `...-deadbeef.cnt`）读成 unknown，只计入总数、不硬塞进任何一栏：那多半是
+# 还没重启的旧进程写的，猜一边就会给对方一个假数字。
+#
+# 判断「本进程是哪一栏」用启动命令行，不靠调用方传：`python -m app.qq_bot`
+# 就是 QQ 机器人，其余（`python agent.py` / 5175 / 测试）全算网页。用户口径
+# 是「一个 QQ 进程、一个网页进程」，跑图台 / 漫画台 / moss / 群友都在网页
+# 进程里，归网页。
+PENDING_SRCS = ("qq", "web")
+_proc_src = [""]                # [0] = 缓存的本进程来源
+
+
+def _is_qq_process():
+    """本进程是不是 QQ 机器人（`python -m app.qq_bot`）。"""
+    orig = " ".join(str(a) for a in (getattr(sys, "orig_argv", None) or []))
+    orig = orig.replace("\\", "/").lower()
+    if "app.qq_bot" in orig or "app/qq_bot" in orig:
+        return True
+    main = sys.modules.get("__main__")
+    spec = getattr(main, "__spec__", None)
+    return getattr(spec, "name", "") == "app.qq_bot"
+
+
+def proc_src():
+    """本进程算哪一栏：QQ 机器人进程 = qq，其余 = web。"""
+    if not _proc_src[0]:
+        _proc_src[0] = "qq" if _is_qq_process() else "web"
+    return _proc_src[0]
+
+
+def set_proc_src(src):
+    """显式指定本进程的来源（入口处调；不是 PENDING_SRCS 里的就忽略）。"""
+    src = str(src or "").strip().lower()
+    if src in PENDING_SRCS:
+        _proc_src[0] = src
+
+
+def _src_of_name(name):
+    """文件名 → 来源段。没有（老格式）返回 ""。"""
+    base = name[:-4] if str(name).endswith(".cnt") else str(name)
+    parts = base.split("-")
+    if len(parts) >= 3 and parts[-1] in PENDING_SRCS:
+        return parts[-1]
+    return ""
 
 
 def pending_dir():
@@ -530,17 +582,31 @@ def pending_dir():
     return state_path(PENDING_NAME)
 
 
-def _pending_file():
-    """本进程的计数文件路径（首次调用时定下来，之后恒定）。
+def _pending_stem():
+    """本进程的文件名主干（首次调用时定下来，之后恒定）。
 
-    ⚠️ 只缓存**文件名**、每次现拼目录：`pending_dir()` 是 `state_path()` 算出来
+    ⚠️ 只缓存**主干**、每次现拼目录：`pending_dir()` 是 `state_path()` 算出来
     的，测试会 patch 它（临时目录）。缓存整个路径的话，patch 之后还指着老目录，
     写失败判据就测不出来了。
     """
     with _pending_lock:
         if not _pending_path[0]:
-            _pending_path[0] = "%08d-%s.cnt" % (os.getpid(), uuid.uuid4().hex[:8])
-        return os.path.join(pending_dir(), _pending_path[0])
+            _pending_path[0] = "%08d-%s" % (os.getpid(), uuid.uuid4().hex[:8])
+        return _pending_path[0]
+
+
+def _pending_file(src=""):
+    """本进程在某个来源下的计数文件路径（src 空 = 本进程的那一栏）。"""
+    return os.path.join(pending_dir(),
+                        "%s-%s.cnt" % (_pending_stem(), src or proc_src()))
+
+
+def _my_files():
+    """本进程所有来源的计数文件名（集合）。没登记过 = 空集。"""
+    if not _pending_path[0]:
+        return set()
+    stem = _pending_path[0]
+    return {"%s-%s.cnt" % (stem, s) for s in PENDING_SRCS}
 
 
 def _live_pending_files():
@@ -581,7 +647,7 @@ def _live_pending_files():
 
 
 def _beat_pending():
-    """后台心跳：每 PENDING_BEAT 秒把自己那个计数文件的 mtime 刷一下。
+    """后台心跳：每 PENDING_BEAT 秒把自己那几个计数文件的 mtime 刷一下。
 
     只在**已经登记过**（文件路径定下来且文件存在）时才动，从不创建——
     没有待跑任务的进程不该在目录里留一张「0」的票。
@@ -590,9 +656,10 @@ def _beat_pending():
         time.sleep(PENDING_BEAT)
         try:
             if _pending_path[0]:            # 登记过才刷（没登记就不该出现在目录里）
-                fp = _pending_file()
-                if os.path.isfile(fp):
-                    os.utime(fp, None)
+                for s in PENDING_SRCS:
+                    fp = _pending_file(s)
+                    if os.path.isfile(fp):
+                        os.utime(fp, None)
         except OSError:
             pass
 
@@ -614,29 +681,32 @@ def _ensure_pending_beat():
 
 
 def _drop_mine():
-    """删掉本进程的计数文件（正常退出时调）。"""
+    """删掉本进程的计数文件（正常退出时调）。两个来源都要删。"""
     if not _pending_path[0]:
         return
-    try:
-        os.remove(_pending_file())
-    except OSError:
-        pass
+    for s in PENDING_SRCS:
+        try:
+            os.remove(_pending_file(s))
+        except OSError:
+            pass
 
 
-def _read_mine():
-    """本进程当前登记的张数；没登记过 = 0。"""
+def _read_mine(src=""):
+    """本进程某个来源当前登记的张数；src 空 = 所有来源之和。"""
     if not _pending_path[0]:
         return 0
-    try:
-        with open(_pending_file(), "r", encoding="utf-8") as f:
-            return max(0, int((f.read() or "0").strip() or 0))
-    except (OSError, ValueError):
-        return 0
+    if src:
+        try:
+            with open(_pending_file(src), "r", encoding="utf-8") as f:
+                return max(0, int((f.read() or "0").strip() or 0))
+        except (OSError, ValueError):
+            return 0
+    return sum(_read_mine(s) for s in PENDING_SRCS)
 
 
-def _write_mine(n):
-    """把本进程的张数写成 n。n<=0 时删掉文件（不占着目录）。"""
-    fp = _pending_file()
+def _write_mine(n, src=""):
+    """把本进程某个来源的张数写成 n。n<=0 时删掉文件（不占着目录）。"""
+    fp = _pending_file(src)
     if n <= 0:
         try:
             os.remove(fp)
@@ -656,41 +726,72 @@ def _write_mine(n):
         return False
 
 
-def add_pending(n=1):
+def add_pending(n=1, src=""):
     """本进程多排了 n 张（入队时调）。返回登记后的张数。
 
-    失败返回 -1，**调用方不许因此拒单**：计数器只影响报数。
+    `src` 不传 = 本进程那一栏（`proc_src()`）。失败返回 -1，**调用方不许
+    因此拒单**：计数器只影响报数。
     """
+    src = src or proc_src()
     with _pending_lock:
-        cur = _read_mine() + n
-        return cur if _write_mine(cur) else -1
+        cur = _read_mine(src) + n
+        return cur if _write_mine(cur, src) else -1
 
 
-def release_pending(n=1):
+def release_pending(n=1, src=""):
     """本进程少了 n 张（任务终结时调）。
 
+    `src` 必须和入队时那一次一致（jobs 用 `job._pending_src` 记着），否则
+    减错桶：QQ 那张减到网页头上，两边数字一起失真。
     必须保证「加了就一定减」：减多了（变成负数）按 0 处理，宁少不多——
     负数会让别人的 `ahead` 变成 0，报「已经在画了」比报多一张更伤人。
     """
+    src = src or proc_src()
     with _pending_lock:
-        cur = max(0, _read_mine() - n)
-        _write_mine(cur)
+        cur = max(0, _read_mine(src) - n)
+        _write_mine(cur, src)
         return cur
 
 
-def pending_mine():
-    """本进程待跑几张（含正在跑的那张）。"""
-    return _read_mine()
+def pending_mine(src=""):
+    """本进程待跑几张（含正在跑的那张）。src 空 = 所有来源之和。"""
+    return _read_mine(src)
 
 
-def pending_others():
+def pending_others(src=""):
     """**别的进程**还有几张待跑。
 
-    自己那个文件不算：调用方（`jobs.ahead_of`）已经把自己队列里的位置单独
+    自己那几个文件不算：调用方（`jobs.ahead_of`）已经把自己队列里的位置单独
     算进去了，加上自己就重复计数了。
+    `src` 空 = 全部；指定则只算那一栏（老格式没有来源段的算不进任何一栏）。
     """
-    if not _pending_path[0]:
-        return sum(n for _fp, n in _live_pending_files())   # 我还没登记，全是别人的
+    mine = _my_files()
+    total = 0
+    for fp, n in _live_pending_files():
+        name = os.path.basename(fp)
+        if name in mine:
+            continue
+        if src and _src_of_name(name) != src:
+            continue
+        total += n
+    return total
+
+
+def pending_others_split():
+    """别的进程待跑几张，**按来源拆开** → {"qq": n, "web": m, "unknown": k}。
+
+    `unknown` 是老格式文件（没有 `-qq` / `-web` 段，多半是还没重启的旧进程
+    写的）。调用方拿它只加进总数、不塞进任何一栏——猜一边就给对方一个假数字。
+    """
+    out = {"qq": 0, "web": 0, "unknown": 0}
+    mine = _my_files()
+    for fp, n in _live_pending_files():
+        name = os.path.basename(fp)
+        if name in mine:
+            continue
+        out[_src_of_name(name) or "unknown"] += n
+    return out
+
     mine = os.path.basename(_pending_file())
     return sum(n for fp, n in _live_pending_files()
                if os.path.basename(fp) != mine)

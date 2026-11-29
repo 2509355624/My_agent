@@ -337,7 +337,9 @@ class EnqueueRecordsQueuedTest(_TempLedger):
         self._saved = [mock.patch.object(image_jobs, "_ensure_worker",
                                          lambda: None),
                        mock.patch.object(image_jobs.comfy_gate, "add_pending",
-                                         lambda n=1: 0)]
+                                         # 2026-11-29 起多一个来源参数（QQ / 网页
+                                         # 分栏），lambda 得跟着吃下它。
+                                         lambda n=1, src="": 0)]
         for p in self._saved:
             p.start()
 

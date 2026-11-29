@@ -435,6 +435,11 @@ def _quota_balance(target_id, used):
 # 直发成功的回执以 `image_jobs.RECEIPT_SENT_MARK` 开头，agent.py 的掐断判据与
 # qq_bot 的「本轮别再采纳模型正文」都认它（格式只有一个真相源，别在这儿重写）。
 _RECEIPT_QUEUED = "任务已提交，前面还有 %d 张在排队。"
+# 按来源拆开报（2026-11-29 用户拍板）：他原话「任务已提交，前面还有 10 张在
+# 排队。QQ 十张，网页零张」，为的是看哪边空就去哪边跑。两栏只有 QQ 和网页
+# ——跑图台 / 漫画台 / moss / 群友都在网页进程里，全归网页（见
+# `comfy_gate.proc_src`）。数的是**张数**不是人数：一次交 5 张就是 5 张。
+_RECEIPT_QUEUED_SPLIT = "任务已提交，前面还有 %d 张在排队（QQ %d 张，网页 %d 张）。"
 _RECEIPT_RUNNING = "任务已提交，正在画了。"
 # ComfyUI 不在线（多半正在重启，实测 14~22 秒）时的回执（2026-10-19）。
 # **绝不能沿用「正在画了」**：这一刻它确实还没开工，说了就是假承诺，模型会
@@ -525,7 +530,7 @@ def _receipt_links(target, target_id):
     return "\n".join(lines)
 
 
-def _receipt_text(ahead, skill=None, waiting=False, preset=""):
+def _receipt_text(ahead, skill=None, waiting=False, preset="", split=None):
     """后台直发的回执正文：短、纯状态、像系统回执（不给模型留编的余地）。
 
     三段拼起来：状态句 → 当前渠道 → 附言（管理页可编辑，没设就用内置默认）。
@@ -539,13 +544,23 @@ def _receipt_text(ahead, skill=None, waiting=False, preset=""):
     `waiting` = 入队时 ComfyUI 不在线（正在重启，见 `image_jobs.comfy_alive`）。
     这时状态句换成「正在重启，上线就画」，且**不报排在第几**——前面那几张也在
     等同一台机器，报个「前面还有 3 张」只会让人以为它在慢慢挪。
+
+    `split` = `{"qq": n, "web": m}`（2026-11-29）。给了就把状态句换成带两栏的
+    版本，让群友知道该去 QQ 还是网页排。**没给就退回老句式**：数字拆不准时
+    宁可少说一句，也别给一个假分流建议。
     """
     from app.core import agents
     from app.core import agents as agent_store
     if waiting:
         lines = [_RECEIPT_WAITING]
+    elif ahead > 0:
+        if split:
+            lines = [_RECEIPT_QUEUED_SPLIT % (ahead, split.get("qq", 0),
+                                              split.get("web", 0))]
+        else:
+            lines = [_RECEIPT_QUEUED % ahead]
     else:
-        lines = [_RECEIPT_QUEUED % ahead if ahead > 0 else _RECEIPT_RUNNING]
+        lines = [_RECEIPT_RUNNING]
     if skill and preset:
         lines.append(_RECEIPT_CHANNEL % skill + "（预设 %s）" % preset)
     elif skill:
@@ -593,6 +608,29 @@ def _note_tail(source_note):
     return "（垫的是%s。）" % source_note
 
 
+def _split_for(ahead, job):
+    """「前面还有几张」按 QQ / 网页拆开的那两个数；拆不准就返回 None。
+
+    拆不准的两种情形，都退回老句式（只说总数）：
+      · `ahead_split` 算不出来（老调用方 / 手搓 Job / 出了异常）；
+      · 拆分总数和 `ahead` 对不上，或者总数 ≠ 两栏之和 —— 后者意味着计数
+        目录里有**认不出来源**的老格式文件（还没重启的旧进程写的），硬塞进
+        某一栏就是给对方一个假的分流建议，比不拆更糟。
+    """
+    if ahead <= 0:
+        return None
+    try:
+        sp = image_jobs.ahead_split(job)
+    except Exception:
+        log.exception("按来源拆排队数失败（不影响出图）")
+        return None
+    if not sp or sp.get("total") != ahead:
+        return None
+    if sp["total"] != sp.get("qq", 0) + sp.get("web", 0):
+        return None
+    return sp
+
+
 def _qq_receipt(job, target, target_id, source_note="", quota_tail="",
                 preset=""):
     """QQ 侧提交成功后的回执（本机 / NAI 两条提交路径共用）。
@@ -605,12 +643,13 @@ def _qq_receipt(job, target, target_id, source_note="", quota_tail="",
     不带它——回执要短、要像系统回执，别把额度说明也念给群里听。
     """
     ahead = image_jobs.ahead_of(job)
+    split = _split_for(ahead, job)
     # `is True` 而不是 truthy：测试和别处会传 `mock.Mock()` 当 job，任何
     # getattr 都吐一个子 Mock（恒真），否则 NAI 那两个用例会被误判成「在等
     # ComfyUI」。真 Job 这里是 `bool(...)` 赋的值，恒为 True/False。
     waiting = getattr(job, "comfy_down", False) is True
     receipt = _receipt_text(ahead, getattr(job, "skill", None), waiting=waiting,
-                            preset=preset)
+                            preset=preset, split=split)
     # 群聊一律单图（2026-10-30 用户拍板）：回执里把这条讲明白，省得群里反复
     # 要「再来几张」。只加进**直发**那条（群友真能看到的那句）；下面「发给模型
     # 转述」的几条不加——模板里已经交代过，写两遍只会挤掉真正要说的话。
@@ -634,10 +673,17 @@ def _qq_receipt(job, target, target_id, source_note="", quota_tail="",
                 "不要输出图片地址，也不要说「图在下面 / 稍等」，"
                 "直接把想说的话说完就行。" + tail)
     if ahead > 0:
-        return ("已经排上队了（前面还有 %d 张），排到就画，"
-                "画好会自动发到群里。"
-                "不要输出图片地址，也不要说「图在下面 / 稍等」，"
-                "直接把想说的话说完就行。" % ahead + tail)
+        # 退回模型转述时也带上两栏（2026-11-29）：直发失败了，群友能看到的
+        # 就只剩这句，分流信息不能在这一支上丢。拆不准就只报总数。
+        if split:
+            _ahead_txt = "前面还有 %d 张（QQ %d 张，网页 %d 张）" % (
+                ahead, split["qq"], split["web"])
+        else:
+            _ahead_txt = "前面还有 %d 张" % ahead
+        return ("已经排上队了（%s），排到就画，" % _ahead_txt
+                + "画好会自动发到群里。"
+                  "不要输出图片地址，也不要说「图在下面 / 稍等」，"
+                  "直接把想说的话说完就行。" + tail)
     return ("已经在画了，画好会自动发到群里。"
             "不要输出图片地址，也不要说「图在下面 / 稍等」，"
             "直接把想说的话说完就行。" + tail)
@@ -1654,16 +1700,14 @@ tool = {
                   "**唯一支持一次出多张**的渠道——"
                   "prompt 里用 ` --- ` 分隔几段就出几张（其它渠道会把 --- 当普通文字）。"
                   "只在用户点名「用 sd / sd 模型」或要多个变体时用。不支持垫图\n\n"
-                  "【silver = 默认渠道；silver-hd / jank 点名才用】`silver` 就是不传 skill 时走的那条"
+                  "【silver = 默认渠道；jank 点名才用】`silver` 就是不传 skill 时走的那条"
                   "（Anima 底模 + 6 个 LoRA 已烘焙在工作流里，1024×1536），用户明说"
                   "「用 silver 画」时也可以显式传 `skill=silver`，效果一样。"
                   "`jank`（NoobAI 底模 + 4 个 LoRA，1024×1536，二段 2x 放大）**只在用户"
-                  "明说 jank 时传**。`silver-hd`（同 silver 工作流，只把末尾放大换成 4x，"
-                  "出 4928×7360、一张约 14MB）**只在用户明说「silver-hd」或「silver 超清」时传**。"
-                  "**silver / silver-hd 有锁构图骨架**（`source_image` 能用，出图仍是本档画布）；"
-                  "`jank` 是文生图专用、没有图生图骨架。"
-                  "prompt 照常写标签式英文、不传 lora 就用工作流里那套现成的；"
-                  "要「只改一处、其余原样」的编辑走 qwen_image_v1（krea2 里只有极光有 i2i）。\n"
+                  "明说 jank 时传**。"
+                  "prompt 照常写标签式英文、不传 lora 就用工作流里那套现成的。"
+                  "引用图要改这张的某处 → 走【引用图片】那条默认路：不垫图、改词、换种子重跑；"
+                  "改画面里的文字或点名 qwen 才走 qwen_image_v1。\n"
                   "⚠️ `silver` 还常见作**发色词**（silver hair / 银发）——用户说「银发」"
                   "是在描述画面，不是点名渠道，别因为句子里有 silver 就传 skill；"
                   "但**默认本来就走 silver**，「银发的 X」直接写进 prompt、不传 skill 就行。\n\n"
@@ -1694,39 +1738,36 @@ tool = {
                   "（如 \"x.safetensors:0.8,y.safetensors:0.5\"），文件名要完整（.safetensors 结尾），"
                   "写错会返回可用清单。传了就完全接管本次 lora，每个渠道 2 个槽，没填满的自动关闭——"
                   "**nffa 也一样是 2 个槽**（画风 + 描边），对它传 lora 会把画风顶掉、画的就不是那个味了。\n\n"
-                  "【引用图片：指向这张图改局部才垫】**引用 / 附图本身不等于要垫图**——"
-                  "看他说的话里有没有「照着这张画」的意思：\n"
-                  " ① **明说要照着那张画**（「图生图 / 垫图 / 照着画 / 照这张画 / 复刻 / "
-                  "参考这张的构图」）→ **才传 `source_image=1`**；"
-                  "**渠道沿用他点名的或原渠道，两样都没有就配 `skill=qwen_image_v1`**"
-                  "（图生图只走 qwen 系，silver 系只是能垫）："
-                  "那张图会被当成构图条件喂进去，出图是**重画的**、尺寸仍是本档画布，"
-                  "prompt 照常写完整画面描述，不是写改动指令。\n"
-                  " ② **引用图 + 明确指向这张图改局部**（换装 / 换发色 / 去掉眼镜 / "
-                  "手指改成 5 个 / 修某个局部）→ **传 `source_image=1`**，这是图生图："
-                  "渠道优先沿用原渠道（原渠道有 i2i 骨架才留：qwen 系、krea2-jiguang），"
-                  "没有骨架或查不到原渠道就配 `qwen_image_v1`。"
-                  "prompt 写清改动后的物理细节（材质、织法、褶皱、光泽、接触阴影）和要保留的部分。\n"
-                  " ③ **引用图 + 要另一张画面**（换姿势 / 换角度 / 改景别 / 要全身照 / "
-                  "重画一版 / 同样感觉再来一张）→ **不传 `source_image`**："
-                  "拿那张图当初的提示词把新需求并进去，再用原渠道文生图重画。\n"
-                  " **只是让你看图点评 / 反推提示词 / 问这图什么来头 → 不传 `source_image`**，直接回话。\n"
-                  " ⚠️ `jank` / `nffa` / `cunny` / `miao` / `sd` 与 **krea2 系里除极光外**的渠道"
-                  "**没有图生图骨架**，别给它们传 `source_image`（传了会自动退回文生图、白等一轮）。\n\n"
-                  "【要「只改一处、其余原样」→ qwen_image_v1；krea2 只有极光有 i2i】"
-                  "对方**明说「qwen 图生图」+ 要改什么**时走这条。"
+                  "【引用图片：默认不垫图，改词重跑】**引用 / 附图本身不等于要垫图**。\n"
+                  " ① **默认路**（绝大多数）：引用带编号图，或对方自己发的图 + 说「哪里不对 / "
+                  "把 X 改成 Y」→ **不传 `source_image`**。先看图里到底是什么（手几根、瞳色、"
+                  "姿势、衣服、画面里有没有多余的人），再对照原来的提示词，"
+                  "改掉对不上的那几个词，`skill` 沿用原渠道，"
+                  "**不传 seed**（不传就自动换一个新种子重跑一张）。\n"
+                  " ② **改画面里的文字，或对方点名 qwen / 千问 / 通义 → `source_image=1` + "
+                  "`skill=qwen_image_v1`**（1248 面积档 / denoise 1.0 / 直出 1024×1536，"
+                  "不放大）。prompt 写清「哪里、原来的文字是什么、改成什么、"
+                  "保持原来的字体 / 字号 / 颜色 / 位置不变」，一次只改一处，末尾补 "
+                  "`keep everything else exactly the same`。文字类 = 海报 / 封面标题、"
+                  "截图上的粉丝数或数字、招牌、字幕、水印、便签。**慢：一张 1~2 分钟**。\n"
+                  " ③ 对方点名 **krea2 极光**要垫图重画（保构图换细节）→ `source_image=1` + "
+                  "`skill=krea2-jiguang`（denoise 0.6）。\n"
+                  " ④ **要另一张画面**（换姿势 / 换角度 / 改景别 / 要全身照 / 重画一版 / "
+                  "同样感觉再来一张）→ **不传**：拿那张图当初的提示词把新需求并进去，"
+                  "用原渠道文生图重画。\n"
+                  " ⑤ **只是看图点评 / 反推提示词 / 问这图什么来头 → 不传**，直接回话。\n\n"
+                  "【改画面文字 / 点名 qwen → qwen_image_v1】"
                   "`source_image` 填 1 = 垫**本轮出现的那张图**"
                   "（优先取对方引用的；他没引用就取他自己刚发的；两样都没有就垫不了，让他把图发出来再 @ 你一次）。\n"
-                  "- 传法：`skill=qwen_image_v1` + `source_image=1`；2026-11-18 起 qwen-hd / "
-                  "qwen30 / qwen真人 已下架，旧说法也落这一条（25 步 / 1248 面积档 / denoise 1.0 / 2x）。"
-                  "prompt 写清改动后的物理细节（材质、织法、褶皱、光泽、接触阴影），"
-                  "末尾补 keep everything else exactly the same；别只写一句换装指令。"
-                  "一次只交代一处改动最稳，要改三件事就分三次调用。\n"
-                  "- **慢：一张 1~2 分钟**。只有「引用图 + 明确指向这张图改局部」才走；"
-                  "没有引用图、只是说「换成白裙子」是改提示词重新文生图，不要垫图。\n"
-                  "- **动漫档（`anima_*` / `hd_*`）的垫图重绘已经从用法里撤掉**"
-                  "（2026-10-06 用户拍板：「Anima 的图生图没有 Qwen 好用，图生图只需要一个 Qwen 的途径」）。"
-                  "那 12 个渠道 2026-10-07 已被屏蔽，模型连名字都看不到。\n"
+                  "- 传法：`skill=qwen_image_v1` + `source_image=1`"
+                  "（1248 面积档 / denoise 1.0 / 直出 1024×1536，不放大；"
+                  "qwen-hd / qwen30 / qwen真人 已下架，旧说法也落这一条）。"
+                  "prompt 写清「哪里、原来的文字是什么、改成什么、"
+                  "保持原来的字体 / 字号 / 颜色 / 位置不变」，"
+                  "末尾补 keep everything else exactly the same；"
+                  "一次只交代一处改动最稳，要改三处就分三次调用。\n"
+                  "- **慢：一张 1~2 分钟**。没有引用图、只是说「换成白裙子」"
+                  "是改提示词重新文生图，不要垫图。\n"
                   "取不到源图会当场报错——"
                   "**绝不退回文生图凭空画一张**，对方以为改的是自己那张，收到别的构图比直接说改不了糟得多。\n\n"
                   "【要「修图」→ qwen-restore（引用图 + 说「qwen修复」）】"
@@ -1760,7 +1801,7 @@ tool = {
             "skill": {"type": "string", "description": _skill_param_desc()},
             "lora": {"type": "string", "description": "可选，用户点名换 lora 时才传。「文件名:强度」逗号分隔，如 `x.safetensors:0.8,y.safetensors:0.5`，文件名要完整（.safetensors 结尾），每个渠道 2 个槽"},
             "preset": {"type": "string", "description": "群友自己存的 LoRA 组合，`zdy-` 开头的令牌（如 `zdy-光影`）。**原话里出现 `zdy-xxx` 就把整个词原样填进来**，不改写、不拆开、不要往 `lora` 里抄——它是一整套槽位，工具会按说话人查库并套用。查不到会返回可用的名字，照转告用户即可。传了 preset 就不用传 lora（预设优先）。"},
-            "source_image": {"type": "string", "description": "参考图：填 1 = 用本轮出现的那张图（优先取对方引用的，其次他自己刚发的；两样都没有会报错）。\n**引用图 + 明确指向这张图改局部才填**（「换掉这件衣服 / 去掉眼镜 / 手指改成 5 个 / 修某个局部」）——那张图会被当成编辑源图喂进去，**渠道优先沿用原渠道（原渠道有 i2i 骨架才留：qwen 系、krea2-jiguang），没有骨架或查不到原渠道就配 `skill=qwen_image_v1`**。prompt 要写清改动后的物理细节和要保留的部分。\n**引用图 + 要另一张画面（换姿势 / 换角度 / 改景别 /「要全身照」/ 重画一版）→ 不传**：那是「照这张改词重画」——拿那张图当初的提示词把新需求并进去、**沿用原渠道文生图重画**。**没有引用图、只说「换成白裙子」也是文生图，不是图生图。**\n**只是让你看图点评 / 反推提示词 / 问这图什么来头 → 不传。**\n要「**只改一处、其余原样**」的编辑才配 `skill=qwen_image_v1`（参考图编辑，只改那一处、其余原样；慢，一张 1~2 分钟，25 步 / 1536 面积档 / denoise 1.0 / 2x），prompt 写清改动后的物理细节；2026-11-18 起 qwen-hd / qwen30 / qwen真人 已下架，旧说法也落这一条。\n要「**修图**」（去糊 / 去噪 / 修清楚，**把这张图本身修好、不是重画**）配 `skill=qwen-restore`（用户明说「qwen修复」才用；~175 秒），prompt 可留空。\n`jank` / `nffa` / `cunny` / `miao` / `sd` 与 **krea2 系里除极光外**的渠道没有骨架，别给它们传（传了会自动退回文生图、白等一轮）。skill=nai 也支持垫图（云端）。动漫档（anima_* / hd_*）的**垫图重绘**骨架还在，但**用法上已撤掉**，别再拿它当图生图渠道。本机渠道的重绘强度是定死的，传 denoise 也没用。"},
+            "source_image": {"type": "string", "description": "参考图：填 1 = 用本轮出现的那张图（优先取对方引用的，其次他自己刚发的；两样都没有会报错）。\n**引用图 + 说「哪里不对 / 把 X 改成 Y」→ 不填**：先看图、再对照原来的提示词，改掉对不上的那几个词，`skill` 沿用原渠道，`seed` 不填（自动换种子重跑一张）。prompt 要写清改动后的物理细节和要保留的部分。\n**引用图 + 要另一张画面（换姿势 / 换角度 / 改景别 /「要全身照」/ 重画一版）→ 不传**：那是「照这张改词重画」——拿那张图当初的提示词把新需求并进去、**沿用原渠道文生图重画**。**没有引用图、只说「换成白裙子」也是文生图，不是图生图。**\n**只是让你看图点评 / 反推提示词 / 问这图什么来头 → 不传。**\n改**画面里的文字**（海报标题、截图上的粉丝数或数字、招牌、字幕、水印、便签）或对方点名 qwen / 千问 / 通义 → 填 `source_image=1` + `skill=qwen_image_v1`（1248 面积档 / denoise 1.0 / 直出 1024×1536 不放大；慢，一张 1~2 分钟）；prompt 写清「哪里、原文、改成什么、保持原来的字体字号颜色位置不变」，一次只改一处，末尾补 `keep everything else exactly the same`。点名 krea2 极光垫图重画 → `skill=krea2-jiguang` + `source_image=1`（denoise 0.6）。\n要「**修图**」（去糊 / 去噪 / 修清楚，**把这张图本身修好、不是重画**）配 `skill=qwen-restore`（用户明说「qwen修复」才用；~175 秒），prompt 可留空。\n本机渠道的重绘强度是定死的，传 denoise 也没用。"},
             "seed": {"type": "integer", "description": "生图种子，**只在对方点名要「用某个种子重画 / 换提示词再来一张」时才传**，平时一律不传（不传=随机）。范围 0 ~ 4294967295 的整数，填错格式/超界会直接报错，别猜。种子会跟着编号印在图那行 caption 上（`编号 · 分辨率 · 渠道 · seed 数字`），对方引用那条消息时能一起带回来。⚠️ 同一个种子只有配**同样的提示词 + 同样的渠道 + 同样的 lora**才画得出同一张图（改提示词重画=构图大体在、细节变）；动漫渠道是两段采样、两段共用这一个种子，所以只有这一个数。**只有本机渠道认**（hd_* / qwen_image_v1 / image_gen_v1 / krea2-* / nffa / moss），skill=nai 传了会被拒；image_gen_v1 一次出多张时第 k 张 = 这个数 + k - 1"}
         },
         "required": ["prompt"]

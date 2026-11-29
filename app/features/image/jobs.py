@@ -179,6 +179,7 @@ from app.features.image import comfy_gate
 from app.features.image import log as image_log
 from app.features.image.delivery import (
     _caption, _caption_note_text, _send_image, caption_note_default)
+from app.core import vram_probe
 from app.core.cancel import Cancelled, is_cancelled
 from app.config import (BASE_DIR, COMFY_MIN_FREE_RAM_GB, COMFY_MIN_FREE_VRAM_GB,
                         COMFY_RELEASE_AFTER_COMIC,
@@ -1244,6 +1245,75 @@ def find_pending_duplicate(target, target_id, intent, who=""):
     return None
 
 
+def _src_bucket(job=None):
+    """这张图算哪一栏：`qq`（QQ 机器人进程）或 `web`（网页进程）。
+
+    2026-11-29 用户拍板按**进程**分，不按 target 分：跑图台 / 漫画台 / moss /
+    群友全在网页进程里，归网页；QQ 机器人的图全在 bot 进程里，归 QQ。
+    所以判据只有一个 —— 本进程是谁（`comfy_gate.proc_src()`）。这也和跨进程
+    计数文件天然一致：每进程只写自己那一栏。
+    """
+    return comfy_gate.proc_src()
+
+
+_ZERO_SPLIT = {"qq": 0, "web": 0, "unknown": 0}
+
+
+def _ahead_parts(job):
+    """`ahead` 的两个来源：本进程队列位置 `mine` + 别的进程压着的 `others`。
+
+    返回 `(mine, others_split)`；这个 job 根本不属于这条队列（已终结 / 手搓）
+    返回 None。`others_split` 已经是 {"qq", "web", "unknown"}。
+    """
+    chan = _channel_of_job(job)
+    in_running = False
+    mine = 0
+    with _lock:
+        if job not in chan.queue:
+            in_running = job in chan.running
+            if not in_running:
+                return None
+            mine = 0
+        else:
+            order = sorted(chan.queue, key=_order)
+            mine = order.index(job) + len(chan.running)
+    if not chan.local:
+        return (0 if in_running else mine, dict(_ZERO_SPLIT))
+    if in_running:
+        # 取走了不等于开画了：锁在别的进程手里时，前面还是别人那几张。
+        others = (comfy_gate.pending_others_split()
+                  if comfy_gate.busy_others() else dict(_ZERO_SPLIT))
+        return (0, others)
+    return (mine, comfy_gate.pending_others_split())
+
+
+def _split_of_parts(mine, others):
+    """把「本进程位置 + 别人按来源」拼成报给对方的三栏。
+
+    本进程这几张全算自己这一栏（见 `_src_bucket` 的口径）；`unknown` 只进
+    总数、不分栏——那是老格式文件，猜一边就是假数字。
+    """
+    src = comfy_gate.proc_src()
+    qq = others.get("qq", 0) + (mine if src == "qq" else 0)
+    web = others.get("web", 0) + (mine if src == "web" else 0)
+    unknown = others.get("unknown", 0)
+    return {"total": qq + web + unknown, "qq": qq, "web": web,
+            "unknown": unknown}
+
+
+def ahead_split(job):
+    """「前面还有几张」按 QQ / 网页拆开（2026-11-29 用户拍板）。
+
+    回执要能说「前面还有 10 张（QQ 10 张，网页 0 张）」，对方据此决定去
+    哪边排。`total` 含认不出来源的老格式计数，所以**可能大于 qq + web**——
+    调用方发现不等时退回不带拆分的老句式，别硬凑。
+    """
+    parts = _ahead_parts(job)
+    if parts is None:
+        return {"total": 0, "qq": 0, "web": 0, "unknown": 0}
+    return _split_of_parts(*parts)
+
+
 def ahead_of(job):
     """这个任务前面还有几张（含正在跑的）。已经开跑就返回 0 附近。
 
@@ -1255,32 +1325,50 @@ def ahead_of(job):
     黑的。现在 = 本进程队列里排在我前面的 + **别的进程**待跑的那几张。
 
     为什么加起来是对的：两个进程都在抢同一把 ComfyUI 锁，谁先抢到谁先跑，
-    所以「我要等几张」就是「全机器上还压着几张」。用户原话：「我不在乎前面
-    那 3 张是网页端的还是 QQ 端的，我只需要知道一个准确的数。」
+    所以「我要等几张」就是「全机器上还压着几张」。
 
     两条通道仍然分开算：NAI 走云端不抢锁，把本地那几张加进它的队首数字，
     会让模型对一张立刻能开画的图说「前面还有十几张」，比不报还糟。
     """
-    chan = _channel_of_job(job)
-    in_running = False
+    parts = _ahead_parts(job)
+    if parts is None:
+        return 0
+    return _split_of_parts(*parts)["total"]
+
+
+def _ahead_parts_by_tag(tag, skill=""):
+    """`ahead_by_tag` 的公共部分，口径与 `_ahead_parts` 完全一致。"""
+    tag = str(tag or "")
+    if not tag:
+        return None
+    chan = _NAI if skill in NAI_SKILLS else _COMFY
+    running = False
     with _lock:
-        if job not in chan.queue:
-            # 不在 queue 里只有两种可能：worker 已经取走（在 running），或者
-            # 压根不属于这条队列了。只有前者才值得继续问「前面还有几张」。
-            in_running = job in chan.running
-            if not in_running:
-                return 0
-            mine = 0
-        else:
-            order = sorted(chan.queue, key=_order)
-            mine = order.index(job) + len(chan.running)
+        for j in chan.running:
+            if getattr(j, "tag", "") == tag:
+                running = True
+                break
+        order = sorted(chan.queue, key=_order)
+        mine = len(chan.running) + len(order)      # 不在队列里 = 排在最后
+        for i, j in enumerate(order):
+            if getattr(j, "tag", "") == tag:
+                mine = len(chan.running) + i
+                break
     if not chan.local:
-        return 0 if in_running else mine
-    # 取走了不等于开画了（同上，见 `ahead_by_tag`）：worker 还要等 ComfyUI
-    # 那把锁，锁在别人手里时前面就是别人待跑的那几张。
-    if in_running:
-        return comfy_gate.pending_others() if comfy_gate.busy_others() else 0
-    return mine + comfy_gate.pending_others()
+        return (0 if running else mine, dict(_ZERO_SPLIT))
+    if running:
+        others = (comfy_gate.pending_others_split()
+                  if comfy_gate.busy_others() else dict(_ZERO_SPLIT))
+        return (0, others)
+    return (mine, comfy_gate.pending_others_split())
+
+
+def ahead_split_by_tag(tag, skill=""):
+    """按编号问「前面还有几张」，拆成 QQ / 网页两栏。查不到编号返回 None。"""
+    parts = _ahead_parts_by_tag(tag, skill)
+    if parts is None:
+        return None
+    return _split_of_parts(*parts)
 
 
 def ahead_by_tag(tag, skill=""):
@@ -1299,43 +1387,15 @@ def ahead_by_tag(tag, skill=""):
     前端据此能说出「前面还有 3 张」而不是一句空的「正在跑」。
 
     跨进程口径与 `ahead_of()` 一致（2026-11-25 用户原话：「我不在乎前面
-    那 3 张是网页端的还是 QQ 端的，我只需要知道一个准确的数」）。
+    那 3 张是网页端的还是 QQ 端的，我只需要知道一个准确的数」；2026-11-29
+    起改为两栏分开报，见 `ahead_split_by_tag`）。
     两条通道仍分开算：NAI 走云端不抢本地锁，把本地那几张加进去会让一张
     立刻能开画的图显示「前面还有十几张」，比不报还糟。
 
     查不到编号返回 None —— 调用方据此判断「这张不在这套队列里」，不猜。
     """
-    tag = str(tag or "")
-    if not tag:
-        return None
-    chan = _NAI if skill in NAI_SKILLS else _COMFY
-    running = False
-    with _lock:
-        for j in chan.running:
-            if getattr(j, "tag", "") == tag:
-                running = True
-                break
-        order = sorted(chan.queue, key=_order)
-        mine = len(chan.running) + len(order)      # 不在队列里 = 排在最后
-        for i, j in enumerate(order):
-            if getattr(j, "tag", "") == tag:
-                mine = len(chan.running) + i
-                break
-    # 锁已经放开：`pending_others()` / `busy_others()` 自己会读别的进程的
-    # 计数与锁文件，在锁里调它们是嵌套获取（_lock 不是可重入锁），会直接死锁。
-    if not chan.local:
-        return 0 if running else mine
-    others = comfy_gate.pending_others()
-    # **在 running 里 ≠ 真的在画**（2026-11-27 用户实测）：worker 把任务取走
-    # 之后还要 `comfy_gate.hold()` 等 ComfyUI 空出来，这一段 state 已经是
-    # running、但一张都还没画——而且它常常是「本进程那张在等 QQ 那两张」。
-    # 原来这里一律回 0，前端就只说「正在跑，画好会自动弹出来」，用户明明
-    # 前面压着两张（他自己的原话：「它其实还没有……这边没有说我前面有多少
-    # 张在排队」）。持锁的是自己 = 真在画 → 0；锁在别的进程手里 = 还在等，
-    # 前面就是别人待跑的那几张。
-    if running:
-        return others if comfy_gate.busy_others() else 0
-    return mine + others
+    sp = ahead_split_by_tag(tag, skill)
+    return None if sp is None else sp["total"]
 
 def _src_label(job):
     """队列快照里给这张图标来源（状态页用，2026-11-22）。
@@ -1534,7 +1594,10 @@ def enqueue(target, target_id, workflow, skill=None, nai_i2i=None, prompt=None,
     # 一张立刻就能开画的图说「前面还有 3 张」——比不报还糟。
     # 登记失败返回 -1，**绝不能因此拒单**：计数器只影响报数。
     if chan.local:
-        comfy_gate.add_pending(1)
+        # 记下这张进的是哪一栏（2026-11-29 按 QQ / 网页分栏报数）：
+        # `_finish` 必须减回同一个桶，减错桶会让两边数字一起失真。
+        job._pending_src = _src_bucket()
+        comfy_gate.add_pending(1, job._pending_src)
     # 入队即记一条「还在排队」的轻记录（2026-11-26）：重启后至少能告诉用户
     # 「这几张没画成」，而不是让他对着「正在画」一直等。**放在 `_lock` 外面**
     # ——是磁盘 IO，占着队列锁做它会让出队线程白等。
@@ -1854,6 +1917,7 @@ def _maybe_release_for_switch(job):
     （`COMFY_RELEASE_AFTER_SAME_MAP="anima-line=5"`，2026-10-13：anima
     残留叠得慢，5 张才重启；qwen 权重大，保持 2）。
     """
+    global _restart_why
     chan = _COMFY
     skill = job.skill
     if skill is None:
@@ -1870,6 +1934,7 @@ def _maybe_release_for_switch(job):
     if _comic_release_enabled(job):
         total_limit = COMFY_RELEASE_AFTER_COMIC
     if 0 < total_limit <= chan.total_run:
+        _n_total = chan.total_run      # 探针标签用：重启前已连画几张
         log.info("ComfyUI 累计已连画 %d 张（%s阈值 %d，不分渠道），"
                  "下一张提交前彻底重启", chan.total_run,
                  "漫画批量" if getattr(job, "batch", None) == "comic" else "全局",
@@ -1877,6 +1942,7 @@ def _maybe_release_for_switch(job):
         chan.total_run = 1          # 重启后这张算新一轮第 1 张
         chan.same_run = 1
         chan.last_skill = skill     # 重启覆盖换渠道 /free，别再打一次没用的
+        _restart_why = "total:%d:%s" % (_n_total, skill)
         if not _restart_comfy():
             # 重启被拒/没回来：退回打一发 /free，至少把显存残留清了，
             # 不能让队列原地卡死。
@@ -1900,9 +1966,11 @@ def _maybe_release_for_switch(job):
         if _comic_release_enabled(job):
             limit = max(limit, COMFY_RELEASE_AFTER_COMIC)
         if 0 < limit <= chan.same_run:
+            _n_same = chan.same_run
             log.info("同渠道 %s 已连画 %d 张（阈值 %d），下一张提交前彻底重启 ComfyUI",
                      skill, chan.same_run, limit)
             chan.same_run = 1       # 重启后一个模型都不在，这张算新一轮第 1 张
+            _restart_why = "same:%s:%d" % (skill, _n_same)
             if not _restart_comfy():
                 # 重启被拒/没回来：退回打一发 /free，至少把显存残留清了，
                 # 不能让队列原地卡死。
@@ -1985,8 +2053,9 @@ def _maybe_release_for_low_vram():
     _report_and_free()
 
 
-def _restart_comfy(timeout=COMFY_RESTART_WAIT):
+def _restart_comfy_unlogged(timeout=COMFY_RESTART_WAIT):
     """重启 ComfyUI 进程并等它回来；成功返回 True。
+    （内部实现；外面那层 `_restart_comfy` 只负责记一条探针日志，行为不变。）
 
     走 ComfyUI-Manager 的 `/manager/reboot`：Legacy 模式（进程里没有
     `__COMFY_CLI_SESSION__`）下它是 `os.execv` 原地重启、**保留原命令行**，
@@ -2053,6 +2122,31 @@ def _restart_comfy(timeout=COMFY_RESTART_WAIT):
         time.sleep(POLL_INTERVAL)
     log.error("等 ComfyUI 重启超过 %.0f 秒还没回来", timeout)
     return False
+
+
+# 探针标签（2026-11-29）：调用点到 `_restart_comfy()` 之前先写一句「为什么重启」，
+# wrapper 取走即清空。**不走关键字参数**——测试里大量 `mock.patch.object(jobs,
+# "_restart_comfy")` 的替身是固定签名 `def _restart():`，多一个参数全炸。
+_restart_why = ""
+
+
+def _restart_comfy(timeout=COMFY_RESTART_WAIT):
+    """重启 ComfyUI，并把这一次记进 `logs/vram_probe.jsonl`（2026-11-29）。
+
+    标签从模块级的 `_restart_why` 取（`same:<渠道>:<第几张>` / `total:<张数>` /
+    `heavy:<旧>-><新>` / `ram:<余量>` / `clean:<渠道>` / `slow:<渠道>` /
+    `stuck:<渠道>`），用来事后判断「哪条重启机制在真机上有价值」。
+    它只影响日志，**不影响行为**——真正动手的还是 `_restart_comfy_unlogged`，
+    返回值原样透传。没写标签（测试 / 老调用方）就不记。
+    """
+    global _restart_why
+    t0 = time.time()
+    before = vram_probe.signature()
+    reason, _restart_why = _restart_why, ""
+    ok = _restart_comfy_unlogged(timeout)
+    if reason:
+        vram_probe.restart(reason, ok, (time.time() - t0) * 1000, before)
+    return ok
 
 
 def _comfy_port():
@@ -2258,6 +2352,7 @@ def _maybe_restart_for_ram():
     代价：重启会丢掉 ComfyUI 里已加载的模型，下一张要重新加载（十几秒到
     一分钟）。这是拿时间换「不卡死」。
     """
+    global _restart_why
     if COMFY_MIN_FREE_RAM_GB <= 0:
         return                       # 功能关掉了
     # 别的进程正在用 ComfyUI（漫画工作台）→ 这一轮别诊断也别动手：重启会把
@@ -2274,6 +2369,7 @@ def _maybe_restart_for_ram():
     _COMFY.last_restart_try = now
     log.warning("系统可用内存只剩 %.1fGB（低于 %.1fGB 水位），重启 ComfyUI 释放",
                 free, COMFY_MIN_FREE_RAM_GB)
+    _restart_why = "ram:%.1f" % free
     _restart_comfy()
 
 
@@ -2297,6 +2393,7 @@ def _maybe_restart_for_clean_start(job):
     每张图最多重启一次（只在提交前判一次），所以不会退化成重启循环——即使
     重启完还是不够，也只是这一张照常提交、照常可能超时。
     """
+    global _restart_why
     skill = job.skill or ""
     need_vram = CLEAN_START_SKILLS.get(skill) or 0
     need_ram = CLEAN_START_RAM.get(skill) or 0
@@ -2313,6 +2410,7 @@ def _maybe_restart_for_clean_start(job):
     if not lack:
         return
     log.info("%s 开跑前%s——先重启 ComfyUI 要一个干净状态再跑", skill, lack)
+    _restart_why = "clean:%s" % skill
     _restart_comfy()
 
 
@@ -2350,6 +2448,7 @@ def _maybe_restart_for_heavy_switch(job):
     漫画工作台正持锁跑图时 `_restart_comfy()` 会自己避让并返回 False；这时不
     阻断提交，下游换渠道 `/free` 兜底，宁可这一轮不重启也不打断别人的格。
     """
+    global _restart_why
     skill = job.skill or ""
     prev = _COMFY.last_skill
     if not prev or prev == skill:
@@ -2358,6 +2457,7 @@ def _maybe_restart_for_heavy_switch(job):
         return
     log.info("渠道切换 %s → %s 沾到重渠道，先重启 ComfyUI 要一个干净进程",
              prev, skill)
+    _restart_why = "heavy:%s->%s" % (prev, skill)
     if not _restart_comfy():
         log.warning("切进 %s 前的重启没成（被占用或没回来），照常提交；"
                     "下游换渠道 /free 兜底", skill)
@@ -2502,6 +2602,7 @@ def process(job):
 
     独立成函数是为了能同步调用（测试直接调它，不依赖真线程）。
     """
+    global _restart_why
     job.started = time.time()       # 排队到此为止，后面都算「画这张用了多久」
     # 静默出图（2026-10-16，扮演态配图）：失败一律**不吭声**。聊天里每隔几秒
     # 就冒一句「图没画出来 / 排队的人太多」，比干脆不画还扫兴——用户要的是
@@ -2510,6 +2611,15 @@ def process(job):
     # NAI 云端生图：完全不碰 ComfyUI（token 是群主独立的，图由 NovelAI 出）。
     if job.skill in NAI_SKILLS:
         return _process_nai(job)
+    # 显存探针（2026-11-29）：从提交前到 `_finish` 全程 200ms 采一次整卡 used。
+    # 同一个 job 只挂一次——超时 / 掉线会递归重跑 `process`，重跑期间峰值要
+    # 接着算，不能重新开一段（否则峰值只剩最后一段）。NAI 上面已经分流走了。
+    if getattr(job, "_vram_probe", None) is None:
+        try:
+            job._vram_probe = vram_probe.job_start(
+                job, chan=_channel_of_job(job).name)
+        except Exception:                        # noqa: BLE001
+            job._vram_probe = False
     # 用户已经终止（2026-11-23）：连「换渠道 /free」「等 ComfyUI 上线」都别做，
     # 直接收工——见 Job.stopped。
     if getattr(job, "stopped", False):
@@ -2631,6 +2741,7 @@ def process(job):
         _wait_comfy_idle()
         comfy_progress.forget(job.prompt_id)
         tries = getattr(job, "slow_restarts", 0)
+        _restart_why = "slow:%s" % (job.skill or "?")
         if tries >= SLOW_RESTART_RETRIES or not _restart_comfy():
             job.error = exc
             log.warning("采样降到 %.1f s/步，重启后仍没恢复，放弃这张（%s）",
@@ -2674,6 +2785,7 @@ def process(job):
                    if not idle else
                    "退场了，但这张烧满了 %.0f 秒（状态已不对）" % task_timeout(job))
             log.warning("ComfyUI %s，重启它", why)
+            _restart_why = "stuck:%s" % (job.skill or "?")
             _restart_comfy()
             alive = _comfy_up()      # 重启成没成，以重启后再探一次为准
         job.error = exc if alive else ComfyGone()
@@ -2814,7 +2926,9 @@ def _finish(job):
     # 报「已经在画了」——比多报一张伤人得多。
     if _channel_of_job(job).local and not getattr(job, "_pending_counted", False):
         job._pending_counted = True
-        comfy_gate.release_pending(1)
+        # 减回**入队时那一栏**（`_pending_src` 是 `enqueue` 记的）。取不到
+        # （手搓的 Job / 老代码路径）就按本进程当前那一栏减，和入队口径一致。
+        comfy_gate.release_pending(1, getattr(job, "_pending_src", "") or _src_bucket())
     # 任务到此终结（出图投递完 / 失败 / 超时都走这里）→ 从任务账本划掉。
     # 放在最前面：下面任何一条 return 之前都得先走到，否则重启后的恢复流程
     # 会去追一张已经处理完的图。唯一的窗口是「图发出去 → 走到这里」这几毫秒，
@@ -2865,6 +2979,14 @@ def _finish(job):
         left = image_quota.refund(job.target_id)
         log.info("这张没出图，退还私聊额度：%s 今日已用 %d 张",
                  job.target_id, left)
+    # 显存探针收尾（2026-11-29）：`_finish` 是所有终态的唯一出口（出图/失败/
+    # 超时/取消都走这里），所以 job_end 记在这儿。**被 TDR / 蓝屏带走的那张
+    # 不会执行到这里**——jsonl 里就会剩一条没有 job_end 的 job_start，那正是
+    # 「崩在哪张、当时峰值多少」的证据，别把它改成 try/finally 兜住。
+    _vprobe = getattr(job, "_vram_probe", None)
+    if _vprobe:
+        vram_probe.job_end(_vprobe, ok=ok,
+                           err=(_reason(job.error) if job.error else ""))
     job.done.set()
 
 
@@ -2907,7 +3029,9 @@ def _reset():
         _recent.clear()
     # 跨进程待跑计数也要归零（2026-11-25）：测试之间它落在 state 目录里不会
     # 自己消失，留着会让下一条用例读到上一条的残留。
-    comfy_gate.release_pending(comfy_gate.pending_mine())
+    # 两个来源各自清（2026-11-29 分栏后同一个进程可能两个文件都有）。
+    for _s in comfy_gate.PENDING_SRCS:
+        comfy_gate.release_pending(comfy_gate.pending_mine(_s), _s)
 
 
 # ─── ComfyUI 交互 ────────────────────────────────────
@@ -3220,7 +3344,12 @@ def _queue_prompt_retry(workflow, deadline=None, quiet=False):
                 if not quiet:
                     log.warning("提交连续 %d 次连得上却不回包，判定 ComfyUI "
                                 "进程假死，强制重启", attempt)
-                if _force_restart_comfy():
+                _fr_t0 = time.time()
+                _fr_before = vram_probe.signature()
+                _fr_ok = _force_restart_comfy()
+                vram_probe.restart("retry:submit", _fr_ok,
+                                   (time.time() - _fr_t0) * 1000, _fr_before)
+                if _fr_ok:
                     # 重启耗时不该吃掉原有重试窗口，重给一轮（只给一次，
                     # `forced` 已经置位，再挂就直接抛）。
                     end = time.time() + limit
@@ -3612,8 +3741,11 @@ def receipt_line(result):
 
     直发回执长这样（第二行起才是写给模型的叮嘱）：
 
-        【回执已直发】任务已提交，前面还有 1 张在排队。
+        【回执已直发】任务已提交，前面还有 1 张在排队（QQ 1 张，网页 0 张）。
         （系统已经把上面那句直接发到会话里了…）
+
+    第一行**仍是完整一句**：带两栏（2026-11-29）之后也只有一个换行，`split("\n", 1)`
+    取到的仍是整句——QQ 适配层靠它判「后台已经回话了」，别在这一行中间再插换行。
 
     网页端、失败退回、被闸拦下的回执都没有这个标记，一律返回 ""——
     调用方据此区分「后台已经回话了」和「还得让模型开口」。

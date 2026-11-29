@@ -1176,13 +1176,29 @@ class SessionRunner:
                     "它一上线就自动开始画，画好会发到这里。")
                 return
             ahead = 0
+            split = None
             try:
                 ahead = image_jobs.ahead_of(job)
             except Exception:
                 ahead = 0
+            if ahead > 0:
+                # 按 QQ / 网页拆两栏（2026-11-29）：用户要拿这个数决定去
+                # 哪边排。拆不准（老格式计数 / 异常）就整句退回老写法——
+                # 报一个假的「网页 0 张」比不拆更坑。
+                try:
+                    sp = image_jobs.ahead_split(job)
+                except Exception:
+                    sp = None
+                if (sp and sp.get("total") == ahead
+                        and sp["total"] == sp.get("qq", 0) + sp.get("web", 0)):
+                    split = sp
             line = ("配图任务已提交，前面还有 %d 张，画好会自动发到这里。" % ahead
                     if ahead > 0
                     else "配图任务已提交，画好会自动发到这里。")
+            if split:
+                line = ("配图任务已提交，前面还有 %d 张（QQ %d 张，网页 %d 张），"
+                        "画好会自动发到这里。"
+                        % (ahead, split["qq"], split["web"]))
             image_jobs._send_text(self.target, self.target_id, line)
 
         try:
