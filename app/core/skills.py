@@ -19,9 +19,104 @@ Skill 管理
 import logging
 import os
 import json
-from app.config import SKILLS_DIR
+from app.config import SKILLS_DIR, state_path
 
 log = logging.getLogger("skills")
+
+# 末尾像素放大（`ImageUpscaleWithModel`）的全局旁路开关（2026-11-29）。
+#
+# 为什么要有它：krea2 的 2x / qwen-hd 的 4x / silver-hd 的 4x 都是同一个节点，
+# 只是挂的模型不同。12GB 卡上这一步排在采样结束、模型刚卸载之后——整卡只剩
+# 1GB 出头时要一次性开 4~6GB 的卷积中间张量，直接把驱动拖成 0x116
+# （2026-11-29 08:25 那次蓝屏就停在这一步）。而这个放大只重采样、不造新细节
+# （`krea2-anime2real/skill.md` 自己写着），所以按用户拍板「全部取消」。
+#
+# 开关落在 state/ 的一个小 JSON 上，`load_workflow` 每次读——改文件即时生效，
+# 不用重启；删掉文件 = 回到默认（旁路）。
+UPSCALE_POLICY_FILE = state_path("image_upscale_policy.json")
+
+
+def upscale_bypass_enabled():
+    """末尾像素放大是否旁路。默认 True（1 = 取消放大）。"""
+    try:
+        with open(UPSCALE_POLICY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return bool(data.get("bypass", True))
+    except (OSError, ValueError):
+        return True
+
+
+def set_upscale_bypass(enabled):
+    """写开关文件；返回是否写入成功。"""
+    try:
+        os.makedirs(os.path.dirname(UPSCALE_POLICY_FILE), exist_ok=True)
+        with open(UPSCALE_POLICY_FILE, "w", encoding="utf-8") as f:
+            json.dump({"bypass": bool(enabled)}, f, ensure_ascii=False, indent=2)
+        return True
+    except OSError as e:
+        log.warning("写超分开关失败 %s: %s", UPSCALE_POLICY_FILE, e)
+        return False
+
+
+_UPSCALE_NODE = "ImageUpscaleWithModel"
+_UPSCALE_LOADER = "UpscaleModelLoader"
+
+
+def _drop_orphan_upscale_loaders(wf):
+    """删掉已经没人引用的 `UpscaleModelLoader`（放大节点摘掉后才可能成为孤儿）。"""
+    for lid in [k for k, v in wf.items()
+                if isinstance(v, dict) and v.get("class_type") == _UPSCALE_LOADER]:
+        used = any(
+            isinstance(val, list) and len(val) == 2 and val[0] == lid
+            for node in wf.values()
+            if isinstance(node, dict)
+            for val in (node.get("inputs") or {}).values()
+        )
+        if not used:
+            wf.pop(lid, None)
+
+
+def bypass_image_upscale(wf):
+    """把末尾的像素放大整个摘掉，让解码结果直通下游。
+
+    全站 100 多个渠道共用同一种节点（`ImageUpscaleWithModel`），所以按
+    `class_type` 摘一次就全覆盖，不用改磁盘上任何一份 workflow.json。
+
+    做法：记下放大节点的上游 `inputs["image"]`（一般是 `VAEDecode` 的
+    `[id, 0]`），把全工作流里指向放大节点的引用改指上游，删节点；
+    `UpscaleModelLoader` 变成孤儿时一并删。支持链式（放大→放大）循环到没有。
+
+    结构不认识（上游不是 `[id, idx]`）时**跳过这一条**：宁可这张多跑一步，
+    也不要交出一张接线错的工作流。
+    """
+    if not isinstance(wf, dict):
+        return wf
+    while True:
+        ups = [k for k, v in wf.items()
+               if isinstance(v, dict) and v.get("class_type") == _UPSCALE_NODE]
+        if not ups:
+            break
+        dropped = False
+        for uid in ups:
+            src = ((wf.get(uid) or {}).get("inputs") or {}).get("image")
+            if not (isinstance(src, list) and len(src) == 2
+                    and isinstance(src[0], str)):
+                continue
+            for other in wf.values():
+                if not isinstance(other, dict):
+                    continue
+                ins = other.get("inputs")
+                if not isinstance(ins, dict):
+                    continue
+                for key, val in list(ins.items()):
+                    if isinstance(val, list) and len(val) == 2 and val[0] == uid:
+                        ins[key] = [src[0], src[1]]
+            wf.pop(uid, None)
+            dropped = True
+        if not dropped:
+            break
+    _drop_orphan_upscale_loaders(wf)
+    return wf
 
 
 def _resolve_skill_dir(skill_name):
@@ -104,23 +199,30 @@ def _parse_frontmatter(text):
     return fm
 
 
-def load_workflow(path):
+def load_workflow(path, apply_policy=True):
     """读一份 ComfyUI API 格式的工作流，失败返回 None。
 
     `: __SEED__` 是裸占位符、不是合法 JSON，先补引号再解析——工作流里写
     `"seed": __SEED__` 表示每张图换种子，调用侧再把引号连内容一起换成真值。
     一个 skill 可能有多份（`workflow.json` 文生图 / `workflow_i2i.json` 图生图），
     所以这里单独暴露出来给调用方按路径取，不只跟着 load_skill 走。
+
+    `apply_policy`（2026-11-29）：默认 True = 按 `state/image_upscale_policy.json`
+    的开关旁路掉末尾像素放大。要看「磁盘上原始骨架」的调用方（骨架断言测试、
+    核对脚本）传 False，否则读到的是已经摘掉放大节点的版本。
     """
     if not path or not os.path.exists(path):
         return None
     try:
         with open(path, "r", encoding="utf-8") as f:
             raw = f.read().replace(": __SEED__", ': "__SEED__"')
-        return json.loads(raw)
+        wf = json.loads(raw)
     except (OSError, json.JSONDecodeError) as e:
         log.warning("工作流解析失败 %s: %s", path, e)
         return None
+    if apply_policy and upscale_bypass_enabled():
+        wf = bypass_image_upscale(wf)
+    return wf
 
 
 def load_skill(skill_name):
@@ -240,6 +342,10 @@ ARCHIVED_SKILLS = tuple(
     # 目录留在磁盘上但不再出现在任何技能/渠道清单；旧点名词在 direct_gen 里
     # 映射到默认 qwen。
     + ["qwen-hd", "qwen30", "qwen-real"]
+    # 2026-11-29 用户拍板：silver-hd（4x-AnimeSharp 的「Super HD」）也下架。
+    # 取消末尾放大后它只剩 1229×1843 ×0.75 = 922×1382，留着只会让人以为
+    # 还能出 20MP 大图；qwen-hd 早在 11-18 就归档了，一起不再对外显示。
+    + ["silver-hd"]
 )
 
 

@@ -47,7 +47,8 @@ from app.core.config.llm import get_llm_settings, update_llm_settings
 from app.core.config import llm as llm_config
 from app.core.config.runtime import runtime_path
 from app.core import provider_store
-from app.core.skills import list_skills, load_skill
+from app.core.skills import (list_skills, load_skill, upscale_bypass_enabled,
+                             set_upscale_bypass)
 from app.core import model_catalog
 from app.features.chat.agent_prompt import build_stable_prompt, sync_session_system
 from app.features.chat.memory import load_history, save_history, estimate_messages
@@ -538,3 +539,38 @@ def edit_agent_private_whitelist(agent_id):
         return jsonify({"error": "写入 settings.json 失败"}), 500
     return jsonify({"ok": True, "agent": aid, "op": op,
                     "private_whitelist": wl})
+
+
+# ── 末尾像素放大的全局开关（2026-11-29）─────────────────────────────
+#
+# 一个开关管全部渠道：`load_workflow()` 读到 bypass=True 就把
+# `ImageUpscaleWithModel` 整个摘掉（krea2 的 2x、qwen-hd / silver-hd 的 4x
+# 都是同一个节点）。开关文件 `state/image_upscale_policy.json`，"改完即时生效"，
+# 不需要重启 5174——每张提交前都会重新读。
+#
+# 为什么做成全局而不是按渠道：用户 2026-11-29 的判据是「这个放大只重采样、
+# 不造新细节，12GB 卡上还要在采样完的谷底一次性开 4~6GB，不值得」。哪天想
+# 只对某几个渠道放行，把这张表扩成白名单即可，接口形状不用动。
+
+@bp.route("/api/image/upscale", methods=["GET"])
+def get_image_upscale():
+    """当前开关值 + 文件路径（排查用）。"""
+    if not _admin_allowed():
+        return jsonify({"error": "管理接口默认只允许本机访问，"
+                                 "如需远程改 .env 的 ADMIN_ALLOW_REMOTE"}), 403
+    return jsonify({"bypass": upscale_bypass_enabled()})
+
+
+@bp.route("/api/image/upscale", methods=["PUT"])
+def set_image_upscale():
+    """切开关：`{"bypass": true}` = 取消全部末尾像素放大（默认）。"""
+    if not _admin_allowed():
+        return jsonify({"error": "管理接口默认只允许本机访问，"
+                                 "如需远程改 .env 的 ADMIN_ALLOW_REMOTE"}), 403
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body.get("bypass"), bool):
+        return jsonify({"error": "需要布尔字段 bypass"}), 400
+    if not set_upscale_bypass(body["bypass"]):
+        return jsonify({"error": "写开关文件失败"}), 500
+    log.info("末尾像素放大开关 → bypass=%s", body["bypass"])
+    return jsonify({"ok": True, "bypass": body["bypass"]})
