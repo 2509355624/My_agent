@@ -3,7 +3,7 @@
 ## 为什么需要这一步
 
 QQ 侧生图有一套通用写法（`agents/qq/image_guide.md` §六）：质量词 + 人数 tag +
-标签串 + 权重语法。49 个渠道里 43 个是 Qwen 系语言编码器、6 个是 SD 系，
+标签串 + 权重语法。46 个渠道里 42 个是 Qwen 系语言编码器、4 个是 SD 系，
 这套写法在它们身上都成立。
 
 moss 不在其中：它是 Qwen3.5-9B **语言**编码器（`skills/moss-image-prompt/SKILL.md`

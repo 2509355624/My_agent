@@ -125,3 +125,6 @@ persona_prompt_full_*
 # 探针日志与布局草稿（2026-11-26）：同样只在本地看，不进仓库。
 docs/message_token_probe.log
 tools/_new_block.txt
+
+# 已归档的低频渠道（2026-11-30 搬家归档，不进仓库；见 state/channel_archive_20261130.txt）
+skills_archived/

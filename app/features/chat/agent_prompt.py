@@ -244,7 +244,7 @@ _TOOL_HINTS = [
      "prompt 写清「哪里、原来的文字是什么、改成什么、保持原来的字体 / 字号 / "
      "颜色 / 位置不变」，一次只改一处，末尾补 "
      "`keep everything else exactly the same`。**慢：一张 1~2 分钟**。"
-     "点名 krea2 极光垫图重画（保构图换细节）→ `skill=krea2-jiguang` + "
+     "点名「krea2 极光」垫图重画（保构图换细节）→ `skill=krea2-jiguang` + "
      "`source_image=1`（denoise 0.6）"),
     (("generate_image",),
      "- NAI 在云端出图，有**竖横两个渠道**：`nai` 竖版 832×1216（默认）、"
@@ -258,18 +258,28 @@ _TOOL_HINTS = [
      "- 生图渠道里**动漫族只剩 4 个**（2026-10-07 用户拍板取消快档 / 普通 / 二档）："
      "名字 = `hd_3_<画风>`，画风 4 种 = clear（默认，清透素净）/ soft（柔光素肌）/ "
      "gloss（冷调油光）/ curvy（丰腴强光影），末尾带 2x 像素放大 → 3072×4608。"
-     "**另有五条独立的动漫渠道** `anima-line`（对方说「anima线条」）/ "
+     "**另有六条独立的动漫渠道** `anima-line`（对方说「anima线条」）/ "
      "`anima-2s`（「anima 2s」，同配方换 2.9B 底模、15+10 步、两段都用 er_sde）/ "
      "`anima-real`（「anima写实」）—— 它们是另一套配方（6 条 LoRA + silvermoonmix 二段，"
      "2456×3686）；`anima-guizhencao`（「anima鬼针草」，7 条 LoRA 单段，2048×3072）、"
-     "`anima-flesh`（「anima肉感」，皮肤质感最重，8 步单段，1024×1536 起再 2x → 2048×3072）。"
+     "`anima-flesh`（「anima肉感」，皮肤质感最重，8 步单段，1024×1536 起再 2x → 2048×3072）、"
+     "`anima-guangrun`（「anima光润」，2026-11-30 新加，皮肤更光润的一条）。"
      "**裸「肉感」不在此列**——那是画风词（→ curvy）。"
-     "五条都**不参与上面那套画风**，只在那几个词被点名时用。"
+     "六条都**不参与上面那套画风**，只在那几个词被点名时用。"
      "**不传 skill = 默认渠道 silver**。"
      "用户说「anima」或「三档」→ `hd_3_clear`（没说画风就是 clear）；"
      "只说画风 → `hd_3_<那个画风>`。**不要自己编渠道名**"
      "（`anima_clear` / `hd_fast_*` / `hd_2_*` 都已取消，别再传），"
      "也不要把渠道名当技术名词说给对方听"),
+    (("generate_image",),
+     "- 2026-11-30 新上的画风渠道（对方说中文名时，按右边 id 传 `skill`）："
+     "**糖果 `sty-candy` / 棉花糖 `sty-marshmallow` / 果冻 `sty-jelly` / 焦糖 `sty-caramel` / "
+     "鬼针草 `sty-guizhencao` / 纸感 `sty-paper` / 紫罗兰 `sty-violet`** —— 七条 "
+     "Anima 单 LoRA 画风（薄涂 / 光泽 / 低饱和各不同），分辨率步数以渠道模板为准；"
+     "**暖调 `moss-warm`**（光润皮肤 + 光影 sky02 + painterly 三槽：软高光不油、布料有明暗层次、"
+     "暖窗光溢到皮肤和白布料上，适合安静室内、白棉布衣服、侧窗光一类题材）；"
+     "`anima-guangrun` = 「anima光润」。"
+     "`moss-sweep` 是内部 20 槽扫描台，**别当画风推荐给对方**。"),
     (("write_file",),
      "- 想创建新 Skill？用 write_file 写入 skill.md / workflow.json"),
     (("-",),
