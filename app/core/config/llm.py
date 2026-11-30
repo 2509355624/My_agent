@@ -68,18 +68,16 @@ MIMO_MODEL = os.getenv("MIMO_MODEL", "mimo-v2.6-flash")
 #   → 第三；欠费的火山三项留着垫底等充值（_DEAD 拉黑期内自动跳过）。
 #
 # 2026-11-25：链头改成 HF 中转（cx_a1b2c3d4）——用户拍板「优先中转站，官方当保底」。
-#   中转站不走付费余额，官方 key 只在中转站真的挂掉时才轮到。模型名必须带
-#   `-1017` 后缀：中转站上 `deepseek-v4.1-flash` 这个名字不存在，会 404，
-#   当日白打了 90 次官方（见 .env 同名注释）。
+#   中转站不走付费余额，官方 key 只在中转站真的挂掉时才轮到。
+#   2026-11-29 反转：中转站换版，`-1017` 路由已下线（404 model_not_found），
+#   改回标准名 `deepseek-v4.1-flash`（当日实测 2.4 秒返回，可用）。
+# 2026-11-30 用户拍板：链只留中转站 + DeepSeek 官方。mimo 与全部火山条目删掉
+# ——火山账号 2105871505 达用量上限、模型被「安全体验模式」整体暂停（四项全 429），
+# mimo 402 欠费，留着只会让每轮白撞 5 次重试、把单群一轮拖到 30 秒以上。
 LLM_FALLBACK_CHAIN = os.getenv(
     "LLM_FALLBACK_CHAIN",
-    "cx_a1b2c3d4:deepseek-v4.1-flash-1017,"
-    "deepseek:deepseek-flash,"
-    "mimo:mimo-v2.6-flash,"
-    "volc:glm-5-2-260617,"
-    "volc:deepseek-v4-flash-ga-260731,"
-    "volc:deepseek-v4-pro-ga-260813,"
-    "volc:doubao-seed-2-1-turbo-260628")
+    "cx_a1b2c3d4:deepseek-v4.1-flash,"
+    "deepseek:deepseek-flash")
 
 # 单次尝试的超时。流式下这是「两块数据之间的最大间隔」而不是总时长——
 # 60 秒一个字节都没回就认为卡死，换下一个候选。原先默认 600 秒等于不切。

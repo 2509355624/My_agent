@@ -157,5 +157,23 @@ class GalleryGuideTest(unittest.TestCase):
         self.assertIn('pm.appendChild(moreLabel("隐私（进墙要密码）"))', tools)
 
 
+    def test_first_screen_fallback_is_small_and_waits_for_the_cacheable_path(self):
+        """首屏兜底不能再把整屏 618KB 传一遍（2026-11-28）。
+
+        单张 `/img` 带一年 immutable，是「第二次进来快」的全部依据；批量
+        `/thumbs` 是 base64，走家用上行。原来 0.9 秒就把整屏 24 张转成批量，
+        隧道上 0.9 秒等不到几张，等于每次进页面都「直链 + 批量」双份消耗。
+        这里钉住：等 2.5 秒、只补视口内最多 8 张。
+        """
+        html = _html()
+        self.assertIn("var PIC_FALLBACK = 8;", html)
+        fn = html[html.index("function fillPics("):]
+        fn = fn[:fn.index("// ── 列表")]
+        self.assertIn("}, 2500);", fn)
+        self.assertNotIn("}, 900);", fn)
+        self.assertIn("inView.slice(0, PIC_FALLBACK)", fn)
+        self.assertIn("removeAttribute(\"src\")", fn)
+
+
 if __name__ == "__main__":
     unittest.main()

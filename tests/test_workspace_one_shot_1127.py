@@ -137,6 +137,28 @@ class WebImagesTest(unittest.TestCase):
         self.assertEqual(got, ["data:image/webp;base64,CC"])
         self.assertTrue(seen["full"], "登录用户要按工作台可见性读，否则读不到隐藏图")
 
+    def test_guest_quote_is_not_blocked_either(self):
+        """访客点得到「做同款」就引用得到（2026-11-27 用户最终拍板）。
+
+        可见性只在画廊列表判一次：访客看不到隐藏 / 下架，正常路径根本点不到
+        那些图；能点到、能点「做同款」，就说明这一条引用是有权的。生图入口
+        再判一次访客 / 登录，只会把列表里明明看得见的图在提交时挡回去。
+        猜 item id 这个极端场景用户明确说不管。
+        """
+        from app.features.image import routes as R
+        seen = {}
+
+        def fake(iid, qq, full=None):
+            seen["full"] = full
+            seen["qq"] = qq
+            return "data:image/webp;base64,DD"
+
+        with mock.patch(
+                "app.features.gallery.routes._read_image_data", side_effect=fake):
+            got = R._web_images([42], "")
+        self.assertEqual(got, ["data:image/webp;base64,DD"])
+        self.assertIs(seen["full"], True, "引用入口不该再判访客 / 登录")
+
 
 class LostImageTest(unittest.TestCase):
     """带了参考图却一张都没读出来：必须说出来，不许静默按纯文字画。"""

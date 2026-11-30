@@ -22,6 +22,8 @@
     /* 默认是 idle 态（一行字、不占位），真挂了图 / 格子之后由调用方
        `fill()` 变回真卡片。见 chat.js 的 shell() 注释。 */
     node.className = "card is-idle" + (cls ? " " + cls : "");
+    /* 记录号（2026-11-30）：删单条时按它找节点，跟 chat.js newCard 一致。 */
+    if (m.id) node.dataset.rec = String(m.id);
     var body = document.createElement("div");
     body.className = "card-body";
     var line = document.createElement("div");
@@ -166,6 +168,8 @@
         var userNode = global.WSChat.paintUser(m.t, m.refs || []);
         userNode._wsUserText = m.t;
         userNode._wsUserId = m.id || "";
+        /* 记录号打回 DOM（2026-11-30）：删除时按它把气泡一起摘掉。 */
+        if (m.id) userNode.dataset.rec = String(m.id);
         if (!userNodesByText[m.t]) userNodesByText[m.t] = [];
         userNodesByText[m.t].push(userNode);
       } else if (m.k === "note") {
@@ -338,6 +342,11 @@
           /* 不再设本地计时起点（2026-11-27）：状态只认服务端，和跑图台同构。
              以前拿提交时间当 since，一张早画完的图隔 8 分钟重进会被前端
              判成「排队卡住」，可服务端早就说 done 了。 */
+          /* 没有任务号就别往 pending 里塞空键（2026-11-29）：`pending[""]`
+             在 tick 里必然查不到任务，GHOST_MS（15 秒）一到就判「服务重启过，
+             这张没了」并删键；它是最后一个键时 `stopPoll()` 当场收工，别的
+             还在跑的卡跟着一起失联（22:35:15→22:35:30 那次就是这么停的）。 */
+          if (!a.rec.job) return;
           global.WSChat.pending[a.rec.job] = a.card;
           global.WSChat.armStop(a.card);
           return;
@@ -512,6 +521,18 @@
      各写一份，早晚一处改了一处没改（「图画好了、卡片还在转圈」就是这么来的）。 */
   function attach(card, rec, job) {
     if (!card || !rec || !job || !job.id) return false;
+    /* 一张卡只认一个任务号（2026-11-29）：`continueSubmit` / `restart` 是在
+       **同一张卡**上再 fire 一次的，旧键 `pending[旧号] = card` 不删的话，
+       旧任务出图那一刻 `forget(card)` 会把新号的键一起摘掉——新任务从此无人
+       轮询，卡片永远停在「正在跑」（22:33:30 / 22:33:46 两次 ask 实测）。 */
+    if (card.job && card.job !== job.id) {
+      if (global.WSGenFlow && global.WSGenFlow.forget) {
+        global.WSGenFlow.forget(card);
+      } else {
+        delete global.WSChat.pending[card.job];
+        card.job = "";
+      }
+    }
     card.job = job.id;
     rec.job = job.id;
     rec.err = false;

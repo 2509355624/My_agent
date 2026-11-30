@@ -55,6 +55,10 @@ class ServiceSpec:
     stop_timeout: float = 15.0
     ensure_qq: bool = False
     autostart: bool = True
+    # 自动启动时额外延迟多少秒再拉起（2026-11-29 加）。0 = 跟其他服务一起起。
+    # 目前只有看门狗用它（180 秒）：它一起来就探活，撞上「服务还在启动中」
+    # 会判成 dead 并触发一次重启三项服务（见 watchdog 模块开头的说明）。
+    start_delay: float = 0.0
     env: dict[str, str] = field(default_factory=dict)
 
 
@@ -174,7 +178,7 @@ def _comfyui_spec() -> ServiceSpec:
     return ServiceSpec(
         id="comfyui",
         name="ComfyUI",
-        group="可选",
+        group="核心",
         command=cmd,
         order=9,
         cwd=cwd,
@@ -182,7 +186,12 @@ def _comfyui_spec() -> ServiceSpec:
         start_timeout=120,
         stop_timeout=30,
         env=env,
-        autostart=False,  # 吃显存，按需手动开
+        # 2026-11-29 用户拍板改成自启（原 `autostart=False`，注释是「吃显存，
+        # 按需手动开」）：出图是核心业务，断电/异常重启后没人点它等于整个站不能
+        # 出图；而且看门狗只有「见过 8188 在线」之后才会救它（`comfy_seen`
+        # 闩），不自启就永远轮不到看门狗接手。它排在 order=9，前面 1~8 起完
+        # 才轮到它，`start_timeout=120` 够冷启动读模型。
+        autostart=True,
     )
 
 
@@ -196,7 +205,15 @@ def _optional_specs() -> list[ServiceSpec]:
             order=8,
             cwd=str(ROOT),
             start_timeout=12,
-            autostart=False,  # 会重启三项服务，先手动开，避免和控制台启动抢跑
+            # 2026-11-29 用户拍板改成自启（原来的 `autostart=False` 是怕「和控制台
+            # 启动抢跑」）。担心的是真问题：看门狗一起来就探 SnowLuma / ComfyUI，
+            # 撞上服务还在启动中会判 dead、再触发一次重启三项服务。所以用
+            # `start_delay=180` 把它挪到「其余八张都起完」之后，而不是取消自启。
+            # 另有一条登录触发的兜底计划任务（MyAgent看门狗，登录后 4 分钟），
+            # 它会先拿到 state/watchdog.lock；控制台这边再起时进程会自己退出，
+            # 不会出现两个实例。
+            autostart=True,
+            start_delay=180,
         ),
         _comfyui_spec(),
     ]

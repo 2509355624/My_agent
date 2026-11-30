@@ -173,6 +173,17 @@ def _secure(resp):
         "form-action 'self'")
     if request.headers.get("X-Forwarded-Proto") == "https":
         resp.headers["Strict-Transport-Security"] = "max-age=15552000"
+    # 画廊这批（图片 / 批量缩略图 / 列表）的缓存口径由 5174 定，这里**不能覆盖**。
+    # 踩过的坑（2026-11-28 补）：`/api/gal/thumbs` 的 Content-Type 是
+    # application/json，原来一路落到下面的 else 被改成 `no-store`——617KB 的
+    # 批量缩略图在 5175 这一层就等于永远不可缓存，第 1 层的长缓存白做，
+    # 而群友、QQ、朋友域名全走这条。第 4 层的 `public` 同理：不在这里让路，
+    # 永远会被下面的 `private` 摁回去，Cloudflare 边缘一张都存不下。
+    # 只在上游**确实给了** Cache-Control 时让路：401/502 这类 5175 自己拼的
+    # 响应没有这个头，照样落到 no-store（共享设备退出后不该还能翻到东西）。
+    if (request.path or "").startswith("/api/gal/") and \
+            resp.headers.get("Cache-Control"):
+        return resp
     # 图片缓存一年：item id 是一次性的（重传换新 id），同一个 URL 的字节不变，
     # 所以可以 immutable，翻回上一页、第二天再打开都不用重传。原先 10 分钟
     # 等于「每次进来都从头拉一遍」，几十张缩略图全走家用上行，慢得有道理。
@@ -269,7 +280,11 @@ def _gate():
                           "/char_intros.json", "/outfit", "/outfit.html",
                           "/runbench", "/runbench.html",
                           "/workspace",
-                          "/showcase", "/showcase.html")
+                          "/showcase", "/showcase.html",
+                          # 画廊那侧的登录页（2026-11-28）：漫画台未登录跳这里。
+                          # 必须豁免，否则从 `/play` 进来的访客一点「漫画台」就
+                          # 被页面锁弹回游客页，登录这条路是死的。
+                          "/login")
             # 新界面的样式和脚本也在 /workspace/ 下，不能一起挡回 /play，
             # 否则 index.html 发出去但 css/js 全被重定向成 HTML。
             # `_ws_page` 同时覆盖 `/workspace` 与 `/workspace/<任意子路径>`。
@@ -680,6 +695,25 @@ def workspace_asset(sub):
     return send_from_directory(WORKSPACE_DIR, sub)
 
 
+@app.route("/login")
+def login_page():
+    """画廊那一侧的登录页（2026-11-28 用户纠正）。
+
+    漫画台 / 画廊 / 角色扮演都属于画廊那一边，未登录要去的是这页；`/workspace/login`
+    是**工作台**的登录页，登进去进不到画廊这套页面，混在一起只会让人走错门。
+
+    为什么单开一个地址、不直接指根路径 `/`：根路径未登录时确实也发 `friend.html`
+    （它就是登录页 + 画廊两态同一个文件），但它一直挂在 `/play` 的页面锁上
+    （见 `_gate`，2026-11-06 的独立页隔离）——从 `/play` 进来的访客会被弹回游客页，
+    登录这一跳就成了死路。这里开一个明确地址，在 `_gate` 的豁免名单里放行。
+
+    已登录的人不必再看登录页，直接回画廊。
+    """
+    if _logged_in():
+        return redirect("/")
+    return send_from_directory(WEB_DIR, "friend.html")
+
+
 @app.route("/gallery")
 @app.route("/gallery.html")
 def gallery_page():
@@ -892,7 +926,19 @@ def _forward(prefix, sub, allow_guest=False, force_guest=False,
             r = sess.get(url, params=params, headers=headers,
                          timeout=(10, 600), stream=streaming)
         elif request.method == "DELETE":
-            r = sess.delete(url, params=params, headers=headers, timeout=60)
+            # 删单条聊天记录（2026-11-30）：DELETE 原来不带 body，`{"ids": [...]}`
+            # 走到这里就被吃掉了，5174 只能看到「没带 ids」→ 按整档清空处理。
+            # 有 JSON 就原样转过去（和 PATCH 一样补上 qq）。
+            body = request.get_json(silent=True)
+            if isinstance(body, dict):
+                if qq:
+                    body["qq"] = qq
+                else:
+                    body.pop("qq", None)
+                r = sess.delete(url, params=params, headers=headers,
+                                json=body, timeout=60)
+            else:
+                r = sess.delete(url, params=params, headers=headers, timeout=60)
         elif request.method == "PATCH":
             # 就地改一条记录（2026-11-26）。原来只有下面那一支 else（POST），
             # PATCH 被当成「追加」送过去，而追加接口要 `msgs` 数组，于是每次都
@@ -1226,7 +1272,17 @@ def comic_page():
     它除了 `/api/comic/*` 还要 `/api/providers`、`/api/models` 拉模型下拉，
     这两条 5175 原来没反代（见下面两条只读代理）。页面本身不需要也不能传
     qq：`_forward` 会把登录 Cookie 解出的 QQ 写死塞进请求。
+
+    登录拦截（2026-11-28）：漫画台是创作台、不是画廊那种只读墙，未登录
+    （含访客）不发页面壳，先去登录。**落点是 `/login` —— 画廊那一侧的登录页**
+    （2026-11-28 用户纠正）：漫画台、画廊、角色扮演都归画廊那一边，
+    `/workspace/login` 是工作台的登录页，送去那儿等于走错门，登进来也进不到
+    这套页面。后端 `/api/comic/*` 未登录本就回 401，这里在页面入口再挡一道，
+    避免壳先打开、接口再静默空列表。5174 本机直连的站主版 `/comic` 走
+    pages.py，不经过这里，不受影响。
     """
+    if not _logged_in():
+        return redirect("/login")
     return send_from_directory(WEB_DIR, "comic_studio_friend.html")
 
 

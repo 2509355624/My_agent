@@ -48,15 +48,20 @@
 
     if (!text || !H.submit) { card.redrawing = false; return; }
 
-    if (card.userNode) H.clearFail(card.userNode);
+    /* 「已提交重画，正在排队…」那行**先留着**（2026-11-28）：它是刚才那下
+       点击的反馈，点完立刻撤掉等于什么都没发生。新卡出图 / 失败时由
+       gen_flow 按 `fromCard` 把它收掉（见 gen_flow 的 showImage / fail）。 */
     /* 旧记录从存档里摘掉：新卡自己的状态要独立落盘，不然刷新后同一张图
        会出现两条（一条旧状态、一条新状态）。旧卡节点留在页面上不动。 */
     if (done && H.discard && card.rec) H.discard(card.rec);
     card.redrawing = false;
     /* 气泡不重画（传 null）：新卡占一条新的用户消息挂在最底部，跟新发一条
        完全一样——用户不会以为它还在上面那格旧的里面。 */
-    H.submit(text, skill, done ? [] : refs, done ? true : described,
-             null, false, done);
+    var fresh = H.submit(text, skill, done ? [] : refs, done ? true : described,
+                         null, false, done);
+    /* 让新卡记住自己是从哪张重画出来的：出图那一刻才能把旧提示收掉。 */
+    if (fresh && fresh !== card) fresh.fromCard = card;
+    return fresh;
   }
 
   /* 没排上队（限流）那张：整张撤掉，连用户气泡一起，提示由调用方闪一次。 */

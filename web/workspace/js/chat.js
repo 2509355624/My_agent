@@ -149,6 +149,8 @@
     var node = paintUser(text, refs);
     node._wsUserId = newId("u");
     node._wsUserText = text;
+    /* 记录号（2026-11-30）：删除时按它认节点，重放的路径见 archive.js。 */
+    node.dataset.rec = node._wsUserId;
     userNodes.push(node);
     log({ k: "user", id: node._wsUserId, t: text, refs: briefRefs(refs) });
     return node;
@@ -174,7 +176,8 @@
   function buildActs(card, retryLabel) {
     return global.WSCard.buildActs(card, retryLabel, {
       again: function (c) { redraw(c); },
-      quote: function (c) { global.WSRef.quote(c); }   // 2026-11-27 取代下载
+      quote: function (c) { global.WSRef.quote(c); },   // 2026-11-27 取代下载
+      del: function (c) { if (global.WSDelete) global.WSDelete.turn(c); }
     });
   }
 
@@ -182,6 +185,8 @@
   function newCard(prompt, skill, rec) {
     var c = shell();
     c.say("排队中…");
+    /* 记录号打在壳上（2026-11-30）：删除时按它找节点。 */
+    c.node.dataset.rec = (rec && rec.id) || "";
     var user = null;
     return { node: c.node, body: c.body, line: c.line, ph: null,
              note: c.note, stop: c.stop, acts: c.acts, fill: c.fill,
@@ -303,9 +308,18 @@
        `ref.js` 在挂上/撤掉参考图后会回来调一次（导出见文件尾）。 */
     var has = el.say.value.trim()
       || (global.WSRef && global.WSRef.list().length);
-    var off = !has || el.say.disabled;
+    /* 访客额度用完（2026-11-28）：两个发送键收成灰的，title 写明为什么。原先
+       只看「有没有字」，5 张用完按钮照样亮着，点了才被服务端退回一行小字。 */
+    var visaOut = !!(global.WSVisitor && global.WSVisitor.out
+                     && global.WSVisitor.out());
+    var off = !has || el.say.disabled || visaOut;
     el.send.disabled = off;
     if (el.direct) el.direct.disabled = off;
+    var why = visaOut ? "访客每天 5 张，今天已经用完了，明天再来" : "";
+    el.send.title = why || "交给大大怪改写提示词后出图";
+    if (el.direct) {
+      el.direct.title = why || "直达生图：原样提示词跑一张，不经过 AI";
+    }
   }
 
   /* 在子页里发完话要退回聊天页（2026-11-24 用户：「我在 AI 创作界面，上传
@@ -334,12 +348,27 @@
   function send() {
     // 引用图还在上传就别发：refs 里还没它，发出去会静默变成纯文生图（2026-11-27）
     if (global.WSRef.busy && global.WSRef.busy()) { sysNote("引用图还在准备，稍等一秒"); return; }
+    /* 访客额度用完了（2026-11-28）：按钮已经灰着，这里兜回车和脚本调用。 */
+    if (global.WSVisitor && global.WSVisitor.block && global.WSVisitor.block()) return;
     var refs = global.WSRef.list();
     var text = el.say.value.trim();
     /* 只挂了图、没写字也能发（2026-11-27）：拍/选一张就是「想画它」，
        补一句默认需求，别让用户对着空输入框点不了发送。 */
     if (!text && !refs.length) return;
     if (!text) text = "照着这张画";
+    /* 同一句话（同一批参考图）刚发过就别再发一次（2026-11-29）：一次点击
+       如果被触发两遍（回车 + 按钮、移动端点两下、页面重放），以前会真的建
+       两个任务、出两张图，用户看到的就是「一张卡变两张」。30 秒内同指纹只
+       放行一次；想再来一张，改个字或者等半分钟。 */
+    var fp = S.skill + "|" + text + "|" +
+             refs.map(function (r) { return r.id; }).join(",");
+    var now = Date.now();
+    if (send.fp === fp && (now - (send.fpAt || 0)) < 30000) {
+      sysNote("这一句刚发过，正在排队，别急");
+      return;
+    }
+    send.fp = fp;
+    send.fpAt = now;
     var user = addUser(text, refs);
     el.say.value = "";
     grow();
@@ -369,6 +398,8 @@
 
   function sendDirect() {
     if (global.WSRef.busy && global.WSRef.busy()) { sysNote("引用图还在准备，稍等一秒"); return; }
+    /* 访客额度用完（2026-11-28）：直达也占额度，先拦在铺气泡之前。 */
+    if (global.WSVisitor && global.WSVisitor.block && global.WSVisitor.block()) return;
     var refs = global.WSRef.list();
     var text = el.say.value.trim();
     if (!text && !refs.length) return;
@@ -470,6 +501,8 @@
     bindRedraw();
 
     global.addEventListener("resize", fitWhenSized);
+    /* 访客额度变了（/me 回来、又画完一张）就重算发送键：归零该是灰的。 */
+    global.addEventListener("ws:quota", syncSend);
 
     el.send.addEventListener("click", send);
     /* 直达：原样跑一张，不经过 AI。和「AI 发送」分开，别在输入框回车时

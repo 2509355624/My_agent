@@ -59,13 +59,20 @@ class TestOldRoutesServeOriginal(unittest.TestCase):
         self.assertNotIn('redirect("/workspace/"', body,
                          "/gen 不该再跳新界面")
 
-    def test_5175_old_links_redirect_to_workspace(self):
-        """群友页那边反过来：旧地址只当跳板，落地是新界面。"""
+    def test_5175_old_links_serve_their_own_pages(self):
+        """11/25 指向纠正后：/gallery 发作品墙、/comic 发群友版漫画台，都不再跳工作台。
+
+        漫画台的登录门由 TestFriendGateway 侧的运行态测试覆盖，这里只守静态
+        指向：两个视图各自发对应 html，函数体不再 302 到 /workspace/。
+        """
         src = _read("friend_app.py")
-        for fn in ("gallery_page", "comic_page"):
+        want = {"gallery_page": "gallery.html",
+                "comic_page": "comic_studio_friend.html"}
+        for fn, html in want.items():
             with self.subTest(fn=fn):
                 body = _func_body(src, fn)
-                self.assertIn('return redirect("/workspace/")', body)
+                self.assertIn('send_from_directory(WEB_DIR, "%s")' % html, body)
+                self.assertNotIn('redirect("/workspace/"', body)
 
 
 class TestWorkspaceRoute(unittest.TestCase):

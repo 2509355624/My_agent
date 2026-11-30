@@ -115,6 +115,17 @@ class SoloGatewayTest(unittest.TestCase):
         self.assertEqual(r.headers["Location"], "/gallery.html")
         r.close()
 
+    def test_login_page_usable_under_solo_lock(self):
+        """`/login` 是画廊那侧的登录页，必须能在 `/play` 的页面锁下打开。
+
+        不豁免的话：从 `/play` 进来的访客点「漫画台」→ 302 `/login` → 又被
+        锁弹回 `/play`，登录这条路是死的（2026-11-28）。
+        """
+        r = self._solo("/login")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn(b'id="login"', r.data)
+        r.close()
+
     def test_qq_comic_link_unlocks_solo_and_clears_marker(self):
         """QQ /漫画台 发来的 /comic?from=qq 同样要解开 /play 页面锁（2026-11-11）。
 
@@ -126,8 +137,11 @@ class SoloGatewayTest(unittest.TestCase):
         self.assertEqual(r.status_code, 302)
         self.assertEqual(r.headers["Location"], "/comic")
         r.close()
+        # 标记清掉后 solo 锁不再挡路；漫画台是创作台、必须登录，第二趟未登录
+        # 由登录门送到**画廊那侧**的登录页 `/login`，不是工作台登录页。
         r2 = self.client.get("/comic")
-        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(r2.status_code, 302)
+        self.assertEqual(r2.headers["Location"], "/login")
         r2.close()
 
     def test_qq_unlock_only_applies_to_gallery(self):

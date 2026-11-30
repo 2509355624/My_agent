@@ -193,15 +193,31 @@ def create_app(manager: ServiceManager, token: str | None = None,
     return app
 
 
+def _autostart_one(manager: ServiceManager, sid: str):
+    try:
+        manager.start(sid)
+    except Exception as e:                                # noqa: BLE001
+        log.warning("autostart %s failed: %s", sid, e)
+
+
 def _autostart(manager: ServiceManager):
-    """只拉起标了 autostart 的服务；看门狗/ComfyUI 保持手动。"""
+    """拉起所有标了 autostart 的服务（2026-11-29 起含看门狗和 ComfyUI）。
+
+    `start_delay > 0` 的服务不在这里当场起，而是挂一个定时器延后：
+    看门狗要等其余服务都就绪（它一起来就探活，撞上「启动中」会误判 dead
+    并触发重启）。延迟的那几条不占下面的 1.2 秒间隔，互不影响。
+    """
     for spec in sorted(manager.specs.values(), key=lambda s: s.order):
         if not spec.autostart:
             continue
-        try:
-            manager.start(spec.id)
-        except Exception as e:                            # noqa: BLE001
-            log.warning("autostart %s failed: %s", spec.id, e)
+        delay = float(getattr(spec, "start_delay", 0) or 0)
+        if delay > 0:
+            timer = threading.Timer(delay, _autostart_one, args=(manager, spec.id))
+            timer.daemon = True
+            timer.start()
+            log.info("autostart %s 延后 %.0f 秒", spec.id, delay)
+            continue
+        _autostart_one(manager, spec.id)
         time.sleep(1.2)
 
 

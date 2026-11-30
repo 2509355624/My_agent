@@ -378,7 +378,15 @@ def api_archive_patch():
 
 @bp.route("/archive", methods=["DELETE"])
 def api_archive_clear():
-    """清空这一档（用户在「我的」里点「清空聊天记录」时用）。
+    """DELETE 这一档。两种用法：
+
+    · **带 `{"ids": [...]}`（或 `{"id": "..."}`）→ 只删这几条**（2026-11-30
+      用户要的「单条删除」）。前端删一轮 = 那张 `img` 记录 + 它的 `userId` 指着
+      的那条 `user` 记录，所以这里按 id 批量剔。
+    · **不带 body → 整档清空**（原来「清空聊天记录」那条路，留在「我的」里）。
+
+    **只删聊天记录，不碰磁盘上的图**：`output/` 和画廊里的文件一个都不动，
+    用户删了记录还能在图库里把那张图捡回来（用户拍板）。
 
     **只删自己的**：qq 由网关注入，改参数也删不到别人。退出登录**不会**
     走这里——退出只是换人，记录还得留着给他换台设备登录时看。
@@ -386,6 +394,37 @@ def api_archive_clear():
     owner = _owner()
     if not owner:
         return jsonify({"ok": False, "error": "没登录"}), 401
+
+    body = request.get_json(silent=True) or {}
+    ids: list = []
+    if isinstance(body, dict):
+        raw = body.get("ids")
+        if isinstance(raw, (list, tuple)):
+            ids = [str(x).strip() for x in raw if str(x or "").strip()]
+        one = str(body.get("id") or "").strip()
+        if one:
+            ids.append(one)
+
+    if ids:
+        want = set(ids)
+        with _LOCK:
+            if not os.path.isfile(_file(owner)):
+                return jsonify({"ok": True, "n": 0})
+            msgs = _load(owner)
+            keep, gone = [], 0
+            for m in msgs:
+                if isinstance(m, dict) and _rec_id(m) in want:
+                    gone += 1
+                    continue
+                keep.append(m)
+            if gone:
+                try:
+                    _save(owner, keep)
+                except OSError:
+                    log.warning("聊天存档删单条失败 owner=%s", owner, exc_info=True)
+                    return jsonify({"ok": False, "error": "存不下"}), 500
+        return jsonify({"ok": True, "n": gone})
+
     with _LOCK:
         try:
             if os.path.isfile(_file(owner)):

@@ -653,18 +653,23 @@ class TestFriendGateway(_TempMixin, unittest.TestCase):
         self.c = friend_app.app.test_client()
 
     def test_漫画页必须登录(self):
-        """5175 的 /comic 现在只是跳板：无论登没登录，302 到新界面。
+        """5175 的 /comic 是群友版创作台：未登录去**画廊那侧**的登录页，登录后才发页面壳。
 
-        新界面自己管登录（`/workspace/` 未登录发登录页），所以「必须登录」
-        这条闸从网关视图挪到了 `/workspace/` 那侧，见
-        `test_workspace_qq_links.FriendAppRedirectsToWorkspaceTest`。
+        2026-11-28 口径：漫画台属于画廊那一边，登录落点是 `/login`（画廊那侧
+        的登录页），不是 `/workspace/login`——那是工作台的登录页，登进去也到
+        不了画廊那套页面。后端 `/api/comic/*` 未登录本就回 401。5174 本机直连
+        的站主版 `/comic` 走 pages.py，不经过这里。
         """
-        for logged in (False, True):
-            with self.subTest(logged=logged):
-                with mock.patch.object(self.gw, "_logged_in", return_value=logged):
-                    r = self.c.get("/comic")
-                self.assertEqual(r.status_code, 302)
-                self.assertEqual(r.headers["Location"], "/workspace/")
+        # 未登录：302 到画廊那侧的登录页
+        with mock.patch.object(self.gw, "_logged_in", return_value=False):
+            r = self.c.get("/comic")
+        self.assertEqual(r.status_code, 302)
+        self.assertEqual(r.headers["Location"], "/login")
+        # 登录后：200 发群友版页面壳
+        with mock.patch.object(self.gw, "_logged_in", return_value=True):
+            r = self.c.get("/comic")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("群友版", r.get_data(as_text=True))
 
     def test_接口未登录401登录后注入qq(self):
         r = self.c.get("/api/comic/friend_config")

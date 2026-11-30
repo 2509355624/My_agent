@@ -961,6 +961,20 @@ def api_ask():
            # 访客 qq 是空串，`_sync_to_qq` 会直接跳过——这里不另判一遍。
            "qq_sync": bool(data.get("qq_sync")),
            "qq": qq}
+    # 同一条记录重复打进来就别再花一次转译（2026-11-29）：这条记录对应的任务
+    # 还在排队 / 在画，说明前端那一下其实已经收到了，第二次请求直接回同一个
+    # 任务号。放在 `decide` 之前——省的不只是任务，还有那 10~100 秒的模型等待。
+    _rec0 = ctx["rec"]
+    if _rec0:
+        _own0 = _owner_key()
+        with _JOBS_LOCK:
+            for _j0 in _JOBS.values():
+                if (_j0.get("rec") == _rec0 and _j0.get("owner") == _own0
+                        and _j0["state"] in ("queued", "running")):
+                    log.info("跑图台 ask 去重：记录 %s 已挂着 %s，直接回同一个",
+                             _rec0, _j0["id"])
+                    return jsonify({"ok": True, "job": _public(_j0),
+                                    "dedup": True})
     hist = _web_history(who)
     # ⚠️ `bind_context` 是**赋值 + 返回 None**，不是上下文管理器（它把当前
     # 会话写进线程本地，靠 finally 里的 `clear_context` 收尾）。按 QQ 那边
@@ -988,7 +1002,7 @@ def api_ask():
     _web_history_push(who, text, "", job.get("prompt") or text,
                       job.get("skill") or "")
     job["visitor"] = bool(gid)
-    if gid:
+    if gid and not job.get("_dedup_hit"):
         ok, left = _visitor.consume(gid)
         if not ok:
             # 极窄的竞态（同一秒内开了两个标签页）：图已经排上了，不撤——
@@ -1663,9 +1677,10 @@ def api_submit():
     if job is None:
         return jsonify({"ok": False, "busy": True, "error": busy}), 429
     out = _public(job)
-    if gid:
+    if gid and not job.get("_dedup_hit"):
         # 排上了才扣（跟 ask / batch 一致）；`consume` 失败只可能是同一秒
         # 另一路把最后一张抢走了，图已经建好，不撤，照实回剩余数。
+        # 去重命中的是**同一张已经扣过额度**的任务，这里不能再扣一次。
         _visitor.consume(gid)
         out["visitor"] = True
         out["visitor_left"] = _visitor.remaining(gid)
@@ -1697,6 +1712,22 @@ def _enqueue_job(spec, owner, user_text="", lowres_on=False, src="workspace"):
     limit, _peak_label, _window = image_jobs.inflight_limit()
     skill = spec["skill"]
     src = "genpad" if str(src or "") == "genpad" else "workspace"
+    # 同一条记录重复打进来就回同一个任务（2026-11-29）：前端在「提交」那一段
+    # 拿不到回执时会再发一次，两次都真的建了任务，用户看到一张卡变成两张图
+    # （实测 22:33:30 / 22:33:46 两次 ask 相隔 16 秒，各建了一个 GP-）。
+    # `rec` 是前端记录的 id，同一个 rec 还活着就说明这张已经在排队/在画，
+    # 直接把它回给第二次请求，不再新建。真失败后重排（状态已 done/error）
+    # 不受影响——那时候没有活任务，照旧建新的。
+    _rec_dd = str(spec.get("rec") or "").strip()
+    if _rec_dd:
+        with _JOBS_LOCK:
+            for _j in _JOBS.values():
+                if (_j.get("rec") == _rec_dd and _j.get("owner") == owner
+                        and _j["state"] in ("queued", "running")):
+                    log.info("跑图台去重：记录 %s 已有在跑的任务 %s，不再新建",
+                             _rec_dd, _j["id"])
+                    _j["_dedup_hit"] = True     # 调用方据此不再重复扣访客额度
+                    return _j, None
     with _JOBS_LOCK:
         # 本台独立 worker 线程与公共 NAI 队列分别计数，避免重复计同一任务。
         active = sum(1 for j in _JOBS.values()

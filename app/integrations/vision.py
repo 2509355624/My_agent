@@ -34,10 +34,10 @@ import requests
 # 见 requests/adapters.py 的 HTTPAdapter.send）。
 from urllib3.util import Timeout as _UrllibTimeout
 
-from app.config import (OLLAMA_VISION_KEEP_ALIVE, OLLAMA_VISION_NUM_GPU,
-                        OLLAMA_BASE_URL, PROVIDERS, QQ_AGENT_ID,
-                        VISION_MAX_EDGE, VISION_MODEL, VISION_PROVIDER,
-                        VISION_TIMEOUT)
+from app.config import (COMFYUI_OUTPUT_DIR, OLLAMA_VISION_KEEP_ALIVE,
+                        OLLAMA_VISION_NUM_GPU, OLLAMA_BASE_URL, PROVIDERS,
+                        QQ_AGENT_ID, VISION_MAX_EDGE, VISION_MODEL,
+                        VISION_PROVIDER, VISION_TIMEOUT)
 
 log = logging.getLogger("vision")
 
@@ -56,12 +56,13 @@ log = logging.getLogger("vision")
 # 换成 deepseek 官方，链里只剩一家等于没有兜底——deepseek 那边一欠费/限流，
 # 群友引用图就整条读不出来。
 #
-# 2026-11-25 把 HF 中转（cx_a1b2c3d4）加回、排在官方之前：用户拍板「优先中转站，
-# 然后才是官方」。11-15 判它纯文本的依据已过期——当日实测 `deepseek-v4.1-flash-1017`
-# 读 320×200 蓝底黄圆测试图，准确回「蓝色长方形背景，中间一个黄色圆形」。
-# 这里写「provider:model」两条，是因为 _chain_candidates 对纯 provider 名传空
-# model，会回落到**该家中转站的默认模型 grok-4.5**——那不是识图模型，试了必错。
-VISION_FALLBACK_CHAIN = ("cx_a1b2c3d4:deepseek-v4.1-flash-1017", "deepseek", "mimo")
+# 2026-11-30 推翻 11-25 的判断：中转站的 `deepseek-v4.1-flash` **确实读不了图**。
+# 11-25 那次「准确回蓝底黄圆」是模型睁眼说瞎话（本轮复核同一张图它答「绿色的
+# 圆形」）；本轮用 640×480 JPEG 再测，它直接把 base64 当文本吞，请求 60 秒
+# 读超时挂死——正是文件顶部记的「纯文本模型收到图不报错而是挂死」那个坑。
+# 所以中转站的 deepseek 从链里撤掉，换成它家**真能读图**的 `hy4flash`（实测
+# 4.8 秒答对蓝底黄圆）。主选走官方 deepseek（2026-11-30 用户拍板，实测 1.2 秒）。
+VISION_FALLBACK_CHAIN = ("cx_a1b2c3d4:hy4flash", "deepseek")
 
 
 # ─── 「上游拒答 / 报错被当成识图结果」的判据（2026-10-07）──────────────
@@ -492,13 +493,27 @@ def _local_image_path(url):
         path = path[1:]
     if not path:
         return None
-    try:
-        root = os.path.abspath(_out_dir())
-        if os.path.commonpath([root, os.path.abspath(path)]) != root:
-            return None
-    except (OSError, ValueError):        # 跨盘符 commonpath 会抛 ValueError
-        return None
-    return path
+    # 2026-11-30：白名单加第二个根 —— ComfyUI 的 output 目录。
+    # 机器人在 QQ 里发的**自己生成的图**，消息段是
+    # `file:///D:/AI/ComfyUI-nightly/output/web/生图页/<渠道>/xxx.png`，直接指向
+    # 产物目录，并不经过 %TEMP%\wb_qq_img（`image_segment` 发的是原路径，只有
+    # 注释里那版设计才先拷临时目录）。只认临时目录时，用户引用这张图说「反推」
+    # 会被白名单拦掉 → fetch_image 落到 requests → `No connection adapters were
+    # found for 'file:///'` → 识图模型根本没拿到图，只能拿引用里的文字瞎猜
+    # （2026-11-30 12:27 日志实测，整轮 59 秒）。所以把 COMFYUI_OUTPUT_DIR 也
+    # 放进来；仍然只认这两个自家产物目录，QQ 段传来的任意本机路径照旧拒绝。
+    abs_path = os.path.abspath(path)
+    roots = [os.path.abspath(_out_dir())]
+    comfy_root = str(COMFYUI_OUTPUT_DIR or "").strip()
+    if comfy_root:
+        roots.append(os.path.abspath(comfy_root))
+    for root in roots:
+        try:
+            if os.path.commonpath([root, abs_path]) == root:
+                return path
+        except (OSError, ValueError):        # 跨盘符 commonpath 会抛 ValueError
+            continue
+    return None
 
 
 def fetch_image(url, timeout=None, max_bytes=None):

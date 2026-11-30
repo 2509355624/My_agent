@@ -757,21 +757,72 @@
   // 图片怎么铺：
   // 1) 先按正常 URL 拉。图带一年 immutable，翻回去、清屏重开都是 0 请求
   //    ——这条不能丢，它是「第二次打开快」的全部依据。
-  // 2) 一秒后还没出来的（隧道一次一次往返，24 张能拖十几秒），改走批接口
-  //    一次全拿回来。只补「屏幕上和下一屏」的，一个作品集 288 张的话不能
-  //    把没滚动到的全预取下来。
+  // 2) 2.5 秒后还没出来的，改走批接口补一次。只补**视口内**的、最多 8 张。
   // 两条路都失败也不报错，图就是灰底占位，跟以前一样。
+  //
+  // 为什么阈值从 0.9 秒放到 2.5 秒、批量从 24 张收到 8 张（2026-11-28）：
+  // 批接口一次 24 张是 618KB 的 base64，走隧道全从家用上行出去；而单张那条
+  // 是带一年缓存的正路。0.9 秒在隧道上基本等不到几张，等于每次进页面都
+  // 「直链 + 批量」双份消耗（约 1MB）。现在先让可缓存的那条路跑满 2.5 秒，
+  // 只有视口里真没出来的才去批量补——网络好的时候首屏看到的还是同一条路，
+  // 慢网下也不会再白传一遍整屏。
+  var PIC_FALLBACK = 8;
+
+  // 隧道域名首屏直批（2026-11-29 加）：`*.trycloudflare.com` 下每个请求要
+  // 0.6~1.0 秒（实测复用连接），一屏 24 张各自等一次就是「一张一张往下冒」。
+  // 这里把**首屏**（视口 1.5 屏内）先合成一次 `/thumbs` 批请求，只等一次；
+  // 首屏以下的照旧走直链 + 原生 lazy（不在视口就不发请求），滚动时那 2.5 秒
+  // 兜底还在，会按 8 张一批补。
+  // 本地直连（127.0.0.1 / 局域网 IP）不受影响：那边单张 30 毫秒，批取反而
+  // 多花一次上行，维持原路径。
+  var TUNNEL_HOST = /\.trycloudflare\.com$/i.test(location.hostname || "");
+  var PIC_HEAD = 12;
+
   function fillPics(list, mode) {
     if (!list.length) return;
-    list.forEach(function (x) { x.el.src = picSrc(x.id, mode); });
+    if (TUNNEL_HOST) {
+      // 首屏那批先别挂直链：让批请求独占那条窄管道，否则二十几个半截请求
+      // 会把它堵在后面，等于白传一遍。
+      var vhHead = window.innerHeight || 800;
+      var head = [];
+      list.forEach(function (x) {
+        if (head.length < PIC_HEAD) {
+          var r = x.el.getBoundingClientRect();
+          if (r.top < vhHead * 1.5) { x.head = 1; head.push(x); return; }
+        }
+        x.el.src = picSrc(x.id, mode);
+      });
+      if (head.length) {
+        prefetch(head.map(function (x) { return x.id; }), mode, 6000).then(function () {
+          head.forEach(function (x) {
+            if (!x.el.isConnected || x.el.complete) return;
+            x.el.src = picSrc(x.id, mode);      // 批取失败会退回直链
+          });
+        });
+      }
+    } else {
+      list.forEach(function (x) { x.el.src = picSrc(x.id, mode); });
+    }
 
     setTimeout(function () {
       var vh = window.innerHeight || 800;
-      var need = list.filter(function (x) {
-        if (!x.el.isConnected || x.el.complete) return false;
+      var inView = [], nextView = [], aboveView = [];
+      list.forEach(function (x) {
+        if (!x.el.isConnected || x.el.complete || x.head) return;   // head 那批已由上面批取
         var r = x.el.getBoundingClientRect();
-        return r.bottom > -vh && r.top < vh * 2.2;
+        if (r.bottom <= 0) { if (r.bottom > -vh) aboveView.push(x); return; }
+        if (r.top >= vh) { if (r.top < vh * 2.2) nextView.push(x); return; }
+        inView.push(x);
       });
+      // 视口内优先；不够 8 张再从下一屏补，最后才轮到上面一屏（往上翻回去
+      // 也常用，但它离得最远）。
+      var need = inView.slice(0, PIC_FALLBACK);
+      if (need.length < PIC_FALLBACK) {
+        need = need.concat(nextView.slice(0, PIC_FALLBACK - need.length));
+      }
+      if (need.length < PIC_FALLBACK) {
+        need = need.concat(aboveView.slice(-(PIC_FALLBACK - need.length)));
+      }
       if (!need.length) return;
       // 这些还在一个个慢慢拉，先把它们掐掉——不然批请求要和二十几个
       // 半截请求抢同一条窄管道，等于白传一遍。
@@ -786,7 +837,7 @@
           x.el.src = u || ("/api/gal/img/" + x.id + "?s=" + mode);
         });
       });
-    }, 900);
+    }, 2500);
   }
 
   // ── 列表 ──────────────────────────────────────────────

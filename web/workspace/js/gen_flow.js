@@ -484,9 +484,33 @@
     card.job = "";
   }
 
+  /* 兜底巡检（2026-11-29）：pending 被误清空时把卡重新挂回来。
+
+     什么时候会误清：① 同一张卡先后挂了两个任务号（`continueSubmit` /
+     `restart` 复用卡片），旧任务出图那一刻 `forget(card)` 按对象身份清键，
+     把新任务的键一起摘掉；② 重进页面时 `pending[""]` 这种空任务号被塞进来，
+     GHOST_MS 到点判死又删键。两种情况下 `pending` 都会变空 → `stopPoll()`
+     收工，而真正还在跑的那张再也没人问状态，永远停在「正在跑」。
+
+    判据只看 `card.job`：出图 / 失败 / 终止收尾时 `forget()` 会把它清空，
+     所以这里不会把已经走完的卡复活成「还在跑」。 */
+  function rewatch() {
+    var cards = S().cards, n = 0;
+    if (!cards || !cards.forEach) return 0;
+    cards.forEach(function (c) {
+      if (!c || !c.job) return;
+      if (S().pending[c.job] === c) return;
+      S().pending[c.job] = c;
+      n += 1;
+    });
+    return n;
+  }
+
   function tick() {
     var S0 = S();
-    if (!Object.keys(S0.pending).length) { stopPoll(); return; }
+    if (!Object.keys(S0.pending).length) {
+      if (!rewatch()) { stopPoll(); return; }
+    }
     global.WSGen.status().then(function (d) {
       if (!d || !d.ok) {
         S0.fails += 1;
@@ -591,6 +615,8 @@
       });
 
       if (!Object.keys(S0.pending).length) {
+        // 收工前再巡一遍（reason 见 rewatch）：还有卡挂着任务号就继续轮询。
+        if (rewatch()) return;
         stopPoll();
         H.save(null);
       }
@@ -632,6 +658,10 @@
       card.say(NOTE_RUN, false, true); paintNote(card, NOTE_RUN);
     },
     kick: function () { startPoll(); tick(); },
+    /* 交给 archive.js 的 `attach`（2026-11-29）：同一张卡换任务号前先把旧键
+       清干净，否则旧键会在旧任务收尾时把新任务的键一起带走。 */
+    forget: forget,
+    rewatch: rewatch,
     startPoll: startPoll,
     stopPoll: stopPoll,
     tick: tick,

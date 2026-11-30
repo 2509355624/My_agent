@@ -208,6 +208,16 @@ _TOOL_HINTS = [
      "- 大文件用 offset / limit 分段读，read_file 单次默认最多 1000 行"),
     (("load_skill",),
      "- 不熟悉的 Skill 可用 load_skill 读主规范（注意它会带上全部 references，上下文开销大）"),
+    # 2026-11-29 用户报「AI 有时候会自动调 silver 漫画」：工具描述里那句
+    # 「或一次出多张」被当成了「画面里有多个东西」。这条把判据钉在两句话里，
+    # 与 `generate_comic.tool["description"]` 第一句、`direct_gen._MASTER_TEMPLATE`
+    # 的漫画段**同一口径**——三处一起改才对得上，别只改一处。
+    (("generate_comic",),
+     "- **generate_comic 只在两种意图下用**：用户要看连续剧情（明说漫画 / 连环画 / "
+     "多格 / 条漫 / 分镜），或明说要多个图（N 张 / 一组 / 一套 / 多张）。"
+     "只描述了一个画面、画面里人多 / 多只角色、说「漫画风 / 动漫感」（那是画风）、"
+     "说「再画一张 / 换个姿势 / 接着画」（那是改这一张）——一律用 generate_image "
+     "出单张。**拿不准也出单张。**"),
     (("generate_image",),
      "- 生成图片时，先将中文描述扩展为详细的英文标签串再调用 generate_image"),
     (("generate_image",),

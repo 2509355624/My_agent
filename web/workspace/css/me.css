@@ -197,3 +197,8 @@
 
 .meacc-btn:active { background: var(--brand-soft); border-color: var(--brand-soft); }
 .meacc-btn:disabled { opacity: .5; }
+
+/* 聊天卡上的「删除这条」（2026-11-30）：最右那个纯图标小键，比另外三个淡一
+   档——它不常用，别抢视线；点第一下变成「再点一次」，3 秒不再点自己复原。 */
+.card .acts .act-del { padding: 0 9px; color: var(--text-dim); opacity: .8; }
+.card .acts .act-del.is-armed { color: var(--danger); border-color: var(--danger); opacity: 1; background: rgba(214, 69, 69, .08); }

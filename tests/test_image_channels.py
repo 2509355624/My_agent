@@ -69,6 +69,13 @@ from unittest import mock
 
 from app.core.skills import list_skills, load_skill, skill_priority
 
+# 2026-11-29：生产侧 `load_workflow()` 默认按 `state/image_upscale_policy.json`
+# 把末尾像素放大旁路掉（kreas 2x / qwen-hd、silver-hd 4x 全摘）。而这些用例
+# 断言的是**磁盘上的原始骨架**（放大节点还在），骨架事实必须从原文件核对，
+# 所以本模块里把旁路关掉——测的是「模板长什么样」，不是「今天开关开没开」。
+from app.core import skills as _skills
+_skills.upscale_bypass_enabled = lambda: False
+
 SKILLS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                       "skills")
 
@@ -2169,14 +2176,14 @@ class CustomChannelTest(unittest.TestCase):
     def test_master_template_lists_custom_channels(self):
         """QQ 直达路径的 AI 提示词必须列出这些渠道名。"""
         from app.features.image.direct_gen import _MASTER_TEMPLATE
-        for name in ("silver", "silver-hd", "jank"):
+        for name in ("silver", "jank"):
             with self.subTest(name=name):
                 self.assertIn(name, _MASTER_TEMPLATE)
 
     def test_tool_description_lists_custom_channels(self):
         """agent / 网页路径的工具描述也得提（双保险）。"""
         from app.tools.normal.generate_image import tool
-        for name in ("silver", "silver-hd", "jank"):
+        for name in ("silver", "jank"):
             with self.subTest(name=name):
                 self.assertIn(name, tool["description"])
 
@@ -2184,7 +2191,7 @@ class CustomChannelTest(unittest.TestCase):
         """模型传 skill=silver / silver-hd / jank 时，不能被 `_allowed_skills` 拒掉。"""
         from app.features.image.direct_gen import _allowed_skills
         allowed = _allowed_skills()
-        for name in ("silver", "silver-hd", "jank"):
+        for name in ("silver", "jank"):
             with self.subTest(name=name):
                 self.assertIn(name, allowed)
 

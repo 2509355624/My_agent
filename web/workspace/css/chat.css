@@ -344,6 +344,14 @@
 
 .card .acts button:active { transform: scale(.96); }
 
+/* 点过 / 用不了的键要看得出来（2026-11-28）：曾经 disabled 但长得能点。 */
+.card .acts button:disabled,
+.user-fail-btn:disabled {
+  opacity: .42;
+  box-shadow: none;
+  transform: none;
+}
+
 .card .acts .ok { color: var(--ok); font-size: 12.5px; }
 
 /* ── 输入栏：悬在消息上面的一层玻璃 ─────────────────── */

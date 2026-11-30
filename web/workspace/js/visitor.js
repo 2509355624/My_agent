@@ -178,14 +178,42 @@
         return;
       }
     }
-    box.textContent = "访客 · 今日还剩 " + S.left + " 张（每天 " +
-      (S.limit || 5) + " 张）";
+    box.textContent = out()
+      ? "访客 · 今天的 " + (S.limit || 5) + " 张已经用完，明天再来"
+      : "访客 · 今日还剩 " + S.left + " 张（每天 " + (S.limit || 5) + " 张）";
+  }
+
+  /* 今天的额度是不是已经一张都不剩（2026-11-28）。
+     这里只回答「界面该不该收」，真正的判断仍在 5174 的提交那一刻——前端
+     只是不让人对着一个能点的按钮白点一次。 */
+  function out() {
+    return S.loaded && isVisitor() && S.limit > 0 && S.left <= 0;
+  }
+
+  /* 把「用完了」告诉别处：`ws:quota` 一响，输入栏那两个发送键就自己收成
+     灰的（chat.js 的 syncSend 听这条）。为什么不用事件不行——额度是在
+     `/me` 回来、以及每画一张之后才变，没有人会在这两个时刻去重算按钮。 */
+  function announce() {
+    try {
+      global.dispatchEvent(new CustomEvent("ws:quota", { detail: state() }));
+    } catch (e) { /* 老浏览器没有 CustomEvent 构造器就算了 */ }
+  }
+
+  /* 额度用完了：闪一句并返回 true，调用方直接 return 就行（2026-11-28）。
+     把「怎么说」放在这里，chat.js / card.js 两个入口就只用一句 if，
+     不至于各自抄一份提示语、以后改文案漏一处。 */
+  function block() {
+    if (!out()) return false;
+    if (global.WSChat && global.WSChat.busyNote) {
+      global.WSChat.busyNote("访客今天 5 张已经用完了，明天再来", 3000);
+    }
+    return true;
   }
 
   function syncLeft(left, limit) {
     if (typeof left === "number") S.left = left;
     if (typeof limit === "number") S.limit = limit;
-    if (isVisitor()) badge();
+    if (isVisitor()) { badge(); announce(); }
   }
 
   /* ── 启动 ────────────────────────────────────────────── */
@@ -207,7 +235,7 @@
       }
       S.loaded = true;
       apply();
-      if (isVisitor()) badge();
+      if (isVisitor()) { badge(); announce(); }
       try {
         global.dispatchEvent(new CustomEvent("ws:role", { detail: state() }));
       } catch (e) { /* 老浏览器没有 CustomEvent 构造器就算了 */ }
@@ -228,6 +256,8 @@
     load: load,
     state: state,
     isVisitor: isVisitor,
+    out: out,                // 今天额度用完了？（见上方 out()）
+    block: block,            // 用完了就闪一句、返回 true（见上方 block()）
     pending: pending,        // 身份还没回来（见顶部注释）
     syncLeft: syncLeft,
     apply: apply

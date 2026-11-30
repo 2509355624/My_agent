@@ -410,6 +410,35 @@
      网络动作对访客和登录用户一视同仁，不再有「访客不推不拉」的分支。
      访客证 24 小时过期，过期再来是新 id、新档位，互不可见。 */
 
+  /* 删掉指定的几条记录（2026-11-30 用户要的「单条删除」）。
+
+     本地这份里把它们剔掉（调用方已经改过 msgs 了，这里只清簿记：`clean` /
+     `pushed` 里的指纹、`pending` 里的欠账、还没送出去的 `queue`），再让服务端
+     按 id 删同一条——**服务端删的是聊天档位里的记录，不碰磁盘上的图**。
+
+     先清簿记再发请求：删完那几条不该再被下一次 save 当成「新的」推回去。 */
+  function remove(ids) {
+    ids = (ids || []).filter(Boolean).map(String);
+    if (!ids.length) return Promise.resolve(null);
+    clearTimeout(timer);
+    ids.forEach(function (id) {
+      delete clean[id];
+      delete pushed[id];
+    });
+    queue = queue.filter(function (m) { return ids.indexOf(rid(m)) < 0; });
+    var bag = readPending();
+    ids.forEach(function (id) { delete bag[id]; });
+    saveLocal((read() || {}).msgs || [], bag);
+    return global.fetch(API, {
+      method: "DELETE",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids: ids })
+    })
+      .then(function (r) { return r.ok ? r.json().catch(function () { return null; }) : null; })
+      .catch(function () { return null; });
+  }
+
   /* 退出登录：本地清掉。服务端那份**不删**——它属于这个 QQ 号，换台设备
      登录还得能看见（用户 2026-11-24 的要求）。共享设备上的隔离由服务端
      按登录态分档保证，不靠清本地。 */
@@ -427,6 +456,7 @@
   global.WSStore = {
     load: load,
     save: save,
+    remove: remove,
     clear: clear,
     pull: pull,
     earlier: earlier,

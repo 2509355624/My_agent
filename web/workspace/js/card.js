@@ -107,9 +107,17 @@
       b.addEventListener("click", function () {
         // 连点只认第一下：重画会撤掉这条消息，按钮来不及拿回来之前再点
         // 就会多送一条一样的请求（用户 2026-11-25 实测连点出三条蓝气泡）。
+        //
+        // 2026-11-28 改：点完**不再撤这一行**，就地改成「已提交重画，正在
+        // 排队…」并把按钮灰掉。原先点完整行消失，用户看不出刚才那下有没
+        // 有生效，只能反复点（实测：连点三次真排了三张）。收尾交给重画出来
+        // 的那张新卡——出图 / 失败时由 gen_flow 把这一行收掉。
         if (b.disabled) return;
         b.disabled = true;
-        clearFailLine(host);
+        b.textContent = "已提交";
+        b.title = "已经提交过一次重画了，等新的一张出来";
+        var tip = line.querySelector(".user-fail-t");
+        if (tip) tip.textContent = "已提交重画，正在排队…";
         if (onRetry) onRetry();
       });
       line.appendChild(t);
@@ -119,6 +127,14 @@
     }
     var text = line.querySelector(".user-fail-t");
     if (text) text.textContent = msg || "这张没画出来，点重画再来一次";
+    /* 复用这一行时把按钮还原（上一轮的「已提交」不能一直灰着，新的一次
+       失败还是可以再点一次重画）。 */
+    var btn = line.querySelector(".user-fail-btn");
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "重画";
+      btn.title = "";
+    }
     return line;
   }
 
@@ -245,7 +261,14 @@
     '<path d="M17 8.2L20.4 11.8 17 15.4"/><path d="M20.4 11.8H15"/></svg>';
 
   /* 排队 / 准备中 / 画图中转的那一小圈（2026-11-25 用户：「正在跑……
-     跑好之后会自动弹出来」）。用 CSS 转，禁用动效的系统设置里会被停掉。 */
+     跑好之后会自动弹出来」）。用 CSS 转，禁用动效的系统设置里会被停掉。 */  /* 删除（2026-11-30）：垃圾桶。只删聊天记录，不删磁盘上的图。 */
+  var ICON_TRASH =
+    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+    'stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">' +
+    '<path d="M4 7h16"/><path d="M9.5 7V4.8h5V7"/>' +
+    '<path d="M6 7l.8 12.4A1.6 1.6 0 0 0 8.4 21h7.2a1.6 1.6 0 0 0 1.6-1.6L18 7"/>' +
+    '<path d="M10.2 11v6"/><path d="M13.8 11v6"/></svg>';
+
   var ICON_SPIN =
     '<svg class="spin" width="13" height="13" viewBox="0 0 24 24" fill="none" ' +
     'stroke="currentColor" stroke-width="2.2" stroke-linecap="round">' +
@@ -315,6 +338,30 @@
     return note;
   }
 
+  /* 重画 / 重试键点过之后的样子（2026-11-28）：落灰、换字、把「为什么不能
+     再点」写进 title。原先只静默 disabled，外观一点没变，用户以为没点上，
+     连点几次就真排了几张图。 */
+  function markDone(btn, label, tip) {
+    btn.disabled = true;
+    btn.classList.add("is-done");
+    btn.title = tip;
+    btn.setAttribute("aria-label", tip);
+    btn.innerHTML = ICON_AGAIN + "<span>" + label + "</span>";
+    btn.blur();
+  }
+
+  /* 访客额度用完了：任何「再来一张」的入口都只给一句人话，不发请求。 */
+  function overQuota() {
+    return !!(global.WSVisitor && global.WSVisitor.out
+              && global.WSVisitor.out());
+  }
+
+  function quotaNote() {
+    if (global.WSChat && global.WSChat.busyNote) {
+      global.WSChat.busyNote("访客今天 5 张已经用完了，明天再来", 3000);
+    }
+  }
+
   function buildActs(card, retryLabel, hooks) {
     hooks = hooks || {};
     if (retryLabel) {
@@ -328,11 +375,13 @@
       retry.innerHTML = ICON_AGAIN + "<span>" + retryLabel + "</span>";
       retry.addEventListener("click", function () {
         if (retry.disabled) return;
-        retry.disabled = true;
-        retry.blur();
+        /* 访客额度用完了就别再排（2026-11-28）：灰掉、说一句，不提交。 */
+        if (overQuota()) { markDone(retry, "已用完", "访客每天 5 张，今天已经用完了"); quotaNote(); return; }
+        markDone(retry, "已提交", "已经重新提交过一次了，等这张出来");
         if (hooks.again) hooks.again(card);
       });
       card.acts.appendChild(retry);
+      delBtn(card, hooks);
       return;
     }
     if (card.acts.childElementCount) return;
@@ -374,16 +423,60 @@
     again.setAttribute("aria-label", again.title);
     if (retryLabel) again.innerHTML = ICON_AGAIN + "<span>" + retryLabel + "</span>";
     else again.innerHTML = ICON_AGAIN + "<span>重画</span>";
+    /* 已经重画过一次的卡（2026-11-28）：按钮一开始就是灰的、字是「已重画」。
+       状态记在 card / rec 上，出图后重建按钮也还是灰的。 */
+    var redrawn = !!(card.redrawn || (card.rec && card.rec.redrawn));
+    if (redrawn) markDone(again, "已重画", "这张已经重画过了，等新的那张出来");
     again.addEventListener("click", function () {
       if (again.disabled) return;      // 一次重画只收一次
-      again.disabled = true;
-      again.blur();                    // 闪完别在按钮上留一圈焦点框
+      /* 访客额度用完了：按钮就地灰掉并说一句，别把请求发出去让服务端再退
+         一条小字（用户要的是灰色的按钮，不是小卡片）。 */
+      if (overQuota()) { markDone(again, "已用完", "访客每天 5 张，今天已经用完了"); quotaNote(); return; }
+      markDone(again, "已重画", "这张已经重画过了，等新的那张出来");
+      card.redrawn = true;
+      if (card.rec) card.rec.redrawn = true;
       if (hooks.again) hooks.again(card);
     });
 
     card.acts.appendChild(copy);
     card.acts.appendChild(quote);
     card.acts.appendChild(again);
+    delBtn(card, hooks);
+  }
+
+  /* 「删除这条」（2026-11-30 用户要的）：一次点击不直接删，先变成红字「再点
+     一次」，3 秒内没再点就自己复原——删记录是不可逆的（服务端那份也会跟着
+     删），手机上误触一下不该就让一整轮消失。
+
+     只删聊天记录，**不删磁盘上的图**（用户拍板）：画廊 / 输出目录里还找得回。 */
+  function delBtn(card, hooks) {
+    if (!hooks || !hooks.del) return;
+    var del = document.createElement("button");
+    del.type = "button";
+    del.className = "act act-icon act-del";
+    del.title = "删除这条记录";
+    del.setAttribute("aria-label", "删除这条记录");
+    del.innerHTML = ICON_TRASH;
+    var armed = false, tmr = 0;
+    del.addEventListener("click", function () {
+      if (armed) {
+        clearTimeout(tmr);
+        armed = false;
+        hooks.del(card);
+        return;
+      }
+      armed = true;
+      del.classList.add("is-armed");
+      del.title = "再点一次就删掉这条";
+      del.setAttribute("aria-label", "再点一次就删掉这条");
+      tmr = setTimeout(function () {
+        armed = false;
+        del.classList.remove("is-armed");
+        del.title = "删除这条记录";
+        del.setAttribute("aria-label", "删除这条记录");
+      }, 3000);
+    });
+    card.acts.appendChild(del);
   }
 
   function copyText(text) {

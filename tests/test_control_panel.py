@@ -126,11 +126,20 @@ class SpecsTest(unittest.TestCase):
         self.assertTrue(any(str(part).endswith("main.py")
                             for part in comfy.command))
 
-    def test_watchdog_and_comfyui_stay_manual(self):
+    def test_every_service_autostarts_including_watchdog_and_comfyui(self):
+        """2026-11-29 用户拍板：控制台一启动就把九张全拉起来。
+
+        看门狗和 ComfyUI 原来都是手动的；ComfyUI 是出图核心，断电重启后没人点
+        等于整站不能出图，而且看门狗有 `comfy_seen` 闩、没见过 8188 在线就不会
+        救它。看门狗则改成「延后 180 秒」自启——它一起来就探活，撞上服务还在
+        启动中会误判 dead 再重启三项服务。
+        """
         specs = {s.id: s for s in default_specs()}
         self.assertTrue(specs["agent"].autostart)
-        self.assertFalse(specs["watchdog"].autostart)
-        self.assertFalse(specs["comfyui"].autostart)
+        self.assertTrue(specs["comfyui"].autostart)
+        self.assertEqual(0, specs["comfyui"].start_delay)
+        self.assertTrue(specs["watchdog"].autostart)
+        self.assertEqual(180, specs["watchdog"].start_delay)
 
     def test_launcher_is_minimal_and_restarts_panel_idempotently(self):
         bat = (Path(__file__).resolve().parents[1] / "启动控制台.bat").read_text(

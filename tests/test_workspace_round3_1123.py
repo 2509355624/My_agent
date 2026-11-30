@@ -45,12 +45,16 @@ class TestSiteSplit(unittest.TestCase):
         self.assertNotIn('redirect("/workspace/', seg)
 
     def test_5175_comic_serves_the_friend_studio(self):
-        """5175 的 /comic 发群友版漫画台，不再跳工作台。"""
+        """5175 的 /comic 发群友版漫画台，不再跳工作台首页。
+
+        未登录由登录门跳 `/workspace/login`（这是登录页，不是工作台首页），
+        允许存在；禁止的是 302 到 `/workspace/` 首页。
+        """
         src = _read("friend_app.py")
         i = src.index("def comic_page():")
         seg = src[i:src.index("@app.route(\"/api/providers\")", i)]
         self.assertIn('send_from_directory(WEB_DIR, "comic_studio_friend.html")', seg)
-        self.assertNotIn('redirect("/workspace/', seg)
+        self.assertNotIn('redirect("/workspace/"', seg)
 
     def test_5174_gallery_sends_original(self):
         src = _read("app/web/pages.py")

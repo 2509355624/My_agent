@@ -91,6 +91,15 @@ def bypass_image_upscale(wf):
     """
     if not isinstance(wf, dict):
         return wf
+    # 2026-11-29：`skills/silver-hd/` 的放大链是
+    # `ImageUpscaleWithModel(4x) → ImageScaleBy(0.75, lanczos)`——0.75 那层是为
+    # 「4x 缩到 3x」服务的抗锯齿下采样。放大节点一旦摘掉，它会把解码结果再压成
+    # 0.75 倍（1229×1843 → 922×1382，比 silver 还小），等于「点名超清反而更糊」。
+    # 旁路的语义是「不放大、也不额外缩」，所以这里记下「上游原本是放大节点」的
+    # `ImageScaleBy`，摘完统一还原成 1.0。只动这一类、不做全局扫描：别的渠道
+    # 若真有意思缩图，也不会被误改（全站 workflow 里只有 silver-hd 那两个文件
+    # 带 `scale_by: 0.75`，grep 过）。
+    scaled_after_upscale = set()
     while True:
         ups = [k for k, v in wf.items()
                if isinstance(v, dict) and v.get("class_type") == _UPSCALE_NODE]
@@ -102,7 +111,7 @@ def bypass_image_upscale(wf):
             if not (isinstance(src, list) and len(src) == 2
                     and isinstance(src[0], str)):
                 continue
-            for other in wf.values():
+            for other_id, other in wf.items():
                 if not isinstance(other, dict):
                     continue
                 ins = other.get("inputs")
@@ -111,10 +120,24 @@ def bypass_image_upscale(wf):
                 for key, val in list(ins.items()):
                     if isinstance(val, list) and len(val) == 2 and val[0] == uid:
                         ins[key] = [src[0], src[1]]
+                        if other.get("class_type") == "ImageScaleBy":
+                            scaled_after_upscale.add(other_id)
             wf.pop(uid, None)
             dropped = True
         if not dropped:
             break
+    for sid in scaled_after_upscale:
+        node = wf.get(sid)
+        if not isinstance(node, dict):
+            continue
+        ins = node.get("inputs")
+        if not isinstance(ins, dict):
+            continue
+        try:
+            if float(ins.get("scale_by", 1)) < 1:
+                ins["scale_by"] = 1.0
+        except (TypeError, ValueError):
+            continue
     _drop_orphan_upscale_loaders(wf)
     return wf
 
@@ -342,10 +365,14 @@ ARCHIVED_SKILLS = tuple(
     # 目录留在磁盘上但不再出现在任何技能/渠道清单；旧点名词在 direct_gen 里
     # 映射到默认 qwen。
     + ["qwen-hd", "qwen30", "qwen-real"]
-    # 2026-11-29 用户拍板：silver-hd（4x-AnimeSharp 的「Super HD」）也下架。
-    # 取消末尾放大后它只剩 1229×1843 ×0.75 = 922×1382，留着只会让人以为
-    # 还能出 20MP 大图；qwen-hd 早在 11-18 就归档了，一起不再对外显示。
-    + ["silver-hd"]
+    # 2026-11-29 晚**改口放回** silver-hd（同一早上刚归档）。用户原话「这个渠道
+    # 也不算是什么重渠道……把 silver-hd 换回来」——头天群里仍有人点它，点名后被
+    # 当未知渠道拒掉。当初归档的理由是「取消末尾放大后只剩 922×1382，名不副实」，
+    # 那条已经用 `bypass_image_upscale()` 里新增的「摘放大时顺带把 0.75 下采样
+    # 还原成 1.0」解决：旁路开（默认）时它出 1229×1843，与 silver 同尺寸；
+    # 把 `state/image_upscale_policy.json` 的 bypass 关掉就回到 3696×5520 的 3x。
+    # ⚠️ 别再把它加回这张表：加回来 = `list_skills()` 不吐 = 跑图台 / 管理页 /
+    # AI 渠道清单同时消失 = 点名落成「未知渠道」。
 )
 
 

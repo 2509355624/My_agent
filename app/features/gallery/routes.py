@@ -23,12 +23,13 @@
 """
 
 import base64
+import hashlib
 import logging
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from flask import Blueprint, jsonify, request, send_file
+from flask import Blueprint, Response, jsonify, request, send_file
 
 from app.gateways import friend_auth
 from app.features.gallery import folder_picker, gallery, pin, references
@@ -82,6 +83,11 @@ _COMIC_WHERE_RAW = ("(grp LIKE '漫画\\_%' ESCAPE '\\' "
 THUMB_BATCH = 24
 THUMB_BATCH_V = 6
 
+# 列表（`/list`）的缓存口径（2026-11-28）：**只做 ETag 协商，不给时间窗口**。
+# 列表会因扫描/上传/隐藏立刻变化，前端每个写操作后都 load(true) 重拉一面墙，
+# 给了 max-age 就会出现「刚传的作品看不见」。5KB 的 body 省下就够了。
+LIST_MAX_AGE = 0
+
 # 临时参考图（use='temp'）在所有列表里被过滤掉。只写一次，免得六条 SQL
 # 各写一遍、改一处漏五处。COALESCE 兜老库：`use` 列是后加的，老行是 NULL。
 # 带 `w.` 前缀：分类条现在复用列表那套 where（2026-11-27），不再另写一份
@@ -129,6 +135,35 @@ def _img(path):
 
 
 # ─── 公共小件 ────────────────────────────────────────────
+
+def _cached_json(payload, max_age):
+    """给列表类 JSON 挂 ETag + 短缓存（2026-11-28）。
+
+    为什么 ETag 用响应体的哈希：这些列表里带 `seer` / `hidden_n` / `grp_gone`
+    这类随登录态和库里状态变的字段，按查询参数拼一份「版本号」很容易漏一项，
+    漏了就是拿旧缓存骗人。5KB 的 body 哈希一次几十微秒，比维护版本号省心。
+
+    `max_age` 是「这段时间内浏览器根本不发请求」的窗口。画廊列表不能太长：
+    扫到新作品、下架一本、群友刚上传，都要在人工重进的下一秒内看到。
+    """
+    resp = jsonify(payload)
+    tag = '"%s"' % hashlib.sha1(resp.get_data()).hexdigest()[:32]
+    # `max_age=0` 就走 no-cache：每次带 If-None-Match 回来验一遍，命中就 304。
+    # 不给正数窗口是有原因的（2026-11-28 想过 30 秒，否掉了）：上传完、删完、
+    # 下架完，前端都是立刻 load(true) 重拉一面墙，窗口里命中旧缓存就等于
+    # 「刚传的作品看不见」。列表才 5KB，省这点 body 不值得冒这个错。
+    cc = "private, no-cache" if int(max_age) <= 0 else \
+        "private, max-age=%d" % int(max_age)
+    resp.headers["Cache-Control"] = cc
+    resp.headers["ETag"] = tag
+    inm = request.headers.get("If-None-Match") or ""
+    if tag in inm:                     # 过了 max-age 回来协商 → 304，省掉 body
+        r = Response(status=304)
+        r.headers["Cache-Control"] = cc
+        r.headers["ETag"] = tag
+        return r
+    return resp
+
 
 def _local_trusted():
     """5174 本机 / 局域网直连是否可信（管理端场景）。
@@ -344,11 +379,19 @@ def api_list():
 
     # scope=owner → 站长的（磁盘目录 + 他自己用网页传的，口径同 _work_row）；
     # scope=pub   → 其他人的。**不传 scope 就还是全部**，老链接和测试不受影响。
-    # 站主作品按分类 + 自然排序键排（2026-11-05）：`moss漫画` 里的
-    # `20261031_2321`、`2325`、`2331` 按数字顺序，不再按扫描发现顺序。
-    order = (" ORDER BY (w.src='user') ASC, w.grp ASC,"
-             " CASE WHEN w.ord='' THEN 1 ELSE 0 END, w.ord ASC,"
-             " w.sort ASC, w.id DESC")
+    #
+    # 2026-11-29 用户要求「倒叙过来，新的展示在前面，旧的展示在后面」。
+    # 原来按 `src` + `grp` + 自然排序键**正序**：一进画廊最上面是 10 月底那批
+    # moss 漫画（分类名 'moss漫画' 排最前），新画的全压在最后一页。现在按主键
+    # 倒序 = 「最新入库的在前」。
+    #
+    # 为什么用 `id` 而不是另外两个时间字段：
+    #   · `ts` 不行 —— 一次磁盘扫描整批写的是**同一个时间戳**（实测 433 行里
+    #     大部分 ts 完全相同），倒序等于没排；
+    #   · `sort` 不行 —— 它是「发现顺序」，但群友网页上传的作品 **恒为 0**
+    #     （见 `gallery.create_work`），按它倒排会让群友新传的永远沉底。
+    # `id` 是自增主键，扫描和上传都是后进来的更大，正好就是「新旧」。
+    order = " ORDER BY w.id DESC"
     scope = str(request.args.get("scope") or "").strip().lower()
     if hidden_only:
         # 2026-11-22 用户确认：隐藏墙一次列全，不分站长/公开两个来源。
@@ -439,12 +482,16 @@ def api_list():
     out_grps = sorted((g for g in grps if g), key=gallery._natkey)
     # 当前选中的分类已经不存在了（目录被清空 / 图全被隐藏）→ 前端该退回
     # 「全部」，而不是停在一面空墙上看「这一格还是空的」。
-    return jsonify({"ok": True, "works": [_work_row(r, qq or "") for r in rows[:size]],
-                    "grps": out_grps,
-                    "grp_gone": bool(grp) and grp not in out_grps,
-                    "has_more": more,
-                    "page": page, "owner": _is_owner(qq),
-                    "seer": _seer(qq), "guest": not qq})
+    #
+    # 只做 ETag 协商（2026-11-28）：翻回上一页、点回「全部」这类重复请求命中
+    # 就回 304，省掉 5KB body；不给时间窗口——上传/删除/隐藏后前端立刻
+    # load(true) 重拉，窗口内命中旧缓存会变成「刚传的作品看不见」。
+    return _cached_json({"ok": True, "works": [_work_row(r, qq or "") for r in rows[:size]],
+                         "grps": out_grps,
+                         "grp_gone": bool(grp) and grp not in out_grps,
+                         "has_more": more,
+                         "page": page, "owner": _is_owner(qq),
+                         "seer": _seer(qq), "guest": not qq}, LIST_MAX_AGE)
 
 
 def _needs_dir_check(rows):
@@ -490,9 +537,9 @@ def api_mine():
                 # 工作台里站长也是普通用户：自己藏起来的整本不该在「我的」
                 # 里冒出来（2026-11-24）。管理页那面墙才看得到它们。
                 + ("" if _seer(qq) else " AND w.hidden=0") +
-                " ORDER BY (w.src='user') ASC, w.grp ASC,"
-                " CASE WHEN w.ord='' THEN 1 ELSE 0 END, w.ord ASC,"
-                " w.sort ASC, w.id DESC"
+                # 「我的」跟画廊墙同一条口径（2026-11-29）：新的在前。否则在
+                # 画廊看最新的、点进「我的」又回到正序，像换了个站点。
+                " ORDER BY w.id DESC"
                 " LIMIT ? OFFSET ?",
                 (str(qq), size + 1, (page - 1) * size)).fetchall()
         else:
@@ -660,7 +707,7 @@ def api_thumbs():
         if len(ids) >= cap:
             break
     if not ids:
-        return jsonify({"ok": True, "s": mode, "items": {}})
+        return _thumbs_reply(mode, {}, '"empty"', 60)
 
     marks = ",".join("?" * len(ids))
     with gallery.connect() as con:
@@ -683,10 +730,15 @@ def api_thumbs():
             continue
         todo.append((r["id"], r["path"]))
     if not todo:
-        return jsonify({"ok": True, "s": mode, "items": {}})
+        # 一张都给不出（图没了 / 被下架）：给 60 秒，别按一年锁死——这种情况
+        # 随时可能变回来（文件补扫、站主反悔取消隐藏）。
+        return _thumbs_reply(mode, {}, '"empty"', 60)
 
     # 缓存没备好时这里是真在算图，一张 0.1~0.3 秒；四路一起算，别让
     # 「一屏 24 张」串成六秒。PIL 编解码基本不占 GIL，多线程有实际收益。
+    #
+    # 顺手把每张的 mtime/size 带回来（2026-11-28 加缓存用）：ETag 必须能反映
+    # 「这一屏的图有没有被重新生成过」，否则一年期缓存会把旧图钉死。
     def one(item):
         iid, src = item
         try:
@@ -695,19 +747,59 @@ def api_thumbs():
             else:
                 p = gallery.thumb(src, mode)
             if not p:
-                return None
+                return iid, None, 0, 0
+            st = os.stat(p)
             with open(p, "rb") as f:
-                return iid, base64.b64encode(f.read()).decode("ascii")
+                return (iid, base64.b64encode(f.read()).decode("ascii"),
+                        st.st_mtime_ns, st.st_size)
         except Exception:
             log.warning("批量出图失败 iid=%s", iid, exc_info=True)
-            return None
+            return iid, None, 0, 0
 
     items = {}
+    meta = {}
     with ThreadPoolExecutor(max_workers=4) as ex:
-        for got in ex.map(one, todo):
-            if got:
-                items[str(got[0])] = "data:image/webp;base64," + got[1]
-    return jsonify({"ok": True, "s": mode, "items": items})
+        for iid, b64, mtime_ns, size in ex.map(one, todo):
+            if b64:
+                items[str(iid)] = "data:image/webp;base64," + b64
+            meta[iid] = (mtime_ns, size)
+    # ETag 覆盖**这次请求的全部 id**（不只是给得出的那批）：某张从「可见」
+    # 变成「不给」时那张的标记会从 `mtime:size` 掉成 `-`，缓存才会跟着失效。
+    marks = []
+    for i in ids:
+        m = meta.get(i)
+        marks.append("%d:%d:%d" % (i, m[0], m[1]) if m else "%d:-" % i)
+    tag = '"t%s"' % hashlib.sha1(
+        (mode + "|" + "|".join(marks)).encode("utf-8")).hexdigest()[:32]
+    return _thumbs_reply(mode, items, tag, IMG_MAX_AGE)
+
+
+def _thumbs_reply(mode, items, tag, max_age):
+    """批量缩略图的统一出口：长缓存 + ETag（2026-11-28）。
+
+    **为什么这条最要紧**：一屏 24 张是 618KB 的 base64 JSON，走隧道时这
+    618KB 全从家用上行出去，而且原来一个缓存头都没有——每次重进画廊、
+    每次翻回上一页都要整包重拉。图片本身（`/img`）早就带一年 immutable，
+    反而是这条「为了少往返」才加的批量接口把这个红利吃掉了。
+
+    `private` 与 `/img` 同口径：内容要过登录态，不能让 Cloudflare 边缘存。
+
+    `immutable` 只在 max_age 长的时候给（图绝不会原地改：重画是插一条新
+    id）。图缺失那种短缓存不能 immutable——那不是内容，是「暂时没有」。
+    """
+    cc = "private, max-age=%d" % int(max_age)
+    if max_age >= 86400:
+        cc += ", immutable"
+    inm = request.headers.get("If-None-Match") or ""
+    if tag in inm:
+        r = Response(status=304)
+        r.headers["Cache-Control"] = cc
+        r.headers["ETag"] = tag
+        return r
+    resp = jsonify({"ok": True, "s": mode, "items": items})
+    resp.headers["Cache-Control"] = cc
+    resp.headers["ETag"] = tag
+    return resp
 
 
 @bp.route("/warm", methods=["POST"])

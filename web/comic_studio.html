@@ -2137,13 +2137,23 @@ async function restoreSession() {
   await loadChannels();               // 渠道下拉同样先填好（没任务也能先挑渠道）
   let saved = null;
   try { saved = localStorage.getItem(LS_TASK); } catch (e) { }
-  if (!saved) { loadRenderOpts(true); return; }
+  /* 没有记忆（第一次进 / 清过站点数据）就打开最新那一本（2026-11-28）：
+     下拉的默认选中态本来就是第一条，页面却停在空状态——看着像选中了，
+     点开列表再点一下才真进去。用户报的就是这一步多余。 */
+  if (!saved) {
+    await openLatestIfStale('已打开最新的任务');
+    loadRenderOpts(true);
+    return;
+  }
   try {
     await loadTaskUI(saved, '已恢复上次的任务');
   } catch (e) {
     // 任务目录被删了 / 名字不对：别每次刷新都弹错，忘掉它重新开始。
     rememberTask(null);
+    TASK = null;
     console.warn('恢复上次任务失败', e);
+    /* 记住的那本已经没了也不能停在空状态：退到列表里最新那一本。 */
+    await openLatestIfStale('已打开最新的任务');
     loadRenderOpts(true);
   }
 }
@@ -2160,12 +2170,30 @@ let TASK_LIST = [];
    下拉一直混着。后端 `?scope=` 只对站主生效，群友版页面照旧拿全部-自己那批。 */
 let TASK_SCOPE = "owner";
 
-function setTaskScope(v, noReload) {
+async function setTaskScope(v, noReload) {
   TASK_SCOPE = (v === "friend") ? "friend" : "owner";
   const a = document.getElementById('tbOwn'), b = document.getElementById('tbFri');
   if (a) a.classList.toggle('on', TASK_SCOPE === 'owner');
   if (b) b.classList.toggle('on', TASK_SCOPE === 'friend');
-  if (!noReload) loadTasks();
+  if (noReload) return;
+  await loadTasks();
+  /* 切到另一半之后，原来打开的那一本可能不在这一份列表里（2026-11-28）：
+     下拉会自动显示第一条（视觉上像是「已选中最新」），页面却还停在旧那本
+     ——点开列表再选一次才进去。这里让内容跟上视觉：不在列表就打开最新。 */
+  await openLatestIfStale('已切到');
+}
+
+/* TASK 不在当前列表里（或从来没打开过）时，打开列表第一条（最新那本）。
+   为什么要有这一步（2026-11-28 用户报）：`<select>` 的默认选中态就是第一
+   项，所以「展开历史任务」时看到的是最新那一本、像是已经选好了；可页面
+   内容还是空的/旧的，必须再从列表里点一下才真的打开。用户原话：「我点击
+   展开历史任务，还得再点击一次才能进来」。 */
+async function openLatestIfStale(prefix) {
+  const first = TASK_LIST[0] && TASK_LIST[0].task;
+  if (!first || first === TASK) return false;
+  if (TASK_LIST.some(function (t) { return t.task === TASK; })) return false;
+  try { await loadTaskUI(first, prefix); return true; }
+  catch (e) { console.warn('打开最新任务失败', e); return false; }
 }
 
 async function loadTasks() {

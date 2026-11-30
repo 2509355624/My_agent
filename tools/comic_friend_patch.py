@@ -728,6 +728,32 @@ def main():
     s = rep(s, "<dialog id=\"wmDlg\"", "<dialog id=\"wmDlg\" class=\"hidden-by-friend\"",
             "水印编辑器弹窗")
 
+    # ⑩b 网关登录门：群友页接口未登录回 401（母本站主态不经过 5175 网关，
+    # 所以这一条只在群友版生效）。收到 401 直接回**画廊那侧的登录页** `/login`
+    # （不是 `/workspace/login`——那是工作台的登录页，漫画台归画廊那边，
+    # 2026-11-28 用户纠正）。403 是越权（管理 / 他人作品），照旧就地报错。
+    old_api = """async function api(path, body) {
+  const opt = body ? {method: 'POST', headers: {'Content-Type': 'application/json'},
+                      body: JSON.stringify(body)} : {};
+  const r = await fetch(path, opt);
+  const d = await r.json().catch(() => ({ok: false, error: '响应不是 JSON'}));
+  if (!d.ok) throw new Error(d.error || ('HTTP ' + r.status));
+  return d;
+}"""
+    new_api = """async function api(path, body) {
+  const opt = body ? {method: 'POST', headers: {'Content-Type': 'application/json'},
+                      body: JSON.stringify(body)} : {};
+  const r = await fetch(path, opt);
+  if (r.status === 401) {
+    location.replace('/login');
+    throw new Error('未登录');
+  }
+  const d = await r.json().catch(() => ({ok: false, error: '响应不是 JSON'}));
+  if (!d.ok) throw new Error(d.error || ('HTTP ' + r.status));
+  return d;
+}"""
+    s = rep(s, old_api, new_api, "api 401 跳画廊登录页")
+
     # ⑪ 母本里两处钩子（只加一行，不改逻辑）
     s = rep(s,
             "    document.getElementById('btnScript').textContent = head + last + '）';",

@@ -93,6 +93,21 @@ class ComicStudioWizardTest(unittest.TestCase):
                    "rerunAll", "abortAll", "resumeJob", "bubbleAll", "openWatermark"):
             self.assertIn("onclick=\"%s(" % fn, html, "丢了 onclick=%s" % fn)
 
+    def test_history_dropdown_opens_latest_on_entry(self):
+        """进页面就打开最新那本，别让人在「历史任务」里再点一次（2026-11-28）。
+
+        `<select>` 的默认选中态是第一条（最新），但页面内容原先停在空状态——
+        看着像已经选了，点它又因为值没变而不触发 onchange，等于点了没反应。
+        所以 `restoreSession` 在没有 localStorage 记忆时必须调
+        `openLatestIfStale`，切「我的/群友」时也要跟上。
+        """
+        html = _html()
+        self.assertIn("async function openLatestIfStale(", html)
+        self.assertIn("await openLatestIfStale('已打开最新的任务')", html)
+        self.assertIn("await openLatestIfStale('已切到')", html)
+        # 老逻辑（没有记忆就直接 return）不能再回来
+        self.assertNotIn("if (!saved) { loadRenderOpts(true); return; }", html)
+
 
 if __name__ == "__main__":
     unittest.main()
