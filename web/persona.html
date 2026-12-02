@@ -2137,13 +2137,28 @@ function askFinish(cl) {
   FIN_SEEN = cl.n || 0;
   CLIMAX = cl || null;
   if (!CLIMAX) return;
+  // 2026-12-02 回滚：到顶就一定弹窗。之前按动作过滤（只有插入才问），
+  // 结果「亲吻到顶」静默不弹，玩家以为系统坏了。
+  // 动作不同只换文案和按钮：没进入时不该问「射在哪里」。
+  const inserted = ["enter", "thrust", "intense"].includes(CLIMAX.act || "");
+  document.querySelectorAll("#finishMask .finBtns").forEach(box => {
+    box.style.display = inserted ? "" : "none";
+  });
+  const finTa = $("finishText");
+  if (finTa) {
+    finTa.placeholder = inserted
+      ? "或者自己写这一下怎么做（不写就按上面选的位置）：\n例：忍住没射，只是抵着她没动"
+      : "写她到的这一下你怎么接（不写就按剧情自然往下）：\n例：把她抱紧，等她抖完";
+  }
   FIN_OPEN = true;
   FIN_SPOT = "";
   const tip = $("finishTip");
   if (tip) {
-    tip.textContent = CLIMAX.last
-      ? "第 " + CLIMAX.n + " 次了。你想射在哪里？"
-      : "第 " + CLIMAX.n + " 次。你想射在哪里？";
+    tip.textContent = inserted
+      ? (CLIMAX.last
+        ? "第 " + CLIMAX.n + " 次了。你想射在哪里？"
+        : "第 " + CLIMAX.n + " 次。你想射在哪里？")
+      : "她到了第 " + CLIMAX.n + " 次。这一下你怎么接？";
   }
   const ta = $("finishText");
   if (ta) ta.value = "";

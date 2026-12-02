@@ -279,19 +279,20 @@
     }
   ],
   "orgasm_hints": {
-    "_note": "高潮值只在有身体接触的轮次累积：涨多少由场景 AI 给的 excite 增量决定（base 表只做它没给时的兜底）。到 100 触发一次高潮并回落到余韵值，单场最多 max_orgasm 次。中断不清零：一轮没有接触只是自然回落 idle_decay，连续两轮没接触才算收场。没有冷却期。",
+    "_note": "高潮值只在有身体接触的轮次累积：涨多少由场景 AI 给的 excite 增量决定（base 表只做它没给时的兜底）。到 100 触发一次高潮并回落到余韵值，单场最多 max_orgasm 次。中断不清零：一轮没有接触只是自然回落 idle_decay，连续两轮没接触才算收场。step_max 是单轮涨幅上限（2026-12-02 加：敏感系数会把亲吻放大成冲刺，几轮就到顶）。",
     "start": 15,
     "max": 100,
     "max_orgasm": 5,
     "after": 55,
     "idle_decay": 8,
+    "step_max": 24,
     "base": {
-      "foreplay": 12,
-      "hand": 22,
-      "mouth": 28,
-      "enter": 25,
-      "thrust": 32,
-      "intense": 40,
+      "foreplay": 5,
+      "hand": 10,
+      "mouth": 13,
+      "enter": 14,
+      "thrust": 18,
+      "intense": 24,
       "stop": -10
     }
   },

@@ -97,6 +97,10 @@ EXCITE_START = 15       # 刚进入场景时的起步值：不是从 0 开始，
 ORGASM_AFTER = 55       # 高潮之后的余韵值：不是回 0，是回到还想要的半路
 ORGASM_MAX = 5          # 单场最多几次。用满强制收场——不只是她受不了，
                         # 更是再写下去就是水词了，第 6 次不会比第 5 次好看
+ORGASM_STEP_MAX = 24    # 单轮高潮值涨幅上限（2026-12-02）。敏感系数最高 2.05，
+                        # 不封的话一次「冲刺」能涨 80+，一轮顶满、正文却没铺垫。
+ORGASM_EDGE = 85        # 临界线（2026-12-02）。低于它就想一轮跳到 100 的，
+                        # 先压在 95：让她在「临界」上写一拍，下一轮才真的到。
 # ── 场景中断后的处理（2026-11-05 用户拍板）──────────────────
 # 原来一判「不在场景」就把高潮值和次数当场清零，线上表现是「上一轮还 70，
 # 插一句日常话就没了」。现在分两层：
@@ -847,6 +851,10 @@ def orgasm_hints(cfg=None):
         "idle_decay": int(raw.get("idle_decay") if raw.get("idle_decay") is not None
                           else ORGASM_IDLE_DECAY),
         "base": {str(k): int(v) for k, v in base.items()},
+        # 单轮涨幅上限（2026-12-02）：敏感系数最高 2.05，会把「亲吻 +5」放大成
+        # +10、把「冲刺 +24」放大成 +49 —— 表现就是几轮亲密动作直接顶满，
+        # 正文还没有铺垫，弹窗先到了。封一刀，谁都别一轮涨过 24。
+        "step_max": int(raw.get("step_max") or ORGASM_STEP_MAX),
     }
 
 
@@ -2588,6 +2596,11 @@ def settle(line_key, score, game_day=None):
         idle = 0
         rec["afterglow"] = 0          # 新一轮接触开始了，收场余韵结束
         base = int(rec.get("excite") or 0) if prev_scene else oh["start"]
+        # AI 判断优先（2026-12-02）：编剧 schema 里一直有 `orgasm` 字段，
+        # 但 v1 结算从来没读过它——到不到顶完全靠数值爬到 100。线上表现就是
+        # 「到了 98 怎么都不动了」「明明正文已经写她到了，系统还在吊着」。
+        # 编剧看过这一轮正文，它说到了就到，曲线只做兜底。冷却期仍然拦（下面）。
+        ai_orgasm = bool((score or {}).get("orgasm")) if isinstance(score, dict) else False
         # AI 给了就用它的；没给（0）才按动作档位记——表只做兜底
         step = ex_mod if ex_mod else act_raise
         # 敏感系数（2026-11-05）：同一个动作，开发度越高涨得越多。
@@ -2595,6 +2608,9 @@ def settle(line_key, score, game_day=None):
         # 断崖式掉下去。
         if step > 0:
             step = int(round(step * sens))
+            # 敏感系数之后再封一刀（2026-12-02）：见 orgasm_hints 的 step_max。
+            # 只封正增量，回落照常。
+            step = min(step, oh["step_max"])
         want = base + step
         # ── 高潮冷却（2026-11-05，用户拍板）────────────────────
         # 高潮值不是「男主的蓄力条」，是**女主的体力条**：她刚被弄到过一回，
@@ -2612,6 +2628,16 @@ def settle(line_key, score, game_day=None):
             cap = _recover_cap(recover, oh["max"])
             if want > cap:
                 want = cap
+        # 衔接闸（2026-12-02）：从临界线以下一轮直接顶满，正文来不及写「她快到」
+        # 的过程，玩家看到的就是「怎么突然就到了」。第一次想触发先压到 95，
+        # 这一轮写成临界，下一轮再真的到——多一拍，才接得上。
+        if 0 < base < ORGASM_EDGE and want >= oh["max"]:
+            want = oh["max"] - 5
+        # 编剧判了「她到了」→ 越过上面所有曲线闸，直接顶满。
+        # 冷却期（recover > 0）和数值太低（base < 55，余韵线以下）仍拦：
+        # 前者是她身体不可能，后者是防模型乱判。
+        if ai_orgasm and recover <= 0 and base >= 55:
+            want = oh["max"]
         rec["excite"] = max(0, min(oh["max"], want))
         # 触发高潮：到顶就落一次，然后回到余韵值。
         # **2026-11-05 取消 5 次封顶**（用户拍板）：只记次数，不收场。

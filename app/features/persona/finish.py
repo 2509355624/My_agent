@@ -91,12 +91,15 @@ def pending_finish(key):
 def _climax_info(res):
     """这一轮是不是刚到高潮 / 是不是第 5 次。没到返回 None。
 
-    前端拿到 `{n, of, last}` 就弹「射在哪里」；`last=True` 时答完再弹
-    「结束 / 最后一次」。判定只用 `just_orgasm`——它由 `settle` 写，
-    是「这一轮真的到了一次」的唯一事实来源。
-    """
-    from app.features.persona import service as svc
+    前端拿到就弹「射在哪里」；`last=True` 时答完再弹「结束 / 最后一次」。
+    判定只用 `just_orgasm`——它由 `settle` 写，是「这一轮真的到了一次」的唯一事实来源。
 
+    2026-12-02：**多带一个 `ask`**。早先试过「只有真的在进入/抽送/冲刺
+    （act = enter / thrust / intense）才问，其余只挂徽章」，结果玩家实测反馈
+    「到 100% 了窗口不跳，很奇怪」——到顶这件事本身就该给玩家一个交代。
+    现在恢复为**只要真的到顶就弹**，`act` 仍然带出去，前端可以按动作换文案
+    （没进入时问「她到了，你想怎么收」而不是「你想射在哪里」）。
+    """
     try:
         n = int((res or {}).get("just_orgasm") or 0)
     except (TypeError, ValueError):
@@ -107,7 +110,12 @@ def _climax_info(res):
         omax = int((res or {}).get("orgasmMax") or 0)
     except (TypeError, ValueError):
         omax = 0
-    return {"n": n, "of": omax, "last": bool(omax and n >= omax)}
+    act = str((res or {}).get("act") or "").strip().lower()
+    # 到顶就弹（2026-12-02 回滚）：之前按 act 过滤，结果「亲吻到顶」静默不弹，
+    # 玩家以为系统坏了。弹不弹只看「有没有到」，`act` 只决定前端文案。
+    return {"n": n, "of": omax, "last": bool(omax and n >= omax),
+            "act": act,
+            "ask": True}
 
 
 def _clear_adult_night(key):
