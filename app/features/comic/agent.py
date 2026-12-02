@@ -518,28 +518,34 @@ _POV_FEMALE = frozenset(("female_pov", "female pov"))
 
 # 画面里合法的人物计数只有 `1girl`（观众的手入画时再加 `1other`）。写这些就是
 # 画里多出一个人——男性角色是**观众本人扮演的**，永远不该出现在画面里。
-_FORBIDDEN_PEOPLE = frozenset(("1boy", "2boys", "multiple boys",
-                               "2girls", "multiple girls", "multiple_girls"))
+_FORBIDDEN_PEOPLE = frozenset(("1boy", "2boys", "multiple boys"))
+# 「两位女主同框」——单人 POV 里同样禁（画里只能有一个人），但 2026-12-01 新增的
+# `pov_multi` 档就是专门为它开的。单列一个集合，两种档位各取所需。
+_FORBIDDEN_MULTI_GIRLS = frozenset(("2girls", "multiple girls", "multiple_girls"))
 
 
-def pov_conflicts(text):
+def pov_conflicts(text, allow_multi=False):
     """画面里出现第二个人物（`1boy` / 多人计数）的格，返回 [(格号, tag), ...]。
 
-    2026-10-12 用户拍板：**全篇默认第一人称 POV，画面里永远只有一个女主**。
+    2026-10-12 用户拍板：**单人 POV 下画面里永远只有一个女主**。
     镜头＝观众的眼睛；剧情里的男性角色（黄毛 / 哥哥 / 上司……）是**观众本人
     扮演的**，只能以手入画（`pov hands` + 动作标签），绝不完整入画——`1boy`
     写上去模型就补出一个完整的男人（脸、身体、衣服全都有），观众就从镜头
     后面被拽进画面里了（2026-10-11 实测：03 格凭空多出一个男生）。
 
+    2026-12-01 新增 `allow_multi=True`（`pov_multi` 档专用）：只放行
+    `2girls` 系，**`1boy` / `2boys` 照旧无条件拦**——男性永不入画这条两档一致。
+
     2026-10-11 旧版只拦「已声明 pov 的话里的 `1boy`」，给第三人称双人剧本
     留了口子；《夜路遇黄毛》实测：旁白全是「我」却一个 pov 都没写，旧判据
     全放行，黄毛被画成金发女生、金发蹭上黑发女主。新默认下**无条件**拦。
     """
+    bad = _FORBIDDEN_PEOPLE if allow_multi else (_FORBIDDEN_PEOPLE | _FORBIDDEN_MULTI_GIRLS)
     _, panels = comic.parse_script_text(text)
     out = []
     for p in panels:
         ts = set(_scene_tags(p))
-        for tag in _FORBIDDEN_PEOPLE & ts:
+        for tag in bad & ts:
             out.append((p["no"], tag))
     return out
 
@@ -912,7 +918,7 @@ def audit_line(text, pov_mode="pov"):
     keys = [_db_key(_norm_tag(x)) for x in parts]
 
     out = []
-    if pov_mode == "pov":
+    if pov_mode in ("pov", "pov_multi"):
         # ① solo 和第二方身体部位冲突
         if "solo" in keys:
             for k, orig in zip(keys, parts):
@@ -1002,7 +1008,7 @@ def collect_issues(text, brief="", original="", pov_mode="pov"):
     issues = []
     # 非 POV 模式（free / third）：下面 7 条 POV 判据整组停用（2026-10-22 用户拍板）。
     # 它们都以「全篇第一人称」为前提，模式换了前提就没了。其余判据照旧。
-    no_pov = pov_mode != "pov"
+    no_pov = pov_mode not in ("pov", "pov_multi")
 
     def _add(kind, pairs, detail, by_tag=True):
         for no, tag in pairs:
@@ -1038,7 +1044,8 @@ def collect_issues(text, brief="", original="", pov_mode="pov"):
         issues.append({"no": no, "kind": "banned_tag", "tag": tag,
                        "detail": "`%s` 语义错（没说清是谁的手），换成 "
                                  "`holding another's wrist`" % tag})
-    for no, tag in (() if no_pov else pov_conflicts(text)):
+    for no, tag in (() if no_pov else pov_conflicts(
+            text, allow_multi=(pov_mode == "pov_multi"))):
         issues.append({"no": no, "kind": "pov_conflict", "tag": tag,
                        "detail": "画面里只允许女主一个人：男性角色是观众本人扮演"
                                  "的，只能以手入画（`pov hands` + 动作标签），"
@@ -1254,7 +1261,67 @@ def _story_spec_text(pov_mode="pov"):
         return ""
     if pov_mode != "pov":
         text, _ = _strip_pov_sections(text)
+        # 2026-12-01：多角色档在裁掉单人章节后，补一段专门讲双人编排的规范，
+        # 不然规范里一句「画面只有一个人」的残留都会跟新规则打架。
+        if pov_mode == "pov_multi":
+            text = text.rstrip() + "\n\n" + _SPEC_POV_MULTI + "\n"
     return text
+
+
+# POV 多角色档专用的规范补充章（接在《连续剧情规范》全文后面）。
+_SPEC_POV_MULTI = """## 十一·M  POV 第一人称 · 多角色（两位女主同框）
+
+> 2026-12-01 新增的第四档。**画面里可以同时出现两位女主**；男性角色（「我」）
+> 依然永不入画，只有手。以下每一条都是实测跑出来的，别凭感觉改。
+
+### 1. 人数与标签
+- 两位女主：`pov, 2girls`（「我」是女性时 `female_pov, 2girls`）。
+- 「我」的手也入画：`pov, 2girls, 1other` + `pov hands` + 手部动作标签。
+- **`solo` 一律不写**（与 2girls 矛盾）；`1boy` / `2boys` 一律不写。
+- 三位以上本档不支持。
+
+### 2. 站位：左右锁死
+- 每格用 `on the left, ...` / `on the right, ...` 把两人分开。
+- 「先点名，再说外貌」：`on the left, a blonde girl with ...`。
+- 谁在左谁在右，第一格定死，全篇不许换——台词前缀 `（左女）` / `（右女）`
+  就是靠这个位置指人的。
+
+### 3. 服饰：各写一段
+- 一个人的发色 / 发型 / 瞳色 / 上衣 / 领饰 / 裙子，全写在她自己那一句里。
+- 同一件衣物词只属于一个人（除非剧情要求两人同款，要明写
+  `both wearing the same ...`）。
+- 两套外观平铺成一条 tag 串 = 服饰被平均（实测：两人穿成同款白毛衣 + 红领结）。
+- 双马尾写物理位置：`high twintails tied on top of her head` /
+  `low twintails hanging over her shoulders`。
+
+### 4. 一格里只有一个主动作
+- 说话的人：`she turns her face toward the camera and talks`。
+- 听的人：只写静态（`she stays one step back and listens` + 表情 + 视线）。
+- 要锁定动作归属，另一个人的手必须写「收起来」：
+  `she keeps both hands down at her sides`。
+- 别拼精细手势，用有接触的动作：`she grabs the blonde girl's arm`。
+
+### 5. 视线与距离
+- 说话的人迈半步（`half a step closer to the camera`），听的人
+  `one step further back`。
+- 两人**都**要写清看哪儿；不写，视线会一起溜向画面下方。
+
+### 6. 景别
+- 对话格统一 `cowboy shot`；不用 `close-up` / `medium shot`（画面一收，
+  场景和视线一起丢）。
+- 坐姿 + 桌子：`a wooden round table in the immediate foreground at the bottom
+  of the frame` + `sitting across the table from the viewer`，两人自然只露
+  上半身；别和 `cowboy shot` / `upper body` 同时写（互相打架）。
+
+### 7. 五格节奏（实测最稳）
+| 格 | 谁出力 | 写法要点 |
+| --- | --- | --- |
+| 01 | 左女 | 她贴镜头说话、往镜头半步；右女退后听 |
+| 02 | 左女 | 她做一个接触动作（牵/抓/搂）；右女僵住 |
+| 03 | 右女 | 换她出力，往镜头逼近质问；左女收手 |
+| 04 | 左女 | 回击 + 更近；右女退 |
+| 05 | 右女 | 情绪落点，特写允许（这一格才用 close-up） |
+"""
 
 
 # ─── 工具段：查库 / 不查库两版（2026-10-22）──────────────────
@@ -1757,6 +1824,114 @@ _SPEAKER_BRIEF_POV = "（`（女）` 或 `（我）`）"
 _SPEAKER_BRIEF_FREE = "（`（女）` / `（男）` / `（我）`，按这一格的机位挑）"
 _SPEAKER_BRIEF_THIRD = "（`（女）` 或 `（男）`）"
 
+# ─── 第四档：POV 第一人称 · 多角色（2026-12-01 用户拍板新增）───────
+#
+# 为什么不改 `_POV_RULES_SECTION` 而是另写一套：单人 POV 那 7 条硬规则（尤其
+# 「画面里永远只有女主一个人」「绝不写 2girls」）跟多人是**直接冲突**的，改它
+# 就等于动用户已经在用的那一档。用户原话：「POV 第一人称视角就保留现在的，
+# 不要动它……到时候我们再去做这一个新的 POV 第一人称多角色，这样分开来会好一些。」
+#
+# 所以这一档是**独立成篇**的精简规则：只保留多人真正需要的口径（视点、男主
+# 不入画、左右锁位、服饰分写、人数标签、单主动作、景别），一句都不提单人那套。
+_POV_MULTI_RULES_SECTION = """【POV 第一人称 · 多角色硬规则（规则 14M–20M）开始】
+14M. **镜头＝观众（「我」）的眼睛；画面里可以同时出现两位女主。**
+   （2026-12-01 新增的一档，和单人 POV 是两套口径，**别把单人的「只有一个人」
+   规则搬过来用**。）
+   - 每一格都必须写视角标签 `pov`；「我」是女性（百合 / 女女向）时写
+     `female_pov`，整话统一，不许一半一半。
+   - **男性角色（哥哥 / 黄毛 / 上司……）永不入画**：他就是「我」，只有手或
+     手臂（`pov hands` + 动作标签）。这一条和单人模式完全一致。
+   - 画面里的女主**最多两位**（三位以上本档不支持，模型会糊）。
+   - ❌ 任何情况下都不写 `1boy` / `2boys` / `multiple boys`。
+
+15M. **两位女主必须锁位置：一位恒在左、一位恒在右，全篇不许换。**
+   - 每格开头用 `on the left, ...` / `on the right, ...` 把两个人分开写。
+   - 写法是「先点名、再说外貌」：`on the left, a blonde girl with high twintails ...`
+     ——**不是**先抛一堆 tag 再指望模型自己分给谁。
+   - 位置锁死是**气泡指向**的地基：台词前缀写 `（左女）` / `（右女）`，加气泡
+     时才能指对人。中途换位 = 全篇气泡一起挂错。
+
+16M. **两个人的外貌和服饰各写一段，绝不混成一条。**
+   - 一个人的发色 / 发型 / 瞳色 / 上衣 / 领结 / 裙子，全部写在她自己那一句里。
+   - **同一件衣物词只能出现在一个人身上**（剧情真是两人同款时才写
+     `both wearing the same ...`）。
+   - 把两套外观平铺成一条 tag 串 = 服饰会被平均分到两人身上。2026-12-01 实测：
+     p1 两套外观混写，两个人最后都穿成了白毛衣 + 红领结，只有发饰不同。
+   - 双马尾这类发型要写**物理位置**，别只写等级词：高的写
+     `high twintails tied on top of her head`，低的写
+     `low twintails hanging over her shoulders`——实测只写 `high/low twintails`
+     会退化成同一个马尾。
+
+17M. **人数标签：`2girls`；「我」的手也入画时再加 `1other`。**
+   - 两位女主 → `pov, 2girls`；
+   - 我的手 / 手臂也入画 → `pov, 2girls, 1other` + `pov hands` + 手部动作标签；
+   - ❌ **绝不写 `solo`**（solo 与 2girls 是自相矛盾的指令，模型二选一：
+     删掉一个人，或把两个人糊成一张脸）；
+   - ❌ 绝不写 `1boy` / `2boys`。
+
+18M. **一格里只允许一个人做"主动作"，另一个只做反应。**
+   - 说话的人写完整动作：`she turns her face toward the camera and talks`。
+   - 另一个人只写静态：`she stays one step back and listens`（表情 + 视线 + 朝向）。
+   - **要指定"谁的手在做什么"，必须把另一个人的手收起来**：
+     `she keeps both hands down at her sides`。不写这一句，模型会把动作派给
+     错的人——2026-12-01 实测：要妹妹指人，画面里却是闺蜜在指。
+   - **别拼精细手势**：`pointing at the other girl` 会漂成 V 字手势。要表达
+     "指人 / 逼迫"，换成有物理接触的动作：`she grabs the blonde girl's arm`。
+
+19M. **对话张力靠"距离"和"视线"，不靠 tag 数量。**
+   - 说话的人往镜头迈半步（`half a step closer to the camera`），
+     听的人 `one step further back`——距离就是这一格的权力关系。
+   - 说话的人写清看哪儿（`looking at the viewer` / `looking at the other girl`），
+     听的人也要写清看哪儿。**不写，两个人的视线会一起溜向画面下方**
+     （2026-12-01 实测，第 3 格 close-up 就是这么废掉的）。
+   - **三格之内必须换一次"谁出力"**，否则另一位就成了背景板。
+
+20M. **景别统一 `cowboy shot`；对话格不要 `close-up` / `medium shot`。**
+   画面一收，场景元素和视线一起丢（实测 close 格两人都不看对方）。
+   真要特写，就单独占一页，并在旁白里说明「这一瞬只看她的脸」。
+
+【POV 第一人称 · 多角色硬规则结束】"""
+
+_VIEW_DECL_POV_MULTI = """- **「视角:」行是视角方性别的唯一权威**，绝对不许按自己的猜测推翻：
+  写男性（哥哥 / 爸爸 / 黄毛……）→ 全篇每一格 `pov`；写女性（姐姐 / 妹妹 /
+  学姐……）→ 全篇每一格 `female_pov`。方向一错，整话作废。
+- **「主角:」行 = 画面里入画的女主**；两位时按出现顺序写，并**在动笔第一格前
+  定死谁在左、谁在右**，全篇不许换。所有外貌 / 服饰标签都属于这两位；
+  视角方（「我」）永远不入画，只有手或手臂（见规则 14M）。
+- 需求里没写这两行（旧格式一句话）：从剧情推断视角方与两位女主，推断结果在
+  第一格动笔前定死，整话不许再改。"""
+
+_COUNT_RULES_POV_MULTI = """6. **人数标签（多角色版）**：
+   - 两位女主 → `2girls`（视角标签仍是 `pov` / `female_pov`，两个都要写）；
+   - 「我」的手或手臂也入画 → 再加 `1other` + `pov hands` + 对应的手部动作标签；
+   - ❌ **不写 `solo`**：画面里有两个人，`solo`（画面只有一个角色）与 `2girls`
+     是直接矛盾的指令，模型只能二选一——删掉一个，或把两人糊成一张脸；
+   - ❌ **不写 `1boy` / `2boys`**：男性是观众本人，只能以手入画（规则 14M）。
+   - ⚠️ `1other` 必须**真的**有手入画；这一格没有手就别写它。"""
+
+_HANDS_POV_MULTI = """5. **「我」的手只在剧情需要时入画；不要每格都加一只手。**
+   不需要时，这一格就只有两位女主 + `pov` / `female_pov` 视角标签，别硬塞手部
+   标签。
+   需要手入画时，抓别人的手腕只能写 `holding another's wrist`，不许写
+   `hand around wrist`，也不许把动作写成句子。
+   ⚠️ **`pov` / `female_pov` 只标记机位，不代表画面里有人。** 不写 `pov hands`
+   的时候，「我」的身体部位、衣物、肢体影子一个词都不许出现——提了什么，模型
+   就画什么（白熊效应）。2026-10-12 实测：视角标签里多带了身体暗示，画面下角
+   就长出我们的腿。
+   - 攥住/握住别人的手腕 → `holding another's wrist`（**唯一**可用写法）；
+   - 手只是搭在别人手腕上（没用力） → `hand on another's wrist`。"""
+
+_SPEAKER_RULES_POV_MULTI = """3. **每条气泡都要带说话人，而且要说清是哪一位**，写成
+   `气泡: （左女）台词`：
+   `（左女）` = 画面**左侧**那位女生说的；`（右女）` = **右侧**那位女生说的；
+   `（我）` = 镜头外的「我」说的（这一格只有他的手）。
+   这个前缀**不会**画到图上，它只决定气泡尾巴指向谁——写错了就挂到另一个人
+   头上，所以每条都要写。`气泡2:` 同样要带。
+   ⚠️ 位置约定必须和 `画面:` 里的 `on the left` / `on the right` 一致：
+   画面写谁在左，`（左女）` 就指谁。"""
+
+_SPEAKER_BRIEF_POV_MULTI = "（`（左女）` / `（右女）` / `（我）`）"
+
 _NARR_LABEL_POV = "标签1: <第一人称剧情旁白，必写，十几到 __MAX_LABEL__ 字>"
 _NARR_LABEL_FREE = (
     "标签1: <剧情旁白，人称随这一格机位（POV 格用「我」，双人格用「她」「他」），"
@@ -2059,6 +2234,11 @@ _MODE_BUNDLE = {
     "third": (_THIRD_RULES_SECTION, _VIEW_DECL_THIRD, _COUNT_RULES_THIRD,
               _HANDS_THIRD, _NARR_LABEL_THIRD, _SPEAKER_RULES_THIRD,
               _NARR_PERSON_THIRD, _SPEAKER_BRIEF_THIRD),
+    # 2026-12-01 第四档：POV 第一人称多角色（两位女主同框，男性仍只出手）
+    "pov_multi": (_POV_MULTI_RULES_SECTION, _VIEW_DECL_POV_MULTI,
+                  _COUNT_RULES_POV_MULTI, _HANDS_POV_MULTI, _NARR_LABEL_POV,
+                  _SPEAKER_RULES_POV_MULTI, _NARR_PERSON_POV,
+                  _SPEAKER_BRIEF_POV_MULTI),
 }
 
 _MODE_KEYS = ("__POV_RULES__", "__VIEW_DECL__", "__COUNT_RULES__",
@@ -2391,7 +2571,7 @@ def check(text, panels, brief="", pov_mode="pov"):
     # pov_missing / merged_people / female_pov_missing / pov_direction。
     # 禁用标签、没写颜色、漏发色、重复写、凭空人名**一条都不动**——那些跟
     # 机位无关，漏了画面直接崩。
-    no_pov = pov_mode != "pov"
+    no_pov = pov_mode not in ("pov", "pov_multi")
     conf = [] if no_pov else solo_conflicts(text)
     if conf:
         items = "、".join("格 %s 的 `%s`" % (no, tg) for no, tg in conf[:6])
@@ -2440,7 +2620,8 @@ def check(text, panels, brief="", pov_mode="pov"):
             "同一格里同一件东西写了两次（%s）：`backpack` 和 `backpack on one "
             "shoulder` 是**同一件**，两个都写模型会画两个包。合并成一个标签，"
             "颜色写在里面（`white backpack on one shoulder`）。" % items)
-    pov = [] if no_pov else pov_conflicts(text)
+    pov = [] if no_pov else pov_conflicts(
+        text, allow_multi=(pov_mode == "pov_multi"))
     if pov:
         items = "、".join("格 %s 的 `%s`" % (no, tg) for no, tg in pov[:6])
         problems.append(
@@ -2812,6 +2993,22 @@ _FIX_POV_AUDIT = """**你的头号职责是审计视角。** 附在下面的第�
 ⑥ 视角标签每格必带，`pov` / `female_pov` 整话统一（规则 14、17）。
 问题清单没列到的同样要管——它核的是格式事实，视角归你审。"""
 
+_FIX_POV_MULTI_AUDIT = """**你的头号职责是审计视角 + 双人分工。** 这一话是 POV 第一人称 · **多角色**：
+画面里**可以有两位女主同时出现**，男性角色仍然只有手。附在下面的多角色规则
+（规则 14M–20M）逐格过一遍：
+① 人数标签对得上——两位女主写 `2girls`，有手入画再加 `1other` + `pov hands`；
+   **绝不出现 `solo`**（`1girl, solo` 是单人写法的残留，必须改成 `2girls`）；
+   `1boy` / `2boys` 一律删（男性永不入画）；
+② 位置不换——谁在左谁在右全篇一致，`on the left` / `on the right` 和台词前缀
+   `（左女）` / `（右女）` 必须指同一个人，对不上就把前缀改对；
+③ 服饰不串——同一件衣物词只属于一个人，两人衣物被写成同款（除非剧情设定）
+   就要拆开，各归各的那一句；
+④ 一格只留一个主动作——两个人都在做事就砍掉一个，只留说话的那位；
+   要指定动作归属，另一个人的手必须有「收起来」的写法；
+⑤ 视线写全——说话的人和听的人都要写清看哪儿，缺一个就补；
+⑥ 视角标签每格必带，`pov` / `female_pov` 整话统一。
+问题清单没列到的同样要管——它核的是格式事实，视角归你审。"""
+
 _FIX_FREE_AUDIT = """**你的头号职责是审计画面能不能画出来。** 这一话**不强制第一人称**——作者选了
 自由视角：POV 格、双人同框、第三人称旁观都可能出现。**不要按「画面里只能有一个
 人」去改稿**，按附在下面的自由视角规则逐格过一遍：
@@ -2881,6 +3078,14 @@ def _fix_system_prompt(pov_mode="pov"):
         base = _FIX_SYSTEM.replace(_FIX_POV_AUDIT, _FIX_FREE_AUDIT)
         head = ("\n\n以下是自由视角规则（与编剧同一份，补正时同样必须遵守；"
                 "这一话**不强制第一人称**，双人同框是允许的——不要把它改回单人）：\n\n")
+    elif pov_mode == "pov_multi":
+        # 2026-12-01 第四档：POV 多角色。补正员最容易犯的错是「只看到一个人」
+        # 就把第二位删掉——这一段特意把这条写在最前面。
+        rules = _POV_MULTI_RULES_SECTION
+        base = _FIX_SYSTEM.replace(_FIX_POV_AUDIT, _FIX_POV_MULTI_AUDIT)
+        head = ("\n\n以下是 POV 第一人称 · 多角色规则（与编剧同一份，补正时同样"
+                "必须遵守；这一话画面里**可以同时有两位女主**，"
+                "**不要把它改成单人**，也不要把 `2girls` 删成 `1girl, solo`）：\n\n")
     else:
         rules = _pov_rules_text()
         base = _FIX_SYSTEM
@@ -2989,6 +3194,12 @@ _SELF_AUDIT = {
               "`（女）` 是不是画面里真说话的那个人、台词提到的物件这一格画面里有"
               "没有、剧情有没有倒退回演过的节拍、服饰 / 道具有没有跨格回退（外套脱了"
               "又穿回、围巾围上又拿回手上这类）。"),
+    # 2026-12-01 第四档：POV 多角色。和单人的区别只在「画面里有几个人」。
+    "pov_multi": ("画面里两位女主是不是都在、谁在左谁在右有没有全篇一致、两个人的"
+                  "外貌与服饰有没有各写一套（有没有串成同款）、`（左女）` / `（右女）`"
+                  " 是不是画面里真说话的那位、一格是不是只有一个主动作、两人的视线"
+                  "有没有都写清、有没有残留 `solo` / `1boy`、`pov` 视角标签是否每格"
+                  "都带、剧情有没有倒退回演过的节拍、服饰 / 道具有没有跨格回退。"),
 }
 
 
@@ -3145,6 +3356,11 @@ def _chat_system_prompt(pov_mode="pov"):
         rules = _FREE_RULES_SECTION
         head = ("\n\n以下是自由视角规则（与编剧同一份，改剧本时同样必须遵守；"
                 "这一话**不强制第一人称**，作者要双人同框就照写）：\n\n")
+    elif pov_mode == "pov_multi":
+        rules = _POV_MULTI_RULES_SECTION
+        head = ("\n\n以下是 POV 第一人称 · 多角色规则（与编剧同一份，改剧本时同样"
+                "必须遵守；这一话画面里**可以有两位女主**——作者要的双人同框是"
+                "合规的，别按单人 POV 把它删成一个人）：\n\n")
     else:
         rules = _pov_rules_text()
         head = ("\n\n以下是第一人称 POV 视角硬规则（与编剧同一份，改剧本时同样"

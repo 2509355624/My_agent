@@ -73,6 +73,8 @@ from app.features.comic import prompt_suffix as comic_prompt_suffix
 from app.features.comic import render_opts as comic_render_opts
 from app.features.comic import thumb as comic_thumb
 from app.features.comic import watermark as comic_watermark
+from app.features.bench import api as runbench_api
+from app.core.skills import load_skill, skill_summary
 from app import config as _cfg
 from app.config import BASE_DIR
 
@@ -255,7 +257,11 @@ def _comfy_state():
 # 的请求，那时前端不一定会把模式带上。不读这个文件，补正员会拿着 POV 硬规则把
 # 作者刚写好的双人剧本又改回单人——这是模式切换最容易踩的坑。
 # 三档：pov 全篇第一人称 / free 机位自选 / third 第三人称旁观（双人为常态）。
-_POV_MODES = ("pov", "free", "third")
+_POV_MODES = ("pov", "free", "third", "pov_multi")
+
+# 画风卡的进程内缓存（见 `_channel_cards`）：49 个渠道 × 读 md 太重。
+_CHANNEL_CARDS_CACHE = {}
+_CHANNEL_CARDS_TTL = 60
 
 
 def _norm_pov_mode(v):
@@ -509,6 +515,51 @@ def _channels():
     for name in image_jobs.NAI_SKILLS:
         out.append({"name": name, "group": "云端", "cloud": True})
     out.sort(key=lambda c: (c["group"], c["name"]))
+    return out
+
+
+def _channel_cards():
+    """渠道清单 + 画风卡要的展示字段（中文名 / 一句话简介 / 封面）。
+
+    2026-12-01 用户要求「别再让我一个一个瞎选，得能看见画风长什么样」：漫画台
+    的渠道下拉换成带封面的画风卡，所以这里补上跑图台早就有的那几样。
+
+    封面直接复用 `/api/runbench/cover/<name>`——同一个 skills 目录名做 key，
+    跑图台那张封面原图/缩略图缓存照用，不另存一份（两边封面天然同步）。
+    NAI 云端渠道没有本地 workflow，`load_skill` 不用调，只补 label。
+
+    结果按 skills 目录缓存 `_CHANNEL_CARDS_TTL` 秒：load_skill 会读 yaml + md，
+    49 个渠道每次都读太重，而渠道/封面一天也变不了几次。
+    """
+    now = time.time()
+    hit = _CHANNEL_CARDS_CACHE.get("data")
+    if hit and now - _CHANNEL_CARDS_CACHE.get("at", 0) < _CHANNEL_CARDS_TTL:
+        return hit
+    out = []
+    for c in _channels():
+        name = c["name"]
+        row = {"name": name, "group": c["group"], "cloud": bool(c.get("cloud")),
+               "label": name, "summary": "",
+               "cover": "/api/runbench/cover/" + name,
+               "has_cover": False}
+        if not row["cloud"]:
+            try:
+                sd = load_skill(name) or {}
+            except Exception:
+                comic.log.warning("渠道 %s 加载失败（画风卡跳过展示信息）", name,
+                                  exc_info=True)
+                sd = {}
+            row["label"] = sd.get("label") or name
+            row["summary"] = skill_summary(sd.get("skill_md") or "")
+        else:
+            row["label"] = "NovelAI 云端 · 竖版" if name == "nai" else "NovelAI 云端"
+        try:
+            row["has_cover"] = runbench_api.has_cover(name)
+        except Exception:
+            row["has_cover"] = False
+        out.append(row)
+    _CHANNEL_CARDS_CACHE["data"] = out
+    _CHANNEL_CARDS_CACHE["at"] = now
     return out
 
 
@@ -1739,12 +1790,19 @@ def api_comic_channels():
             path = _task_dir(task_id)
         except ValueError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 404
-    chans = _channels()
+    # 2026-12-01：返回带封面 / 中文名 / 简介的完整行，前端画风卡直接用它渲染。
+    chans = _channel_cards()
     if _qq():
         chans = [c for c in chans if c["name"] == FRIEND_SKILL] or \
-                [{"name": FRIEND_SKILL, "group": _group_of(FRIEND_SKILL)}]
-    return jsonify({"ok": True, "channels": chans,
+                [{"name": FRIEND_SKILL, "group": _group_of(FRIEND_SKILL),
+                  "label": FRIEND_SKILL, "summary": "",
+                  "cover": "/api/runbench/cover/" + FRIEND_SKILL,
+                  "has_cover": runbench_api.has_cover(FRIEND_SKILL)}]
+    resp = jsonify({"ok": True, "channels": chans,
                     "current": _resolve_skill(path)})
+    # 渠道与封面都很少变；浏览器侧 2 分钟缓存够用，换封面后刷新一次就看到。
+    resp.headers["Cache-Control"] = "private, max-age=120"
+    return resp
 
 
 @bp.route("/api/comic/channel", methods=["POST"])

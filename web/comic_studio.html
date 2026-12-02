@@ -126,6 +126,46 @@
     padding: 6px 10px 8px; word-break: break-all; max-height: 66px; overflow: hidden; }
   label.file { position: relative; overflow: hidden; }
   label.file input[type=file] { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+  /* 画风一览（2026-12-01）：封面 + 中文名 + 简介的卡片墙，复用跑图台封面的
+     视觉语言（缩略图在上、名字+一句话在下），但样式独立——这页不引工作台 CSS。 */
+  #styleSheet { display: none; position: fixed; inset: 0; z-index: 32;
+    background: rgba(0,0,0,.72); padding: 3vh 3vw; }
+  #styleSheet.on { display: block; }
+  .ss-panel { background: var(--bg-input); border: 1px solid var(--border);
+    border-radius: 12px; height: 94vh; display: flex; flex-direction: column;
+    overflow: hidden; }
+  .ss-head { display: flex; gap: 10px; align-items: center; padding: 12px 16px;
+    border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  .ss-head b { font-size: 14px; }
+  .ss-tip { color: var(--text-dim); font-size: 12px; }
+  .ss-body { overflow: auto; padding: 14px 16px 22px; }
+  .ss-group { color: var(--text-dim); font-size: 12px; margin: 14px 0 8px;
+    letter-spacing: .04em; }
+  .ss-group:first-child { margin-top: 0; }
+  .ss-grid { display: grid; gap: 12px;
+    grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); }
+  .ss-card { position: relative; display: flex; flex-direction: column;
+    gap: 6px; padding: 6px; text-align: left; cursor: pointer; color: var(--text);
+    background: var(--bg-elev); border: 1px solid var(--border);
+    border-radius: 10px; font: inherit; }
+  .ss-card:hover { border-color: var(--accent); }
+  .ss-card.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+  .ss-thumb { position: relative; aspect-ratio: 3 / 4; border-radius: 7px;
+    overflow: hidden; background: #0d0d13; display: flex;
+    align-items: center; justify-content: center; }
+  .ss-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .ss-thumb .ss-ph { position: absolute; inset: 0; display: flex;
+    align-items: center; justify-content: center; padding: 8px;
+    color: var(--text-mute); font-size: 11px; text-align: center;
+    word-break: break-all; line-height: 1.4; }
+  .ss-name { font-size: 12.5px; line-height: 1.35; font-weight: 600; }
+  .ss-sub { color: var(--text-dim); font-size: 11px; line-height: 1.4;
+    max-height: 2.8em; overflow: hidden; }
+  .ss-id { color: var(--text-mute); font-size: 10.5px; }
+  .ss-tick { position: absolute; top: 10px; right: 10px; width: 18px; height: 18px;
+    border-radius: 50%; background: var(--accent); color: #fff; font-size: 12px;
+    line-height: 18px; text-align: center; display: none; }
+  .ss-card.on .ss-tick { display: block; }
   #toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);
     background: var(--bg-input); border: 1px solid var(--accent); color: var(--text);
     padding: 10px 18px; border-radius: var(--radius-sm); display: none; z-index: 9; max-width: 80%; }
@@ -184,6 +224,10 @@
       <select id="sceneSkill" style="width:250px" onchange="changeChannel(this.value)"
               title="阶段一出场景图用哪个渠道。整本共用一个；换渠道只影响之后渲染的格，已出的图不动。">
       </select>
+      <button class="btn small" onclick="openStyleSheet()"
+              title="看所有画风长什么样：封面 + 中文名 + 一句话简介，点一下就换">🖼 看画风</button>
+      <img id="chanThumb" alt="" style="display:none;width:34px;height:34px;
+           object-fit:cover;border-radius:6px;border:1px solid var(--border)">
       <span id="chanHint" style="color:var(--text-dim);font-size:12px"></span>
       <span class="spacer" style="flex:1"></span>
       <span id="sizeHint" style="color:var(--text-dim);font-size:12px"></span>
@@ -213,9 +257,10 @@
       </label>
       <span class="spacer" style="flex:1"></span>
       <label id="povModeWrap" style="font-size:12px;white-space:nowrap;color:var(--text-dim)"
-             title="POV 第一人称：镜头＝观众的眼睛，画面里只有女主。自由视角：机位由编剧按剧情自己挑，可以双人同框。第三人称：镜头站在旁边看两个人，双人同框是常态、禁止一切 POV 标签——想稳定画出「男生女生都在画面里」选这个">
+             title="POV 第一人称：镜头＝观众的眼睛，画面里只有女主。POV 多角色：同样第一人称，但允许两位女主同框（左右站位锁死，男性仍只出手）。自由视角：机位由编剧按剧情自己挑，可以双人同框。第三人称：镜头站在旁边看两个人，双人同框是常态、禁止一切 POV 标签——想稳定画出「男生女生都在画面里」选这个">
         <select id="povMode" style="width:auto" onchange="rememberPovMode()">
           <option value="pov">POV 第一人称</option>
+          <option value="pov_multi">POV 多角色（两位女主同框）</option>
           <option value="free">自由视角（自选机位）</option>
           <option value="third">第三人称（双人同框）</option>
         </select>
@@ -412,6 +457,17 @@
   </div><!-- /stage-pane 3 -->
 </div>
 <div id="zoom" onclick="zoomClose()"><img alt=""></div>
+<div id="styleSheet" onclick="if(event.target===this)closeStyleSheet()">
+  <div class="ss-panel">
+    <div class="ss-head">
+      <b>画风一览</b>
+      <span class="ss-tip">封面是各渠道的样图；只用来挑「阶段一出场景图」的渠道，点一下即换。</span>
+      <span class="spacer"></span>
+      <button class="btn small" onclick="closeStyleSheet()" title="关闭（Esc）">✕ 关闭</button>
+    </div>
+    <div class="ss-body" id="styleSheetBody"><div class="empty">加载中…</div></div>
+  </div>
+</div>
 <div id="toast"></div>
 
 <script>
@@ -559,7 +615,7 @@ function restoreSkipSearch() {
 // 记住上次选择：连着画同一部就是同一个模式，别每集重选。
 const LS_POV_MODE = 'comic_pov_mode';
 
-const POV_MODES = ['pov', 'free', 'third'];
+const POV_MODES = ['pov', 'pov_multi', 'free', 'third'];
 const LS_SILVER_MODE = 'comic_silver_mode';
 
 function povMode() {
@@ -579,6 +635,7 @@ function rememberPovMode() {
   // 结构完全不同，用户得知道自己在切什么。
   const HINT = {
     pov: 'POV 第一人称：镜头＝观众的眼睛，画面里只有女主',
+    pov_multi: 'POV 多角色：还是第一人称，但画面里可以有两位女主，左右站位锁死',
     free: '自由视角：编剧自己挑机位，可以画双人同框',
     third: '第三人称：镜头站在旁边看，双人同框是常态、不写 POV 标签'
   };
@@ -1331,6 +1388,9 @@ async function loadChannels() {
         '<option value="' + esc(cur) + '">' + esc(cur) + '（不在清单里）</option>');
     }
     if (cur) sel.value = cur;
+    _chanCards = d.channels || [];
+    _chanCardsAt = Date.now();
+    syncChanThumb();
   } catch (e) { /* 清单拉不到：下拉留空，参数卡照默认渠道走 */ }
 }
 
@@ -1338,11 +1398,149 @@ async function changeChannel(skill) {
   if (!skill) return;
   try {
     await api('/api/comic/channel', {task: TASK || '', skill});
+    // 下拉这一栏是「当前渠道」的唯一显示，点了卡片/换了下拉都要跟着走
+    const sel = document.getElementById('sceneSkill');
+    if (sel && sel.value !== skill) {
+      if (![...sel.options].some(o => o.value === skill)) {
+        sel.insertAdjacentHTML('afterbegin',
+          '<option value="' + esc(skill) + '">' + esc(skill) + '（不在清单里）</option>');
+      }
+      sel.value = skill;
+    }
     _renderLoaded = null;
     await loadRenderOpts(true);
+    syncChanThumb();
     toast('阶段一渠道：' + skill + '（只影响之后渲染的格）');
   } catch (e) { toast(e.message, true); }
 }
+
+// ── 画风一览（2026-12-01 用户要求）────────────────────────────
+// 渠道下拉里全是目录名（sty-bowhead / silver / anima-line……），49 个渠道根本
+// 认不出谁是谁，只能一个个试。这里把 `/api/comic/channels` 带回的 cover / label /
+// summary 铺成卡片墙——跟跑图台挑画风一个手感：点一下即换，选中打勾。
+// 封面走 `/api/runbench/cover/<name>`（免令牌、懒压 480px 缩略图、immutable 缓存），
+// 和跑图台共用同一份封面文件，换封面两边一起变。
+let _chanCards = [];      // 最近一次渠道清单（带封面字段）
+let _chanCardsAt = 0;
+
+function _chanRow(name) {
+  for (const c of _chanCards) if (c.name === name) return c;
+  return null;
+}
+
+function syncChanThumb() {
+  const img = document.getElementById('chanThumb');
+  if (!img) return;
+  const cur = channel();
+  const row = _chanRow(cur);
+  if (!row || row.has_cover === false) { img.style.display = 'none'; return; }
+  img.onerror = () => { img.style.display = 'none'; };
+  img.title = (row.label || cur) + '（' + cur + '）';
+  img.src = '/api/runbench/cover/' + encodeURIComponent(cur);
+  img.style.display = '';
+}
+
+function styleCard(row) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'ss-card' + (row.name === channel() ? ' on' : '');
+  b.title = (row.label || row.name) + ' · ' + row.name;
+
+  const th = document.createElement('div');
+  th.className = 'ss-thumb';
+  const ph = document.createElement('div');
+  ph.className = 'ss-ph';
+  ph.textContent = row.label || row.name;
+  if (row.has_cover === false) {
+    th.appendChild(ph);
+  } else {
+    const img = document.createElement('img');
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.alt = row.label || row.name;
+    img.onerror = () => { if (img.parentNode) img.parentNode.replaceChild(ph, img); };
+    img.src = '/api/runbench/cover/' + encodeURIComponent(row.name);
+    th.appendChild(img);
+  }
+  b.appendChild(th);
+
+  const tick = document.createElement('span');
+  tick.className = 'ss-tick';
+  tick.textContent = '✓';
+  b.appendChild(tick);
+
+  const nm = document.createElement('div');
+  nm.className = 'ss-name';
+  nm.textContent = row.label || row.name;
+  b.appendChild(nm);
+  if (row.summary) {
+    const sub = document.createElement('div');
+    sub.className = 'ss-sub';
+    sub.textContent = row.summary.indexOf('·') >= 0
+      ? row.summary.split('·').slice(1).join('·').trim() : row.summary;
+    b.appendChild(sub);
+  }
+  if ((row.label || '') !== row.name) {
+    const id = document.createElement('div');
+    id.className = 'ss-id';
+    id.textContent = row.name;
+    b.appendChild(id);
+  }
+
+  b.addEventListener('click', async () => {
+    if (row.name === channel()) { closeStyleSheet(); return; }
+    b.disabled = true;
+    await changeChannel(row.name);
+    b.disabled = false;
+    renderStyleSheet();
+    closeStyleSheet();
+  });
+  return b;
+}
+
+function renderStyleSheet() {
+  const box = document.getElementById('styleSheetBody');
+  if (!box) return;
+  box.innerHTML = '';
+  if (!_chanCards.length) {
+    box.innerHTML = '<div class="empty">渠道清单还没加载出来，先把上面那栏刷新一下。</div>';
+    return;
+  }
+  const groups = {};
+  _chanCards.forEach(c => { (groups[c.group] = groups[c.group] || []).push(c); });
+  Object.keys(groups).forEach(g => {
+    const h = document.createElement('div');
+    h.className = 'ss-group';
+    h.textContent = g + '（' + groups[g].length + '）';
+    box.appendChild(h);
+    const grid = document.createElement('div');
+    grid.className = 'ss-grid';
+    groups[g].forEach(c => grid.appendChild(styleCard(c)));
+    box.appendChild(grid);
+  });
+}
+
+async function openStyleSheet() {
+  const el = document.getElementById('styleSheet');
+  if (!el) return;
+  el.classList.add('on');
+  renderStyleSheet();
+  // 超过 2 分钟就重拉一次（换过封面/新装渠道要能看见）
+  if (Date.now() - _chanCardsAt > 120000) {
+    await loadChannels();
+    _chanCardsAt = Date.now();
+    renderStyleSheet();
+  }
+}
+
+function closeStyleSheet() {
+  const el = document.getElementById('styleSheet');
+  if (el) el.classList.remove('on');
+}
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') closeStyleSheet();
+});
 
 function channel() {
   const el = document.getElementById('sceneSkill');
@@ -2301,6 +2499,10 @@ async function bubbleAll() {
 let PORTRAIT_JOB = null;
 // 这批任务已经出了几张写真。卡片显隐要用它，而不是去数 DOM 子节点。
 let PORTRAIT_SHOTS = 0;
+// 「这批写真已经自动把用户带到第③步了吗」（2026-12-01 修 bug）。
+// 空串 = 还没跳，下次刷新到写真就跳；非空 = 跳过了，用户手动切到别的步骤后
+// **不许再把他拉回来**。点「生成写真」时 genPortrait 会清空，新一批照样自动跳。
+let PORTRAIT_STAGE_LOCK = '';
 
 // 上次用的模式（2026-10-18）：切到生图、刷新页面又跳回剧本布局，等于白切一次。
 const LS_MODE = 'comic_mode';
@@ -2399,6 +2601,7 @@ async function genPortrait() {
       model: document.getElementById('model').value
     });
     PORTRAIT_JOB = d.job;
+    PORTRAIT_STAGE_LOCK = '';        // 新的一批：允许自动进第③步（见 renderPortraits）
     if (!TASK) TASK = d.task;        // 后端给新建任务起了目录名
     rememberTask(TASK);
     document.getElementById('portraitCard').style.display = 'block';
@@ -2457,7 +2660,14 @@ function renderPortraits(shots) {
     return;
   }
   applyMode();
-  if (!EXPERT && curMode() === 'portrait') setStage(3);   // 写真出来了，进第 ③ 步看结果
+  // 2026-12-01 修 bug：这句原来**无条件**执行，而 renderPortraits 被 refresh()
+  // 每 2 秒轮询一次调用——写真跑完之后用户点「① 写剧本」，下一轮刷新又把他
+  // 弹回「③ 出图与调整」，等于第一步永远进不去。改成同一批写真只自动跳一次：
+  // 跳过一次就上锁，用户想去哪一步就去哪一步；点「生成写真」时解锁。
+  if (!EXPERT && curMode() === 'portrait' && !PORTRAIT_STAGE_LOCK) {
+    PORTRAIT_STAGE_LOCK = 'done';
+    setStage(3);               // 写真刚出来，自动进第 ③ 步看结果
+  }
   const sig = JSON.stringify(shots.map(s => [s.no, s.state, s.seed, s.rev, s.error]));
   if (grid.dataset.sig === sig) return;      // 没变就别重建，避免闪烁
   grid.dataset.sig = sig;
