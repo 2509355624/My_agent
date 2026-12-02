@@ -71,7 +71,20 @@ _session.trust_env = False
 _JOBS = {}
 _JOBS_LOCK = threading.Lock()
 # 跑图台按用户限流，限额复用 image_jobs.inflight_limit()。
-_JOB_KEEP = 40           # 内存里最多留几个任务记录
+#
+# 2026-12-01 从 40 提到 300，并给「已经结束的」加一条最短保留时间：用户那次
+# 「上传参考图 → 页面滑到后台 → QQ 收到图 → 回来还看到在跑」，根子就在这里
+# ——内存表是唯一能实时回答 `/api/gen/status` 的真源，而它按条数淘汰。跑图
+# 台/工作台连着跑几十张（画风实验一次 16 张）时，40 条几分钟就被顶满，一张
+# 早已 done 的图被挤掉，前端回来一查就「查无此任务」，15 秒后判成「服务重启
+# 过，点重试再排一次」，用户一点就真的又跑一张。
+_JOB_KEEP = 300          # 内存里最多留几个任务记录
+# 已结束（done / error / cancelled）的至少留这么久，别按条数一刀切掉；
+# 十分钟足够一个挂到后台的手机页面回来把它接上。
+_JOB_DONE_KEEP = 600.0
+# 同一个记录（前端那张卡）在这么久内刚跑完的，再提交一次直接回那条结果，
+# 不再新建任务（见 `_enqueue_job` 的去重）。
+_DEDUP_DONE_SEC = 300.0
 _LORA_SAVE_LOCK = threading.Lock()   # 「存为默认」是改模板文件，串行化
 # 提示词长度上限（2026-10-30 由 4000 提到 10 万）：这个台是给长稿用的——
 # 跑 moss 小漫画的分镜提示词动辄几千字，4000 会直接吃 400 把稿子挡在外面。
@@ -699,6 +712,10 @@ def _run(job):
                # 哪台页子出的（2026-11-28）：本台历史只显示 `genpad` 的行。
                "src": job.get("src") or "workspace",
                "steps": steps_label, "secs": secs,
+               # 谁发的 + 对应哪条聊天记录（2026-12-01）：内存里的 _JOBS 会被
+               # 淘汰，`/api/gen/adopt` 的兜底就靠这两列在账本里把结果认回来。
+               "owner": str(job.get("owner") or ""),
+               "rec": str(job.get("rec") or ""),
                "loras": _enabled_loras(job)}
         # 只记「这次真的改过」的字段（NAI 云端没有本地 cfg / 负向，
         # 不写空值，免得历史行里全是 cfg: null 的噪声）。
@@ -752,6 +769,8 @@ def _run(job):
                         "prompt": job["prompt"], "seed": job["seed"],
                         "file": "", "ts": job["ts"], "ok": False,
                         "src": job.get("src") or "workspace",
+                        "owner": str(job.get("owner") or ""),
+                        "rec": str(job.get("rec") or ""),
                         "error": msg})
         log.warning("跑图台 %s 失败：%s", job["id"], msg)
         # 真失败（服务端明确说了不行）才打 err，重进时直接显示这句 + 重画。
@@ -1302,9 +1321,13 @@ def _web_decide(text, skill, hist, ctx):
             raise RuntimeError("这张图没读出来，换个说法再发一次")
         got = {"skill": use or "", "prompt": tags}
     else:
-        got = dg._translate(text, hist, skill=use or None,
-                            provider=provider, model=model, strict=strict,
-                            anchor=anchor or None)
+        # 2026-12-01 用户拍板：网页只产出一条提示词、渠道又已由界面定死，
+        # 没必要吃 QQ 那条 9.7k 字符的主模板（渠道表 / 漫画契约 / 群聊规则 /
+        # 角色库 / 搜索全在里面）。改走轻模板：输入约 1k 字符。带引用时只把
+        # 原词当【引用原词】交给它改写，渠道仍由界面（`use`）决定。
+        got = dg._web_translate(text, hist, skill=use or None,
+                                provider=provider, model=model, strict=strict,
+                                anchor=anchor or None)
     if not got:
         # 模型没交作业（空返回 / JSON 没解析出来）。这是可用性问题，不是它
         # 判「不画」——判不画会走下面的 reply。重来一次比出一张错图强。
@@ -1720,14 +1743,23 @@ def _enqueue_job(spec, owner, user_text="", lowres_on=False, src="workspace"):
     # 不受影响——那时候没有活任务，照旧建新的。
     _rec_dd = str(spec.get("rec") or "").strip()
     if _rec_dd:
+        _now_dd = time.time()
         with _JOBS_LOCK:
             for _j in _JOBS.values():
-                if (_j.get("rec") == _rec_dd and _j.get("owner") == owner
-                        and _j["state"] in ("queued", "running")):
-                    log.info("跑图台去重：记录 %s 已有在跑的任务 %s，不再新建",
-                             _rec_dd, _j["id"])
-                    _j["_dedup_hit"] = True     # 调用方据此不再重复扣访客额度
-                    return _j, None
+                if _j.get("rec") != _rec_dd or _j.get("owner") != owner:
+                    continue
+                _alive = _j["state"] in ("queued", "running")
+                # 刚跑完的那张也算（2026-12-01）：用户从后台回来看到「还在跑」、
+                # 点重试又是一发同 rec 的提交，旧任务其实早已 done——原来只认
+                # 还在跑的去重，于是真的又跑一张。五分钟内 done 的直接回给它。
+                _fresh_done = (_j["state"] == "done" and bool(_j.get("file"))
+                               and _now_dd - float(_j.get("ts") or 0) < _DEDUP_DONE_SEC)
+                if not (_alive or _fresh_done):
+                    continue
+                log.info("跑图台去重：记录 %s 已有任务 %s（%s），不再新建",
+                         _rec_dd, _j["id"], _j["state"])
+                _j["_dedup_hit"] = True     # 调用方据此不再重复扣访客额度
+                return _j, None
     with _JOBS_LOCK:
         # 本台独立 worker 线程与公共 NAI 队列分别计数，避免重复计同一任务。
         active = sum(1 for j in _JOBS.values()
@@ -1776,10 +1808,19 @@ def _enqueue_job(spec, owner, user_text="", lowres_on=False, src="workspace"):
                # wait_done 走**定向** /interrupt（只停这一张，不误伤 QQ 的图）。
                "abort": threading.Event()}
         _JOBS[job["id"]] = job
-        # 只留最近 _JOB_KEEP 个，防长时间不刷新把内存堆起来
-        for old in sorted(_JOBS, key=lambda k: _JOBS[k]["ts"])[:-_JOB_KEEP]:
-            if _JOBS[old]["state"] != "queued":
-                _JOBS.pop(old, None)
+        # 只留最近 _JOB_KEEP 个，防长时间不刷新把内存堆起来。
+        # 已经结束的再给 _JOB_DONE_KEEP 秒（见常量处的 2026-12-01 说明）：
+        # 时间到了才允许按条数淘汰，排队/在跑的永远不淘汰。
+        _old = sorted(_JOBS, key=lambda k: _JOBS[k]["ts"])[:-_JOB_KEEP]
+        _now = time.time()
+        for old in _old:
+            _j = _JOBS[old]
+            if _j["state"] == "queued":
+                continue
+            if _j["state"] != "running" and \
+                    _now - float(_j.get("ts") or 0) < _JOB_DONE_KEEP:
+                continue
+            _JOBS.pop(old, None)
     # 记录里**从第一秒就有任务号**（2026-11-27 用户实测：9:55:34 提交可莉，
     # 大退重进来只有一句「这条没跑完就断了」，可图早就画完了）。
     # 提交那一发要等模型判意图，慢的时候几十秒；用户在这个窗口里大退，响应就
@@ -2012,6 +2053,70 @@ def api_status():
                     "queue_depth": depth, "comfy_online": _comfy_up})
 
 
+def _ledger_find(rec="", job="", owner=""):
+    """在账本里把一张**已经跑完**的图认回来（2026-12-01）。
+
+    为什么要它：`api_adopt` / `api_status` 手上只有内存里的 `_JOBS`，那张表
+    重启即空、还按条数淘汰（见 `_JOB_KEEP`）。用户的实际用法是「提交完就把
+    浏览器滑到后台，等 QQ 收到图再回来」——回来时图早在盘上、账本里也有
+    `tag + file`，内存里却查不到，前端只能判「这张没了」。这里按记录 id
+    （最准，前端记录 id 唯一）或任务号（要求同一 owner）把它找回来。
+
+    → 形状和 `_public()` 一致的一行；没有就 None。
+    """
+    try:
+        with open(_LEDGER, encoding="utf-8") as f:
+            rows = []
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(r, dict):
+                    rows.append(r)
+    except OSError:
+        return None
+    rid = str(rec or "").strip()
+    jid = str(job or "").strip()
+    own = str(owner or "").strip()
+    for r in reversed(rows):
+        r_owner = str(r.get("owner") or "")
+        if rid:
+            if str(r.get("rec") or "") != rid:
+                continue
+            # 新行带 owner 的按 owner 校验；老行没有 owner，只能凭记录 id
+            # （它是前端生成的唯一串，撞不上别人）
+            if r_owner and own and r_owner != own:
+                continue
+        elif jid:
+            if str(r.get("tag") or "") != jid:
+                continue
+            # 任务号是顺序号，两台设备/两个人可能各有一条同号的老行，
+            # 没有 owner 的行不敢认（宁可让前端判一次没跑成）
+            if not r_owner or r_owner != own:
+                continue
+        else:
+            return None
+        if r.get("ok") and r.get("file"):
+            return {"id": r["tag"], "skill": r.get("skill") or "",
+                    "prompt": r.get("prompt") or "", "seed": r.get("seed"),
+                    "state": "done", "file": r["file"],
+                    "ts": r.get("ts"), "secs": r.get("secs"),
+                    "steps_label": r.get("steps") or "",
+                    "size_label": r.get("size") or "",
+                    "from_ledger": True}
+        if r.get("ok") is False:
+            return {"id": r["tag"], "skill": r.get("skill") or "",
+                    "prompt": r.get("prompt") or "", "seed": r.get("seed"),
+                    "state": "error", "error": r.get("error") or "这张没出来",
+                    "ts": r.get("ts"), "from_ledger": True}
+        return None
+    return None
+
+
 @bp.route("/api/gen/adopt")
 def api_adopt():
     """按**记录 id** 或**提交时间**认领一条已经排上的任务（刷新页面时用）。
@@ -2038,6 +2143,9 @@ def api_adopt():
     except (TypeError, ValueError):
         at = 0.0
     rec = str(request.args.get("rec") or "").strip()
+    # `job`（2026-12-01）：记录里存着的任务号。页面在后台挂了一阵、内存里那张
+    # 已经被淘汰时，靠它去账本认回来（见 `_ledger_find`）。
+    job_id = str(request.args.get("job") or "").strip()
     if at <= 0 and not rec:
         return jsonify({"ok": False, "error": "没给时间"}), 400
     from app.features.chat import routes as chat_routes
@@ -2055,6 +2163,12 @@ def api_adopt():
             for job in _JOBS.values():
                 if job.get("rec") == rec and job.get("owner") == owner:
                     return jsonify({"ok": True, "job": _public(job)})
+    # ①b 内存里没有 → 去账本里认（2026-12-01，原因见 `_ledger_find`）：
+    #     这条兜底专门接「页面挂后台、回来时任务已被淘汰 / 服务重启过」那张图，
+    #     图其实在盘上、账本里有 tag+file，不该让它变成一句「这张没了」。
+    _lrow = _ledger_find(rec=rec, job=job_id, owner=owner)
+    if _lrow:
+        return jsonify({"ok": True, "job": _lrow})
     best = None
     with _JOBS_LOCK:
         for job in _JOBS.values():

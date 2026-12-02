@@ -480,7 +480,10 @@
         .then(once);
     }
     function once() {
-      return global.WSGen.adopt(t, id).then(function (d) {
+      /* 第三个参数是记录里存着的任务号（2026-12-01）：页面在后台挂了很久、
+         内存里那张早被淘汰时，服务端靠它去账本（`state/gen_pad.jsonl`）里
+         把「其实已经跑完」的图认回来。 */
+      return global.WSGen.adopt(t, id, (rec && rec.job) || "").then(function (d) {
         if (d && d.ok && d.job) return d.job;
         return --left > 0 ? again() : null;
       })["catch"](function () {

@@ -42,15 +42,51 @@
 
   /* 参考图挂在用户气泡后面，形状跟豆包一样：一条缩略图带，右上角能删。
      它只是「这一轮要带着的图」，真正发送时把 id 一起交给后端。 */
-  function localError(anchor, text) {
-    var host = anchor && anchor.parentNode;
+
+  /* 红字提示（2026-12-01 修）：以前只在「下一次报错」时才删旧的那条，
+     上传成功、删图、发送都不会清，也没有超时——失败一次就永远挂在那儿，
+     用户看到的「左下角红字一直在」就是这个。现在：
+     · 成功/删图/发送都主动调 `killError()`
+     · 12 秒自动消失
+     · 右侧给个 ✕ 能立刻关掉 */
+  var errTimer = null;
+
+  function errHost() {
+    return (el.bar && el.bar.parentNode) || null;
+  }
+
+  function killError(host) {
+    var h = host || errHost();
+    if (h) {
+      var old = h.querySelector(".ref-error");
+      if (old) old.remove();
+    }
+    if (errTimer) { clearTimeout(errTimer); errTimer = null; }
+  }
+
+  function localError(anchor, text, kind) {
+    /* `anchor` 传进来的已经是「要挂红字的那一层」（upload 给的 `errHost()` 就是
+       bar 的父节点）。这里**不能再往上取 parentNode**，否则红字挂到爷爷层、
+       `killError()` 查爸爸层，成功/发送时清不掉——2026-12-01 实测就踩了：传大图
+       成功之后旧红字一直不消失。 */
+    var host = anchor || errHost();
     if (!host) return;
-    var old = host.querySelector(".ref-error");
-    if (old) old.remove();
+    killError(host);
     var msg = document.createElement("p");
-    msg.className = "ref-error";
-    msg.textContent = text;
+    msg.className = "ref-error" + (kind ? " ref-error-" + kind : "");
+    /* 文字和关闭键分开塞：`textContent` 赋值后 append 按钮，避免覆盖 */
+    var span = document.createElement("span");
+    span.textContent = text;
+    msg.appendChild(span);
+    var x = document.createElement("button");
+    x.type = "button";
+    x.className = "ref-error-x";
+    x.setAttribute("aria-label", "关掉这条提示");
+    x.textContent = "✕";
+    x.addEventListener("click", function () { killError(host); });
+    msg.appendChild(x);
     host.appendChild(msg);
+    errTimer = setTimeout(function () { killError(host); }, 12000);
   }
 
   function paintRef(item) {
@@ -91,6 +127,7 @@
   /* 加一张参考图（画廊「画同款」、输入栏＋相册、替换漫画参考都走这里） */
   function addRef(item) {
     if (!item || !item.id) return;
+    killError();   // 图挂上了，说明上一次失败已经翻篇
     /* 用户又选了一次同一张（相册重传、又点了一次画同款）：把之前恢复出来
        的「不算数」标记摘掉——他这次是真的要带上这张了。 */
     var had = S.refs.filter(function (r) { return r.id === item.id; })[0];
@@ -126,6 +163,7 @@
      已经拼进用户气泡的那份由 `addUser(text, refs)` 画的 `.bubble-refs`
      负责，它没有 `data-ref`，不会误删。 */
   function commit() {
+    killError();   // 图已经发出去了，之前「没传上」的红字不该继续挂着
     global.sessionStorage.removeItem("ws_same_pending");
     global.sessionStorage.removeItem("ws_same_result");
     var ids = S.refs.map(function (r) { return r.id; });
@@ -169,6 +207,7 @@
 
   /* 撤掉一张：输入栏的缩略图、消息里那张参考卡、存档里那条记录一起删 */
   function drop(id) {
+    killError();   // 换上别的图了，旧图那条失败提示就没意义
     global.sessionStorage.removeItem("ws_same_pending");
     global.sessionStorage.removeItem("ws_same_result");
     S.refs = S.refs.filter(function (o) { return o.id !== id; });
@@ -262,24 +301,63 @@
   // ── 上传参考图 ────────────────────────────────────────
 
   /* 浏览器里先缩到长边 1600 再传：原图几 MB 顺着上行推过隧道一张要十几秒，
-     缩完 150KB 上下，服务端也就不用再编一次（见 gallery.append_upload）。 */
+     缩完 150KB 上下，服务端也就不用再编一次（见 gallery.append_upload）。
+
+     2026-12-01 修（用户报「10MB 的图传不上去」）：原来是「缩一次就传，解不开就
+     原样传」。两个漏洞：
+     ① `im.onerror` 直接 `resolve(file)` —— 超大图（边长 >8192）或 HEIC 解不开时
+        等于**完全没压缩**，原图顺着隧道硬推，推不动就报「网络断了」；
+     ② 只有一档 1600/0.9，压完若仍偏大也照传，没有兜底。
+     现在：三档梯度降（长边 / webp 质量），压到 ≤ 1.2MB 为止；解不开直接 reject，
+     由调用方给一句「换 JPG/PNG」的人话，不再偷偷传原图。 */
+  var MAX_UPLOAD_BYTES = 1.2 * 1024 * 1024;
+  var SHRINK_STEPS = [[1600, 0.9], [1280, 0.8], [1024, 0.7]];
+
   function shrink(file) {
-    return new Promise(function (resolve) {
+    return new Promise(function (resolve, reject) {
       var url = URL.createObjectURL(file);
       var im = new Image();
       im.onload = function () {
         var w = im.naturalWidth, h = im.naturalHeight;
-        var k = Math.min(1, 1600 / Math.max(w, h));
-        var cv = document.createElement("canvas");
-        cv.width = Math.round(w * k);
-        cv.height = Math.round(h * k);
-        cv.getContext("2d").drawImage(im, 0, 0, cv.width, cv.height);
-        URL.revokeObjectURL(url);
-        cv.toBlob(function (b) { resolve(b || file); }, "image/webp", 0.9);
+        var i = 0;
+        function step() {
+          if (i >= SHRINK_STEPS.length) {
+            URL.revokeObjectURL(url);
+            reject(new Error("too_big"));
+            return;
+          }
+          var cfg = SHRINK_STEPS[i++];
+          var k = Math.min(1, cfg[0] / Math.max(w, h));
+          var cv = document.createElement("canvas");
+          cv.width = Math.max(1, Math.round(w * k));
+          cv.height = Math.max(1, Math.round(h * k));
+          cv.getContext("2d").drawImage(im, 0, 0, cv.width, cv.height);
+          cv.toBlob(function (b) {
+            if (!b) {
+              /* 少数浏览器（老 Safari）不支持 canvas → webp，会回 null；
+                 还有档就继续降，降到底仍拿不到就按「读不了」处理，
+                 别谎报成「图太大」 */
+              if (i >= SHRINK_STEPS.length) {
+                URL.revokeObjectURL(url);
+                reject(new Error("decode"));
+                return;
+              }
+              step();
+              return;
+            }
+            if (b.size <= MAX_UPLOAD_BYTES) {
+              URL.revokeObjectURL(url);
+              resolve(b);
+              return;
+            }
+            step();
+          }, "image/webp", cfg[1]);
+        }
+        step();
       };
       im.onerror = function () {
         URL.revokeObjectURL(url);
-        resolve(file);
+        reject(new Error("decode"));
       };
       im.src = url;
     });
@@ -288,8 +366,11 @@
   function upload(file) {
     if (!file) return;
     pending++;
+    /* 新一次上传先把上回的红字清掉：否则「传失败一次，再传成功」之后
+       旧红字还挂着，看着像这次也没传上 */
+    killError();
     var tip = global.WSChat.busyNote("正在传参考图…");
-    var errorHost = el.bar && el.bar.parentNode;
+    var errorHost = errHost();
     shrink(file).then(function (blob) {
       var fd = new FormData();
       fd.append("file", blob, (file.name || "ref").replace(/\.[^.]+$/, "") + ".webp");
@@ -305,19 +386,38 @@
     }).then(function (d) {
       if (tip) tip.remove();
       if (!d || !d.ok) {
-        localError(errorHost, "参考图没传上去：" + ((d && d.error) || "网络断了"));
+        var e = (d && d.error) || "";
+        if (/超过|太大|过大|too (large|big)/i.test(e)) {
+          localError(errorHost, "参考图没传上去：" + e, "size");
+        } else if (e) {
+          localError(errorHost, "参考图没传上去：" + e, "server");
+        } else {
+          localError(errorHost, "参考图没传上去：服务端没回话，再点一次试试", "net");
+        }
         return;
       }
+      killError(errorHost);   // 成功就把上次的失败提示清掉
       // 私有 reference 不创建 work/item，前端只保存 ref_id 和私有 URL。
       if (d.ref_id) {
         addRef({ id: d.ref_id, ref_id: d.ref_id, url: d.url || imageUrl(d) });
         syncHint();
         return;
       }
-      localError(errorHost, "参考图传上去了，但服务端没有返回 ref_id");
-    }).catch(function () {
+      localError(errorHost, "参考图传上去了，但服务端没有返回 ref_id", "server");
+    }).catch(function (err) {
       if (tip) tip.remove();
-      localError(errorHost, "参考图没传上去，网络断了一下");
+      /* 按真实原因分四种话，别一律说「网络断了」——用户看到的「网络有问题」
+         很多时候其实是图太大或格式解不开 */
+      var m = (err && err.message) || "";
+      if (m === "too_big") {
+        localError(errorHost, "这张图压完还是超过 1.2MB，先裁小或另存成 JPG 再传",
+                   "size");
+      } else if (m === "decode") {
+        localError(errorHost, "这张图浏览器读不了（可能是 HEIC 或像素尺寸过大），"
+                   + "先另存成 JPG/PNG 再传", "decode");
+      } else {
+        localError(errorHost, "参考图没传上去，网络断了一下，再点一次重试", "net");
+      }
     }).then(function () { pending--; });
   }
 

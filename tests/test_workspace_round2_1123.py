@@ -108,10 +108,17 @@ class TestChatPersists(unittest.TestCase):
         self.assertIn("function resume", create)
 
     def test_job_missing_is_reported_not_spinning(self):
-        """进程重启后任务号没了：要说清楚，不能一直转圈。"""
+        """进程重启后任务号没了：要说清楚，不能一直转圈。
+
+        2026-12-01 改文案：宽容期到点后先按记录 id / 任务号去 adopt 精确认一次
+        （后端会翻账本兜底），真认不到才提示「服务端已经查不到这张——先刷新
+        看看」，并且**不再挂「重画」按钮**（那颗按钮点一下就是一发真提交）。
+        所以这里认的是新文案；"不再一直转圈"这个意图没变。
+        """
         # 「任务号查不到」这个判定跟着轮询一起搬到了 gen_flow.js
         flow = _read("js/gen_flow.js")
-        self.assertIn("服务重启过", flow)
+        self.assertIn("服务端已经查不到", flow)
+        self.assertIn("judgeDead", flow)
 
 
 class TestLoginEntry(unittest.TestCase):

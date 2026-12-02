@@ -63,7 +63,7 @@ class TestQuoteCarriesPromptOnTheFrontend(unittest.TestCase):
 
 
 class TestQuoteSkipsImageToImage(unittest.TestCase):
-    """后端有 anchor 就走 `_translate`，绝不进 `_revise`。"""
+    """后端有 anchor 就走轻模板 `_web_translate`，绝不进 `_revise`。"""
 
     def _decide(self, ctx, skill="anima-line"):
         from app.features.image import routes as r
@@ -86,7 +86,7 @@ class TestQuoteSkipsImageToImage(unittest.TestCase):
             calls["body"] = body
             return dict(body, id="J1", ts=0, state="queued"), ""
 
-        with mock.patch.object(dg, "_translate", fake_translate), \
+        with mock.patch.object(dg, "_web_translate", fake_translate), \
                 mock.patch.object(dg, "_llm_target", lambda *a, **k: (None, None, False)), \
                 mock.patch.object(r, "_web_revise", fake_revise), \
                 mock.patch.object(dg, "_tags_with_request", fake_tags), \

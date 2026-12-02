@@ -177,8 +177,8 @@
   animation: ws-in .2s ease-out both;
 }
 
-/* 卡片内容区：图卡、漫画卡共用这一层壳 */
-.card-body { min-width: 0; }
+/* 卡片内容区：图卡、漫画卡共用这一层壳（relative 给渠道角标当定位框） */
+.card-body { min-width: 0; position: relative; }
 
 /* ── 还没出图的那张：只剩一行字（2026-11-24）─────────────
    用户原话：「网络报错或者已经有一张在排队了，都是使用一个大卡片显示的，
@@ -313,8 +313,8 @@
   justify-content: space-between;
   gap: 10px;
   padding: 8px 2px 0;
+  position: relative;   /* ⋯ 菜单的定位框（菜单样式在 pill.css） */
 }
-
 .card .acts[hidden] { display: none; }
 
 .card .acts button {

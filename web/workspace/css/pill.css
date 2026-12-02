@@ -140,6 +140,80 @@
   color: #cecbf6;
   box-shadow: 0 1px 3px rgba(0, 0, 0, .35);
 }
+
+/* ── 渠道角标 + ⋯ 菜单（2026-12-01）───────────────────────
+   用户要「出完图知道这张用的什么渠道」、「引用挪到卡片右下角」、以及豆包
+   那种「点点点」入口。样式跟着胶囊一起放在本文件：chat.css 已经贴着 600 行
+   硬线，这批东西也只跟底栏（.card .acts）有关。 */
+
+/* 图上左上角的小角标：只给看不给点。深底白字，浅色 / 深色主题都清楚，
+   也不会挡住预览和长按存图。 */
+.skill-tag {
+  position: absolute;
+  left: 8px;
+  top: 8px;
+  max-width: 72%;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(18, 20, 26, .66);
+  color: #fff;
+  font-size: 11.5px;
+  line-height: 1.55;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, .18);
+  z-index: 2;
+}
+
+/* ⋯ 菜单：浮在底栏上方、右对齐。定位框是 .card .acts（chat.css 里那条
+   `position: relative`）；`.card` 本身没有 overflow:hidden，不会被裁。 */
+.acts-menu {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  min-width: 186px;
+  max-width: 260px;
+  padding: 6px;
+  border: 1px solid var(--hair);
+  border-radius: 14px;
+  background: var(--card);
+  box-shadow: var(--shadow-2);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: ws-in .16s ease-out both;
+}
+
+/* 菜单里的按钮要盖掉 `.card .acts button` 那套胶囊皮肤（边框 / 32px / 药丸
+   圆角），否则几行看起来像一排药。 */
+.card .acts .acts-menu button {
+  height: auto;
+  min-height: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  box-shadow: none;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  justify-content: flex-start;
+  gap: 8px;
+  text-align: left;
+}
+
+.card .acts .acts-menu .menu-skill { background: var(--card-2); }
+.card .acts .acts-menu .menu-k { color: var(--text-dim); }
+.card .acts .acts-menu .menu-skill b {
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.card .acts .acts-menu .menu-del { color: var(--danger); }
+.card .acts .acts-menu .menu-del.is-armed { font-weight: 600; }
 [data-theme="dark"] .card-line.is-queue .stop-run:active {
   background: rgba(255, 255, 255, .22);
 }

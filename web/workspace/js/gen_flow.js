@@ -69,6 +69,9 @@
 
   /* 出图：把占位块换成真图，记下 file，挂上三个按钮。 */
   function showImage(card, job) {
+    /* 同一张卡可能被两条路同时认领（tick 里看 status + 回到前台时的 heal），
+       两边都走到这里就会往卡里塞第二张图。已经有图 / 没有文件名就直接收工。 */
+    if (!card || !job || !job.file || card.img) return;
     var img = global.WSShot.shotEl(job.file);
     /* 这一次 error 多半不是图丢了（2026-11-27 实测）：`fit=1m` 要现场把
        9.6 MB 的原图缩成 WebP，服务端到 22:40:32 才回 200，手机端加载先
@@ -154,7 +157,7 @@
   }
 
   /* 失败 / 超时：卡住给重试，普通失败给重画。 */
-  function fail(card, msg, stuck) {
+  function fail(card, msg, stuck, noRetry) {
     disarmStop(card);
     card.since = 0;
     card.noted = "";
@@ -169,7 +172,7 @@
       card.note.hidden = true;
     }
     if (card.acts) { card.acts.innerHTML = ""; card.acts.hidden = true; }
-    failUserLine(card, msg || "这张没画出来，点重画再来一次");
+    failUserLine(card, msg || "这张没画出来，点重画再来一次", noRetry);
     /* 没出图的卡退回空闲态，别留 3:4 的大空壳；出过图的留图不动。 */
     if (card.ph) {
       card.ph.remove();
@@ -216,12 +219,12 @@
 
   /* 把失败提示贴到这张卡对应的用户消息下。找不到（存档重放还没配对）
      就不画——宁可少一条提示，也不刷屏。点重画时由重排流程撤掉它。 */
-  function failUserLine(card, msg) {
+  function failUserLine(card, msg, noRetry) {
     var host = card.userNode;
     if (!host || !global.WSCard) return;
     global.WSCard.failLine(host, msg, function () {
       if (card && H.redraw) H.redraw(card);
-    });
+    }, noRetry);
   }
 
   /* 出图后那三个按钮（「重画 / 下载」的落点在 chat.js），这里只转发。 */
@@ -506,6 +509,96 @@
     return n;
   }
 
+  /* 回到前台先自愈一次（2026-12-01）。
+
+     用户的实际用法：提交完把浏览器滑到后台，等 QQ 收到图再回来。手机 / 浏览器
+     在后台会把下面这个 2 秒定时器停掉，等于「没人去问状态」；回来那一刻，内存
+     里的任务可能已经被淘汰、或服务端重启过，tick 一查就是「查不到」——可图其实
+     早就写进账本和服务端存档了。
+
+     所以回到前台别先信 status：拿每张卡的记录 id（+ 任务号）去 `/api/gen/adopt`
+     精确认一次。认到 done 直接铺图，认到还在跑就把任务号接回来继续轮询。同一张
+     卡 60 秒内只问一次，别每次切页都打接口。 */
+  var HEAL_MIN_MS = 60 * 1000, HEAL_MAX = 8;
+
+  function heal() {
+    var cards = S().cards, todo = [], now = Date.now();
+    if (!cards || !cards.forEach) return 0;
+    cards.forEach(function (c) {
+      if (!c || !c.rec || c.img) return;
+      if (c.rec.err || c.rec.file) return;
+      if (!c.rec.job && !c.rec.id) return;
+      if (c.healAt && now - c.healAt < HEAL_MIN_MS) return;
+      todo.push(c);
+    });
+    todo.slice(0, HEAL_MAX).forEach(function (c) {
+      c.healAt = now;
+      global.WSGen.adopt(0, c.rec.id || "", c.rec.job || c.job || "")
+        .then(function (d) {
+          if (!d || !d.ok || !d.job) return;
+          var j = d.job;
+          if (j.state === "done" && j.file) {
+            disarmStop(c); showImage(c, j); forget(c);
+            return;
+          }
+          if (j.state === "error" || j.state === "cancelled") {
+            disarmStop(c); fail(c, j.error || "这张没出来"); forget(c);
+            return;
+          }
+          if (!j.id) return;
+          /* 还在跑：把任务号接回来（可能和原来那个不是同一个），继续轮询 */
+          if (c.job && c.job !== j.id) delete S().pending[c.job];
+          c.job = j.id;
+          c.rec.job = j.id;
+          S().pending[j.id] = c;
+          armStop(c);
+          startPoll();
+          tick();
+        })["catch"](function () { /* 问不到就交给 tick 那条宽容期，别在这里猜 */ });
+    });
+    return todo.length;
+  }
+
+  /* 宽容期到了、status 里还是没有这张：别直接判死。
+
+     先按记录 id / 任务号去 `adopt` 精确认一次（后端现在会翻账本，见
+     `_ledger_find`）——页面挂后台时图往往已经画好了，只是内存里那张被淘汰。
+     真认不到才给一句提示，而且**不挂「重画」按钮**：那颗按钮点一下就是一发
+     真提交，用户就是这么「多跑一张」的。 */
+  function judgeDead(card, id) {
+    if (!card || card.judging) return;
+    card.judging = true;
+    var rec = card.rec || {};
+    global.WSGen.adopt(0, rec.id || "", rec.job || card.job || id || "")
+      .then(function (d) {
+        card.judging = false;
+        var j = d && d.ok && d.job;
+        if (j && j.state === "done" && j.file) {
+          disarmStop(card); showImage(card, j); forget(card);
+          return;
+        }
+        if (j && (j.state === "error" || j.state === "cancelled")) {
+          disarmStop(card); fail(card, j.error || "这张没出来"); forget(card);
+          return;
+        }
+        if (j && j.id) {                 // 还活着，只是换了个任务号
+          card.job = j.id;
+          if (card.rec) card.rec.job = j.id;
+          S().pending[j.id] = card;
+          armStop(card);
+          startPoll();
+          return;
+        }
+        fail(card, "页面挂太久了，服务端已经查不到这张——先刷新一下页面看看，"
+                 + "很可能图早就画好了", true, true);
+        forget(card);
+      })["catch"](function () {
+        card.judging = false;
+        fail(card, "查不到这张的状态，先刷新一下页面看看", true, true);
+        forget(card);
+      });
+  }
+
   function tick() {
     var S0 = S();
     if (!Object.keys(S0.pending).length) {
@@ -542,8 +635,9 @@
             return;
           }
           delete S0.pending[id];
-          fail(card, "服务重启过，这张没了，点重试再排一次", true);
-          forget(card);
+          /* 宽容期到了：先精确问一次服务端（会翻账本），认不到再给提示。
+             原来这里直接 fail + 「点重试」，页面挂后台回来时就是这么多跑一张的。 */
+          judgeDead(card, id);
           return;
         }
         card.graceUntil = 0;
@@ -624,11 +718,17 @@
   }
 
   global.addEventListener("pageshow", function () {
+    /* 先自愈再轮询（2026-12-01）：切走期间没人问状态，回来这一下要把
+       「已经画完但没接上」的接回来，而不是一进去就按 status 猜。 */
+    if (H.state) heal();
     if (H.state && Object.keys(S().pending).length) { startPoll(); tick(); }
     // 手机把标签页挂起过：这期间产生的记录可能没推上去，回来先补一次。
     if (global.WSStore && global.WSStore.resync) global.WSStore.resync();
   });
   document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) {
+      if (H.state) heal();
+    }
     if (!document.hidden && H.state && Object.keys(S().pending).length) {
       startPoll();
       tick();
@@ -662,6 +762,7 @@
        清干净，否则旧键会在旧任务收尾时把新任务的键一起带走。 */
     forget: forget,
     rewatch: rewatch,
+    heal: heal,
     startPoll: startPoll,
     stopPoll: stopPoll,
     tick: tick,

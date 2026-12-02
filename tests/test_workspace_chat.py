@@ -693,7 +693,7 @@ load("card.js"); load("gen_flow.js"); load("redraw.js");
 let again = 0;
 const card = {acts:new El(), node:new El(), say(){}, skill:"s"};
 w.WSCard.buildActs(card, "", {again(){again++;}, download(){}});
-const button = card.acts.children[2];   // 复制 / 下载 / 重画
+const button = card.acts.children[1];   // 复制 / 重画 / 引用 / ⋯（2026-12-01 起重画在第二颗）
 button.click(); button.click();
 assert.equal(again, 1, "同一颗重画按钮连点只收一次");
   let retries = 0, submits = 0, dropped = 0;

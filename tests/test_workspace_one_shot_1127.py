@@ -166,7 +166,7 @@ class LostImageTest(unittest.TestCase):
     def test_ref_without_image_does_not_fall_back_to_text(self):
         from app.features.image import routes as R
         from app.features.image import direct_gen as dg
-        with mock.patch.object(dg, "_translate") as tr, \
+        with mock.patch.object(dg, "_web_translate") as tr, \
              mock.patch.object(dg, "_tags_with_request") as tags, \
              mock.patch.object(R, "_owner_key", return_value="__test__"):
             with self.assertRaises(RuntimeError) as ctx:
@@ -181,7 +181,7 @@ class LostImageTest(unittest.TestCase):
         from app.features.image import routes as R
         from app.features.image import direct_gen as dg
         with mock.patch.object(
-                dg, "_translate", return_value={"skill": "silver", "prompt": "P"}), \
+                dg, "_web_translate", return_value={"skill": "silver", "prompt": "P"}), \
              mock.patch.object(R, "_owner_key", return_value="__test__"):
             got = R._web_decide("画只猫", "silver", [],
                                 {"images": [], "refs": [], "qq": "10001"})

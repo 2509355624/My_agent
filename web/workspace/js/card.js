@@ -92,7 +92,10 @@
   /* 用户那条消息下面的失败提示：一条为限，点重画就撤掉。
      失败不再往 AI 卡片里堆红色警告 + 重试按钮（反复点会刷屏），
      改成贴着用户蓝色气泡给一行轻提示，用户一看就知道是哪句没画出来。 */
-  function failLine(host, msg, onRetry) {
+  /* `noRetry`（2026-12-01）：只是提示、不该引导重跑时（典型是「页面挂太久，
+     服务端查不到这张了，但图可能早就画好」），给一句纯文字，不挂「重画」按钮
+     ——那颗按钮一点就是一发真提交，后端去重只在限定窗口内才拦得住。 */
+  function failLine(host, msg, onRetry, noRetry) {
     if (!host || !host.parentNode) return null;
     var line = host._failLine;
     if (!line || line.parentNode !== host.parentNode) {
@@ -103,6 +106,7 @@
       var b = document.createElement("button");
       b.type = "button";
       b.className = "user-fail-btn";
+      if (noRetry) b.hidden = true;
       b.textContent = "重画";
       b.addEventListener("click", function () {
         // 连点只认第一下：重画会撤掉这条消息，按钮来不及拿回来之前再点
@@ -131,6 +135,7 @@
        失败还是可以再点一次重画）。 */
     var btn = line.querySelector(".user-fail-btn");
     if (btn) {
+      btn.hidden = !!noRetry;      // 复用这一行时也按这次的来（见 noRetry 说明）
       btn.disabled = false;
       btn.textContent = "重画";
       btn.title = "";
@@ -274,6 +279,13 @@
     'stroke="currentColor" stroke-width="2.2" stroke-linecap="round">' +
     '<path d="M12 3.2a8.8 8.8 0 1 1-6.2 2.6"/></svg>';
 
+  /* 「⋯」（2026-12-01 用户参照豆包的三个点点点）：底栏只留四个键，渠道和
+     删除收进这个菜单里。 */
+  var ICON_DOTS =
+    '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">' +
+    '<circle cx="5.6" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/>' +
+    '<circle cx="18.4" cy="12" r="1.8"/></svg>';
+
   /* 卡片底部三个按钮：复制提示词 | 引用这张图改 | 换种子重画。
      它们原来紧贴在一起（都是小圆圈、间距 8px），用户反馈「很容易误触」——
      改成两边是纯文字按钮、中间是图标按钮，中间留空推开，一个管复制
@@ -348,6 +360,108 @@
     btn.setAttribute("aria-label", tip);
     btn.innerHTML = ICON_AGAIN + "<span>" + label + "</span>";
     btn.blur();
+  }
+
+  /* ── 渠道（2026-12-01 用户要的）──────────────────────────
+     用户原话：出完图想知道「这张用的哪个渠道」，历史图也一样。数据本来就有
+     （`card.skill` / 存档 `m.skill`，出图那一刻记的），这里只负责让人看见：
+
+       · 图上左上角一枚小角标（一眼扫得到，不吃点击、不挡操作）；
+       · 底栏「⋯」菜单第一行再写一遍，点一下能复制渠道名。
+     渠道为空的老记录（字段缺失）就整个不显示，不写「未知」。 */
+  function channelName(card) {
+    var id = (card && card.skill) || "";
+    if (!id) return "";
+    var list = (global.WSChat && global.WSChat.skillList)
+      ? global.WSChat.skillList() : null;
+    var c = (list || []).filter(function (x) { return x.id === id; })[0] || {};
+    if (c.label && c.label !== id) return c.label + " " + id;
+    return id;
+  }
+
+  function tagSkill(card) {
+    if (!card || card._skillTag || !card.body || !card.skill) return;
+    var tag = document.createElement("span");
+    tag.className = "skill-tag";
+    tag.textContent = channelName(card);
+    tag.title = "这张图用的渠道";
+    card.body.appendChild(tag);
+    card._skillTag = tag;
+  }
+
+  function closeMenu(card) {
+    if (card._menu && card._menu.parentNode) card._menu.parentNode.removeChild(card._menu);
+    card._menu = null;
+    if (card._menuOff) {
+      global.document.removeEventListener("pointerdown", card._menuOff, true);
+      card._menuOff = null;
+    }
+  }
+
+  /* 点「⋯」打开的小浮层：渠道一行 + 引用 + 删除。
+     `pointerdown` 捕获阶段挂在 document 上，点别处就收；`setTimeout` 是为了
+     不在「打开这一下」的同一次点击里就把自己关掉。 */
+  function actsMenu(card, hooks) {
+    if (card._menu) { closeMenu(card); return; }
+    var m = document.createElement("div");
+    m.className = "acts-menu";
+
+    var nm = channelName(card);
+    if (nm) {
+      var row = document.createElement("button");
+      row.type = "button";
+      row.className = "menu-skill";
+      row.title = "点一下复制渠道名";
+      row.innerHTML = '<span class="menu-k">渠道</span><b></b>';
+      var b = row.querySelector("b");
+      if (b) b.textContent = nm;
+      row.addEventListener("click", function () {
+        copyText(nm);
+        closeMenu(card);
+        if (global.WSChat && global.WSChat.busyNote) {
+          global.WSChat.busyNote("已复制渠道名：" + nm, 1600);
+        }
+      });
+      m.appendChild(row);
+    }
+
+    function item(label, fn) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "menu-item";
+      btn.textContent = label;
+      btn.addEventListener("click", function () { closeMenu(card); fn(); });
+      m.appendChild(btn);
+    }
+    if (hooks.quote) item("引用这张图改", function () { hooks.quote(card); });
+    if (hooks.del) {
+      /* 删除照旧「点两次」才动手（删记录不可逆，误触不该让一整轮消失）；
+         只是入口从底栏挪进这里，第一次点变红字，第二次才真删。 */
+      var del = document.createElement("button");
+      del.type = "button";
+      del.className = "menu-item menu-del";
+      del.textContent = "删除这条";
+      var armed = false;
+      del.addEventListener("click", function () {
+        if (armed) { closeMenu(card); hooks.del(card); return; }
+        armed = true;
+        del.textContent = "再点一次就删掉";
+        del.classList.add("is-armed");
+      });
+      m.appendChild(del);
+    }
+    if (!m.childElementCount) return;
+
+    card.acts.appendChild(m);
+    card._menu = m;
+    card._menuOff = function (e) {
+      if (!m.contains(e.target)) closeMenu(card);
+    };
+    setTimeout(function () {
+      if (card._menu === m && card._menuOff) {
+        global.document.addEventListener("pointerdown", card._menuOff, true);
+      }
+    }, 0);
   }
 
   /* 访客额度用完了：任何「再来一张」的入口都只给一句人话，不发请求。 */
@@ -438,10 +552,21 @@
       if (hooks.again) hooks.again(card);
     });
 
+    /* 底栏顺序（2026-12-01 用户拍板）：复制（左）｜重画｜引用（回勾，右下）｜
+       ⋯（最右）。删除从底栏挪进 ⋯ 菜单——底栏少一颗危险键，手指不容易点串。 */
     card.acts.appendChild(copy);
-    card.acts.appendChild(quote);
     card.acts.appendChild(again);
-    delBtn(card, hooks);
+    card.acts.appendChild(quote);
+
+    var dots = document.createElement("button");
+    dots.type = "button";
+    dots.className = "act act-icon act-dots";
+    dots.title = "更多：这张的渠道、引用、删除";
+    dots.setAttribute("aria-label", "更多");
+    dots.innerHTML = ICON_DOTS;
+    dots.addEventListener("click", function () { actsMenu(card, hooks); });
+    card.acts.appendChild(dots);
+    tagSkill(card);
   }
 
   /* 「删除这条」（2026-11-30 用户要的）：一次点击不直接删，先变成红字「再点

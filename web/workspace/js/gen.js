@@ -64,9 +64,13 @@
   /* 认领一条已经排上的任务。`rec` 是记录 id（2026-11-27）：带上它服务端就能
      精确认人，连**已经画完**的那张也接得回来——只按时间问的话，done 的任务
      不在认领范围里，大退重进就只剩「这条没跑完就断了」。 */
-  function adopt(at, rec) {
+  function adopt(at, rec, job) {
     var q = "at=" + encodeURIComponent(at || 0);
     if (rec) q += "&rec=" + encodeURIComponent(rec);
+    /* `job`（2026-12-01）：记录里存着的那条任务号。页面挂到后台一阵、内存里
+       那张已被淘汰（或服务重启过）时，服务端靠它去账本里把「其实已经跑完」
+       的图认回来——只带记录 id 也行，但账本老行没有 rec 列，多带一个更稳。 */
+    if (job) q += "&job=" + encodeURIComponent(job);
     return global.WSApi.get(BASE + "/adopt?" + q);
   }
 
