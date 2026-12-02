@@ -352,8 +352,8 @@ def chat():
         }
         try:
             reply = str(llm.call_llm(
-                messages, provider=PERSONA_PROVIDER or None,
-                model=PERSONA_MODEL or None, strict=False,
+                messages,
+                # 2026-12-02 统一调度：跟随管理页「全局文本模型调度」
                 max_tokens=800, temperature=0.8) or "").strip()
             if not reply:
                 raise RuntimeError("empty model reply")

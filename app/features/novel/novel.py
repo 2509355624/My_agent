@@ -615,8 +615,10 @@ def _call(messages, max_tokens, temperature, opts=None, timeout=None):
     _before = llm.current_usage()
     _out = llm.call_llm(
         messages,
-        provider=o.get("provider", PERSONA_PROVIDER or None),
-        model=o.get("model", PERSONA_MODEL or None),
+        # 2026-12-02 统一调度：opts 没指定就走管理页「全局文本模型调度」，
+        # 不再默认钉中转站——前台切官方时，小说也跟着走官方。
+        provider=o.get("provider") or None,
+        model=o.get("model") or None,
         strict=bool(o.get("strict", False)),
         max_tokens=max_tokens,
         temperature=temperature,

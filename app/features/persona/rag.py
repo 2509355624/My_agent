@@ -1246,14 +1246,12 @@ def distill(turns, custom=None, card_name="角色", epoch=0, batch_id=""):
     if custom is not None:
         llm.set_custom_override(custom)
     try:
-        # 链头照样是公用中转站 V4 Pro，玩家的自定义模型只是第二段。
-        kw = {}
-        if PERSONA_PROVIDER:
-            kw["provider"] = PERSONA_PROVIDER
-        if PERSONA_MODEL:
-            kw["model"] = PERSONA_MODEL
+        # 链头跟随管理页「全局文本模型调度」（2026-12-02 统一调度）。
+        # 以前这里钉死 PERSONA_PROVIDER：前台已经切到官方，后台提炼线程还
+        # 在撞中转站，2026-12-02 12:09 那次 401 就是这么把整批记忆丢掉的
+        # （连续两次失败 → 丢弃这批）。
         raw = llm.call_llm([{"role": "user", "content": prompt}],
-                           temperature=0.2, max_tokens=1600, **kw)
+                           temperature=0.2, max_tokens=1600)
     except Exception:                                    # noqa: BLE001
         log.exception("记忆提炼调用失败 %s-%s", start, end)
         return None

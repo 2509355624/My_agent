@@ -27,6 +27,7 @@ from app.features.qq import bill as qq_bill
 # 写成 `from app.integrations import vision` 会在调用处炸 AttributeError:
 # 'function' object has no attribute 'default_prompt'。
 from app.integrations import vision as vision_mod
+from app.integrations import vision_probe
 from app.features.comic import routes as comic_api
 from app.features.comic import moss_api
 from app.features.image import routes as gen_api
@@ -490,6 +491,38 @@ def put_llm_settings_api():
     if error:
         return jsonify({"error": error}), 400
     return jsonify({"ok": True, "effective": effective})
+
+
+@app.route("/api/llm/vision-probe", methods=["POST"])
+def post_llm_vision_probe():
+    """实测某一个 (provider, model) 到底能不能读图（切换模型时调）。
+
+    单家单发、**不走降级链**：走链的话终点是 DeepSeek 官方，测出来永远是「能」，
+    等于没测。判据是让模型读出图里的固定串「4271」。
+    返回 {"ok", "result": {vision, reason, detail, elapsed}}；探测本身不抛错。
+    """
+    if not _admin_allowed():
+        return jsonify({"error": "管理接口默认只允许本机访问"}), 403
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "请求体必须是 JSON 对象"}), 400
+    pid = str(data.get("provider") or "").strip().lower()
+    model = str(data.get("model") or "").strip()
+    if pid not in PROVIDERS:
+        return jsonify({"error": "未知 provider：%s" % (pid or "(空)")}), 400
+    return jsonify({"ok": True, "result": vision_probe.probe(pid, model)})
+
+
+@app.route("/api/llm/vision-probe")
+def get_llm_vision_probe():
+    """查历史探测结果（不重新发图）：?provider=deepseek&model=deepseek-flash"""
+    if not _admin_allowed():
+        return jsonify({"error": "管理接口默认只允许本机访问"}), 403
+    pid = request.args.get("provider", "").strip().lower()
+    model = request.args.get("model", "").strip()
+    if pid and model:
+        return jsonify({"ok": True, "result": vision_probe.cached(pid, model)})
+    return jsonify({"ok": True, "results": vision_probe.all_cached()})
 
 
 @app.route("/api/agents")

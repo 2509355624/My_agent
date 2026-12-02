@@ -379,8 +379,8 @@ def _judge(text, hits):
             {"role": "user",
              "content": ch_line + JUDGE_TMPL % ("\n".join(lines), text)}]
     try:
-        raw = llm.call_llm(msgs, timeout=JUDGE_TIMEOUT,
-                           provider=PERSONA_PROVIDER, model=PERSONA_MODEL)
+        # 2026-12-02 统一调度：跟随管理页「全局文本模型调度」（这是文本判定，不是出图渠道）
+        raw = llm.call_llm(msgs, timeout=JUDGE_TIMEOUT)
     except Exception:                                  # noqa: BLE001
         log.warning("角色库判定调用失败，按 skip 处理", exc_info=True)
         return {"action": "skip", "channel": "", "why": "判定失败"}

@@ -175,23 +175,46 @@ def looks_like_refusal(text):
     return bool(_REFUSE_CN_RE.search(t) and not _TAGLIKE_RE.search(t))
 
 
+def _vision_chain_text():
+    """当前生效的视觉降级链（运行期可改，改完下一张图就生效）。
+
+    2026-12-02 起由管理页「全局模型调度」的视觉槽管：默认
+    `cx_a1b2c3d4:hy4flash,deepseek:deepseek-flash`（先试中转站，官方兜底）。
+    读不到就用模块常量，行为与改动前一致。
+    """
+    try:
+        from app.core.config.llm import get_llm_settings
+        return str(get_llm_settings().get("vision_chain") or VISION_FALLBACK_CHAIN)
+    except Exception:                    # noqa: BLE001
+        return VISION_FALLBACK_CHAIN
+
+
+def vision_fallback_enabled():
+    """视觉槽「走不走降级链」。关掉 = 只打主选，识图失败这一轮就没图。"""
+    try:
+        from app.core.config.llm import get_llm_settings
+        return bool(get_llm_settings().get("vision_fallback_enabled", True))
+    except Exception:                    # noqa: BLE001
+        return True
+
+
 def _chain_candidates(primary_pid, primary_model):
     """识图要依次尝试的 (provider, model) 列表——选中的那家排第一。
 
     第一项就是管理页/.env 选的（可能是 ollama/llama 本地），后面接
-    VISION_FALLBACK_CHAIN 里去掉重复的云端家。model 传空串 = 用那家的默认
-    模型（describe 会自己回落 cfg["model"]）。
+    视觉降级链（运行期可改）里去掉重复的云端家。model 传空串 = 用那家的
+    默认模型（describe 会自己回落 cfg["model"]）。
 
     链项允许写成 `provider` 或 `provider:model`（2026-11-25）。带 model 的写法
-    是给「这家有用多个模型、只有其中一个能读图」准备的——中间站记得默认是
-    grok-4.5（纯文本），留空回落到它等于白试一次。
+    是给「这家有用多个模型、只有其中一个能读图」准备的——中转站默认是 grok-4.5
+    （纯文本），留空回落到它等于白试一次。
 
     为什么允许「本地失败 → 掉云端」：本地模型跑内存、速度慢且可能没 pull，
     失败就整轮看不到图；掉云端至少能把图读出来。用户要的是「降级链」，不是
     「本地专用锁」。
     """
     out = [(primary_pid, primary_model)]
-    for item in VISION_FALLBACK_CHAIN:
+    for item in str(_vision_chain_text() or "").split(","):
         pid, _, model = str(item or "").partition(":")
         pid = pid.strip()
         model = model.strip()
@@ -200,30 +223,54 @@ def _chain_candidates(primary_pid, primary_model):
         if pid not in PROVIDERS:
             continue                     # 配置里没这家（被删了）就跳过
         out.append((pid, model))
-    return out
+
+    if primary_pid == "deepseek":
+        # 用户口径（2026-12-02）：主选就是官方 = 官方就是终点，不再往下退。
+        # 「官方一旦出问题，整个就出问题」，没有更后面的兜底可言。
+        return out[:1]
+
+    # 非官方主选：官方永远排链尾，中间的中转站项排前面。
+    official = [c for c in out if c[0] == "deepseek"]
+    others = [c for c in out if c[0] != "deepseek"]
+    if official:
+        return others + [official[0]]
+    return others + [("deepseek", "deepseek-flash")]
 
 
 def active_choice(agent_id=None):
-    """当前生效的识图 (provider, model)。管理页没配过 = 走 .env 那两个常量。
+    """当前生效的识图 (provider, model)。
 
-    每次调用都重读 settings（agent_store.load_settings 自带 mtime 缓存），
-    所以在管理页切完立刻生效，不用重启进程。**故意不在 import 时定格**——
-    定格了就等于又变成要改 .env + 重启的老路。
+    优先级（2026-12-02 起）：
+      1) 单个 agent 自己配的 `vision_model`（`agents/<id>/settings.json`）
+      2) 管理页「全局模型调度」的视觉槽（runtime_settings.json）
+      3) .env 的 VISION_PROVIDER / VISION_MODEL
 
-    返回的 model 允许是空串：意思是「该 provider 的默认模型」（如 deepseek
-    不指定 model 时用它自己的 deepseek-flash）。
+    每次调用都重读，所以在管理页切完立刻生效，不用重启进程。**故意不在 import
+    时定格**——定格了就等于又变成要改 .env + 重启的老路。
+
+    返回的 model 允许是空串：意思是「该 provider 的默认模型」。
     """
+    per_pid, per_model = "", ""
     try:
-        from app.core import agents
         from app.core import agents as agent_store
-        pid, model = agent_store.vision_choice(agent_id or QQ_AGENT_ID)
+        per_pid, per_model = agent_store.vision_choice(agent_id or QQ_AGENT_ID)
     except Exception:                    # noqa: BLE001
-        # 配置层坏了不该让识图跟着挂——退回 .env，行为与改动前完全一致。
-        log.warning("读识图选择失败，改用 .env 的配置", exc_info=True)
-        return (VISION_PROVIDER, VISION_MODEL)
-    if not pid:
-        return (VISION_PROVIDER, VISION_MODEL)
-    return (pid, model)
+        # 配置层坏了不该让识图跟着挂——继续往全局槽 / .env 退。
+        log.warning("读识图选择失败，继续读全局视觉槽", exc_info=True)
+
+    if per_pid:                          # 1) 单 agent 覆盖优先（用户拍板保留）
+        return (per_pid, per_model)
+
+    try:                                 # 2) 全局视觉槽
+        from app.core.config.llm import get_llm_settings
+        g = get_llm_settings()
+        g_pid = str(g.get("vision_provider") or "")
+        if g_pid:
+            return (g_pid, str(g.get("vision_model") or ""))
+    except Exception:                    # noqa: BLE001
+        log.warning("读全局视觉槽失败，退回 .env 配置", exc_info=True)
+
+    return (VISION_PROVIDER, VISION_MODEL)   # 3) .env，行为与改动前一致
 
 
 def audit_choice():
@@ -595,6 +642,9 @@ def describe(data_url, timeout=None, prompt=None, provider=None, model=None):
         if primary_pid not in PROVIDERS:
             raise RuntimeError("识图 provider 未配置：%r" % primary_pid)
         candidates = _chain_candidates(primary_pid, primary_model)
+        if not vision_fallback_enabled():
+            # 关掉降级 = 只打主选，识图失败这一轮就没图，不偷偷换家花钱
+            candidates = candidates[:1]
         last_exc = None
         for i, (pid, mdl) in enumerate(candidates):
             try:

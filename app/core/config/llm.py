@@ -285,6 +285,40 @@ def provider_vision(provider=None, model=None):
     return bool(cfg.get("vision"))
 
 
+# ─── 全局模型调度（2026-12-02）─────────────────────────
+# 管理页「全局」区把原来分散的三层配置收成两个槽：
+#   文本槽 = LLM_PROVIDER + LLM_MODEL，管角色扮演 / 编剧 / 记忆提炼 / 小说 /
+#            漫画脚本 / QQ 机器人 / 工作台提示词
+#   视觉槽 = LLM_VISION_PROVIDER + LLM_VISION_MODEL，只管识图那一路
+#
+# 为什么模型名要单独存一个键：原来只存 provider，型号永远取 PROVIDERS 里的默认，
+# 「同一家换型号」只能改 .env 再重启。空串 = 用该 provider 的默认型号，保持旧行为。
+LLM_MODEL = os.getenv("LLM_MODEL", "").strip()
+
+# 文本槽「走不走降级链」：关掉 = 只打选中的那一个，失败直接报错，**绝不偷偷落到
+# 付费的官方**。用户 2026-12-02 拍板的口径——中转站挂了宁可这一轮不回话，也不
+# 拿站主的余额顶上。
+LLM_FALLBACK_ENABLED = os.getenv("LLM_FALLBACK_ENABLED", "1").strip() != "0"
+
+# 视觉槽主选（空 = 没选，回落 .env 的 VISION_PROVIDER / VISION_MODEL，行为不变）
+LLM_VISION_PROVIDER = os.getenv("LLM_VISION_PROVIDER", "").strip()
+LLM_VISION_MODEL = os.getenv("LLM_VISION_MODEL", "").strip()
+
+# 视觉槽默认链：先试中转站里能读图的那个型号，再落到官方。
+# 2026-12-02 实测（state/probe_vision_chain.py，真实发图）：
+#   cx_a1b2c3d4:hy4flash    → HTTP 503 capacity_full（中转站识图这一路当前不可用）
+#   deepseek:deepseek-flash → 0.6s 正确读出图里的文字（官方这个型号真能读图）
+#   deepseek:deepseek-v4-pro → 回「无法读取这张图片」（**同 provider 不同型号能力不同**，
+#                              所以判定必须精确到 model，不能只看 provider 的 vision 开关）
+LLM_VISION_CHAIN = os.getenv(
+    "LLM_VISION_CHAIN",
+    "cx_a1b2c3d4:hy4flash,deepseek:deepseek-flash")
+
+# 视觉槽「走不走降级链」：用户 2026-12-02 拍板——视觉也走降级链、官方当最终兜底；
+# 关掉就只打主选，识图失败这一轮看不到图，不偷偷换家花钱。
+LLM_VISION_FALLBACK_ENABLED = os.getenv("LLM_VISION_FALLBACK_ENABLED", "1").strip() != "0"
+
+
 def get_llm_settings():
     """当前生效的 LLM 设置 = 代码默认值 + 运行期覆盖。
 
@@ -313,9 +347,37 @@ def get_llm_settings():
             value = cast(default)
         return max(low, min(high, value))
 
+    model = str(patch.get("LLM_MODEL", LLM_MODEL) or "").strip()
+    if not model:
+        model = str(PROVIDERS.get(provider, {}).get("model") or "")
+
+    def flag(key, default):
+        """开关读值：兼容 true/false、"1"/"0"、1/0 三种落盘写法。"""
+        raw = patch.get(key, "1" if default else "0")
+        if isinstance(raw, bool):
+            return raw
+        return str(raw).strip().lower() not in ("0", "false", "no", "off", "")
+
+    v_pid = str(patch.get("LLM_VISION_PROVIDER", LLM_VISION_PROVIDER) or "").strip().lower()
+    if v_pid and v_pid not in PROVIDERS:
+        v_pid = ""                 # 渠道被删了就当作没选，下面回落 .env
+    v_model = str(patch.get("LLM_VISION_MODEL", LLM_VISION_MODEL) or "").strip()
+    if not v_model and v_pid:
+        v_model = str(PROVIDERS[v_pid].get("model") or "")
+    v_chain = patch.get("LLM_VISION_CHAIN", LLM_VISION_CHAIN)
+    if not isinstance(v_chain, str):
+        v_chain = LLM_VISION_CHAIN
+
     return {
         "provider": provider,
+        "model": model,
         "fallback_chain": chain,
+        "fallback_enabled": flag("LLM_FALLBACK_ENABLED", LLM_FALLBACK_ENABLED),
+        "vision_provider": v_pid,
+        "vision_model": v_model,
+        "vision_chain": v_chain,
+        "vision_fallback_enabled": flag("LLM_VISION_FALLBACK_ENABLED",
+                                        LLM_VISION_FALLBACK_ENABLED),
         "request_timeout": num("LLM_REQUEST_TIMEOUT", LLM_REQUEST_TIMEOUT, float, 5, 600),
         "judge_timeout": num("LLM_JUDGE_TIMEOUT", LLM_JUDGE_TIMEOUT, float, 5, 600),
         "fallback_ttl": num("LLM_FALLBACK_TTL", LLM_FALLBACK_TTL, float, 0, 86400),
@@ -337,7 +399,13 @@ _RUNTIME_NUM = {
     "LLM_RETRY_DELAY": (float, 0, 30),
     "LLM_RETRY_BUDGET": (float, 0, 600),
 }
-_RUNTIME_KEYS = set(_RUNTIME_NUM) | {"LLM_PROVIDER", "LLM_FALLBACK_CHAIN"}
+_RUNTIME_KEYS = set(_RUNTIME_NUM) | {
+    "LLM_PROVIDER", "LLM_FALLBACK_CHAIN",
+    # 全局模型调度（2026-12-02）：文本槽的型号、两个槽各自的降级开关、视觉槽
+    "LLM_MODEL", "LLM_FALLBACK_ENABLED",
+    "LLM_VISION_PROVIDER", "LLM_VISION_MODEL", "LLM_VISION_CHAIN",
+    "LLM_VISION_FALLBACK_ENABLED",
+}
 
 
 def validate_llm_patch(patch):
@@ -357,7 +425,31 @@ def validate_llm_patch(patch):
                 return None, "未知 provider：%s" % pid
             clean[key] = pid
             continue
-        if key == "LLM_FALLBACK_CHAIN":
+        if key == "LLM_VISION_PROVIDER":
+            pid = str(value).strip().lower()
+            if pid and pid not in PROVIDERS:
+                return None, "未知 provider：%s" % pid
+            clean[key] = pid
+            continue
+        if key in ("LLM_MODEL", "LLM_VISION_MODEL"):
+            text = str(value).strip()
+            if len(text) > 200:
+                return None, "%s 太长" % key
+            clean[key] = text
+            continue
+        if key in ("LLM_FALLBACK_ENABLED", "LLM_VISION_FALLBACK_ENABLED"):
+            if isinstance(value, bool):
+                clean[key] = 1 if value else 0
+                continue
+            low = str(value).strip().lower()
+            if low in ("1", "true", "yes", "on"):
+                clean[key] = 1
+            elif low in ("0", "false", "no", "off", ""):
+                clean[key] = 0
+            else:
+                return None, "%s 只能是 0 或 1" % key
+            continue
+        if key in ("LLM_FALLBACK_CHAIN", "LLM_VISION_CHAIN"):
             text = str(value).strip()
             if len(text) > 1000:
                 return None, "降级链太长"

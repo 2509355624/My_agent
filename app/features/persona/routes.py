@@ -143,7 +143,7 @@ def persona_models_api():
     只读白名单，**不暴露 provider / base_url / key**：那是站主的东西。
     前端拿 `id` / `label` / `note` 画一排按钮，选中后随每轮 body 带 `model`。
     """
-    cur = persona.current_model()
+    cur = persona.display_model()
     return jsonify({
         "ok": True,
         "models": [{"id": m["id"], "label": m.get("label") or m["id"],

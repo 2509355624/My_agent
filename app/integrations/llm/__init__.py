@@ -386,10 +386,18 @@ def get_effective_config(provider=None, model=None):
     if provider not in PROVIDERS:
         provider = default_pid if default_pid in PROVIDERS else LLM_PROVIDER
     cfg = PROVIDERS[provider]
+    default_model = cfg["model"]
+    if provider == default_pid:
+        # 全局文本槽可以选到具体型号（deepseek-flash 能读图、v4-pro 不能），
+        # 没点名 model 时就用槽里那个，而不是 provider 的出厂默认。
+        try:
+            default_model = str(_settings().get("model") or "") or default_model
+        except Exception:                # noqa: BLE001  配置坏了退回 provider 默认
+            pass
     return {
         "provider": provider,
         "base_url": cfg["base_url"],
-        "model": model or cfg["model"],
+        "model": model or default_model,
         "api_key": cfg["api_key"],
         # 自定义中转站（2026-10-22）：只有它们会写这一项。内置几家一律空串，
         # 请求体里就一个字都不多带——不能因为加了这么个功能，让火山/DeepSeek
@@ -853,14 +861,36 @@ def candidates(provider=None, model=None, require_vision=False, strict=False):
     了就照原样全试一遍：「全都不可用」意味着情况变了（比如额度刚到账），
     直接报错不如重试一轮。
     """
+    settings = _settings()
     head = None
     pid = (provider or "").strip().lower()
     if pid in PROVIDERS:
         head = (pid, (model or "").strip() or PROVIDERS[pid]["model"])
+    elif not pid:
+        # 调用方没点名 = 用管理页「全局文本模型调度」那一格（2026-12-02）。
+        # 全局槽从「只有 provider」扩成「provider + 型号」，这里必须补链头：
+        # 不补的话链头仍是链字符串第一项，选中的型号永远轮不到。
+        g_pid = str(settings.get("provider") or "").strip().lower()
+        if g_pid in PROVIDERS:
+            head = (g_pid, (model or "").strip()
+                    or str(settings.get("model") or "").strip()
+                    or PROVIDERS[g_pid]["model"])
 
-    # 严格模式：只有链头，一条链尾都不接。_DEAD 也不查——用户明确选了这个模型，
-    # 之前失败过是上一轮的事，这一轮照样发，失败直接把异常抛上去。
-    if strict and head:
+    # 严格模式：只有链头，一条链尾都不接。_DEAD 也不查——用户明确选了它，
+    # 之前失败过是上一轮的事，这一轮照样发。
+    if head and strict:
+        return [head]
+
+    # 全局“关掉降级链”：只约束**没点名 provider**的通用调用。
+    # 调用方点名了 provider（角色扮演白名单、群友免费层、临时指定），说明那条
+    # 链路有自己的链规则，不能被这个全局开关一刀切——否则玩家手选中转站时，
+    # 连官方的兜底都会被砍掉（2026-12-02 实测就是这个症状）。
+    if head and not pid and not settings.get("fallback_enabled", True):
+        if require_vision and not (head[0] == _PERSONA_CUSTOM_PID
+                                   or provider_vision(*head)):
+            raise RuntimeError(
+                "模型 %s/%s 不能读图，且已关闭降级链（管理页「全局模型调度」）"
+                % head)
         return [head]
 
     # 2026-11-09：扮演链路的链尾换成玩家自己的模型，**不接全局降级链**。
@@ -883,6 +913,16 @@ def candidates(provider=None, model=None, require_vision=False, strict=False):
         except Exception:                # 账本挂了不能拦住聊天
             log.warning("[persona] 计费闸门读取失败，跳过付费段", exc_info=True)
         tail = customs + paid if getattr(_custom_ctx, "paid_after", False) else paid + customs
+        # 2026-12-02 用户拍板：链尾固定补一条**站主付费官方**兜底。
+        #
+        # 原先「防站主掏钱」把 tail 只留成「玩家自定义 + 代充付费」，两者都空时
+        # 链里就只剩玩家点的那一家。公用中转站 401/502（今天 12:09 实况）时，
+        # 网页角色扮演直接整轮断掉，没有任何可退的地方——这就是「没法降级到
+        # 我自己付费的 DeepSeek」。
+        # 现在玩家选中转站模型时，中转站挂了会自动退到官方；中转站正常时仍然
+        # 先走中转站（省钱不变）。玩家的自定义模型 / 代充段仍排在官方前面。
+        if not any(c[0] == "deepseek" for c in tail):
+            tail = list(tail) + [("deepseek", "deepseek-flash")]
     else:
         tail = parse_chain(_settings()["fallback_chain"])
     chain = ([head] if head else []) + tail

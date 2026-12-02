@@ -95,14 +95,40 @@ def set_model_override(model_id):
 
 
 def current_model():
-    """本线程此刻真正会用哪个模型（白名单里的那条记录）。"""
+    """本线程此刻真正会用哪个模型（白名单里的那条记录）。
+
+    优先级：玩家在本线程自选的白名单模型 → **跟随管理页「全局文本模型调度」**。
+
+    2026-12-02 起不再回落到写死的 PERSONA_MODEL_DEFAULT：那条钉在中转站上，
+    前台已经切到 DeepSeek 官方，角色扮演/编剧/记忆提炼照样去撞中转站——
+    12:09 那次 401 就是这么把一整批压缩记忆丢掉的。空 provider 表示「跟随全局」，
+    llm_bridge 见到空值就不会覆盖链头，由 candidates() 用全局槽。
+    """
     got = persona_model_of(getattr(_MODEL_LOCAL, "model", ""))
     if got:
         return got
-    got = persona_model_of(PERSONA_MODEL_DEFAULT) or persona_model_of(PERSONA_MODEL)
-    if got:
-        return got
-    return {"id": PERSONA_MODEL, "label": PERSONA_MODEL, "provider": PERSONA_PROVIDER}
+    return {"id": "", "label": "跟随全局", "provider": ""}
+
+
+def display_model():
+    """给前端高亮用：没人自选时，把全局文本槽映射成白名单里的同款。
+
+    与 `current_model()` 分开：后者会被 `llm_bridge` 当成本轮模型，不能乱填；
+    这个只读、不参与调用，专供 `/api/persona/models` 画按钮。
+    """
+    cur = current_model()
+    if cur.get("provider"):
+        return cur
+    try:
+        from app.core.config.llm import get_llm_settings
+        s = get_llm_settings()
+        for m in PERSONA_MODELS:
+            if (m.get("provider") == s.get("provider")
+                    and m["id"] == s.get("model")):
+                return dict(m, inherited=True)
+    except Exception:                    # noqa: BLE001
+        pass
+    return {"id": "", "label": "跟随全局", "provider": ""}
 
 
 def _llm_call(messages, **kw):

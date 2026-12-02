@@ -24,13 +24,19 @@ PERSONA_MODEL = os.getenv("PERSONA_MODEL", "deepseek-v4.1-flash").strip()
 # 露出去，等于把站主的 Key 送人。
 # `default` 那个是没选过时的落点。
 PERSONA_MODELS = [
+    # 2026-12-02 用户拍板：站主付费的官方排第一位，覆盖免费中转站。
+    # 中转站今天 502/503/401 三连，公用那一行点了就断，官方必须能兜住。
+    {"id": "deepseek-flash",
+     "label": "DeepSeek 官方",
+     "note": "最快、能读图，本站付费",
+     "provider": "deepseek"},
     {"id": "deepseek-v4.1-flash",
      "label": "V4.1 Flash",
-     "note": "快，写得完整，默认",
+     "note": "公用中转站（免费，可能不稳定）",
      "provider": "cx_a1b2c3d4"},
 ]
 PERSONA_MODEL_DEFAULT = os.getenv("PERSONA_MODEL_DEFAULT",
-                                  "deepseek-v4.1-flash").strip()
+                                  "deepseek-flash").strip()
 
 # 公共免费那一行在页面上显示成什么（2026-11-24）。
 # 它只用来画字：原来前端/admin 侧写死「公用 V4 Pro」，模型一换，这一行就和
