@@ -29,9 +29,14 @@ import uuid
 FIELDS = ("label", "base_url", "model", "api_key", "vision", "needs_key",
           "scope", "reasoning_effort")
 
-# 能接受、但代码里还没有人消费的档位先不放进来：grok 侧实测 `none` 报 400、
-# `minimal` 等同 low，写进下拉只会让人白点一次。
-REASONING_CHOICES = ("", "low", "medium", "high")
+# 能接受、但代码里还没有人消费的档位先不放进来：`minimal` 等同 low，写进下拉
+# 只会让人白点一次。
+#
+# `none`（2026-12-01 加）：DeepSeek 系中转站（hfapi.cloud 的 deepseek-v4.1-flash）
+# 实测唯一能真关掉思考的写法——thinking:{type:disabled} 它直接无视（思考 1971 字
+# 照跑），reasoning_effort:none 则思考 0 字、11.0s → 6.1s。grok 那条线仍然会回
+# 400（见上方注释），所以只是「允许填」，要不要用各家自己定。
+REASONING_CHOICES = ("", "none", "low", "medium", "high")
 
 SCOPES = ("comic", "all")
 

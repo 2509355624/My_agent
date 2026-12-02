@@ -1780,6 +1780,70 @@ _CHANNEL_RULES = _QWEN_RULES + _KREA2_RULES
 # ⚠️ 正文里的字面大括号一律写双份（`.format()` 只认 chan_hint / search /
 # role_block / last_job / recent / text 六个占位符）。改完先跑
 # `test_full_prompt_stays_within_budget`。
+# ── 网页工作台专用轻模板（2026-12-01 用户拍板）──────────────────────
+# 背景：网页「一句话出图」原来复用 QQ 那条 9695 字符的 `_MASTER_TEMPLATE`
+# （渠道对照表 / 漫画契约 / 群聊规则 / 角色库候选 / 搜索资料 / 菜单 / 账本
+# 复刻全在里面），今天实测网页入口均输入 12780 tokens、均 44.6 秒。
+# 用户原话：「网页端最终只是输出一个提示词而已，渠道本身就已经由界面
+# 选定了，给一个轻模板确实是可以的」。所以这里只留「把画面需求写成 tag 串」
+# + 引用改写；渠道由调用方传入，不让模型判。
+# 角色 LoRA 这条路上**不挂**（用户原话：「网页端挂不挂 LoRA 意义不大」），
+# 模板只要求把角色名写成 booru 的写法，靠底模自己认。
+_WEB_TEMPLATE = (
+    "你是生图提示词写手。用户给一句画面需求，你把它写成一段英文 "
+    "danbooru 标签串。\n"
+    "渠道已经由界面定死（{skill}），你**不用判渠道、不用管渠道规则**。\n"
+    "\n"
+    "## 写法\n"
+    "\n"
+    "1. 只要成品：英文、小写、逗号分隔，逗号后一个空格；不要整句叙述、"
+    "不要解释。\n"
+    "2. 开头三个质量词：`masterpiece, best quality, score_7`"
+    "（明显写实 / 摄影向的渠道可省）。\n"
+    "3. 顺序：质量词 → 人数 → 角色（写 booru 的写法，如 `nahida`）→ "
+    "发色瞳色 → 服装 → 动作表情 → 场景光线 → 构图视角。\n"
+    "4. 用户没说的细节按常理补满（服装、姿势、光线），别反问——问一句他"
+    "就多等一轮。\n"
+    "5. 不写渠道名、不写 LoRA、不写权重语法（`::`）。\n"
+    "6. 用户只是在聊、提问、讨论画面 → 回 `{{\"reply\": \"…\"}}`，这轮不画。\n"
+    "7. 给了【引用原词】就是改写它：角色、服装、场景保留，按新需求改动作 /"
+    " 构图 / 镜头。\n"
+    "\n"
+    "【引用原词】\n{anchor}\n"
+    "\n"
+    "【最近几条用户消息】\n{recent}\n"
+    "\n"
+    "【用户】\n{text}\n"
+    "\n"
+    "只输出一行 JSON：`{{\"prompt\": \"英文提示词\"}}` 或 `{{\"reply\": \"…\"}}`。"
+)
+
+
+def _web_translate(text, history=None, skill=None, anchor="", anchor_skill="",
+                   provider=None, model=None, strict=False):
+    """网页工作台的一步出词：轻模板 + 一次调用。
+
+    返回 `{"prompt": …, "skill": …}` 或 `{"reply": …}`；调用失败返回 None。
+    与 `_translate` 的差别：不判渠道、不读角色库、不带渠道规则，输入约 0.5k
+    字符（QQ 那条是 9.7k）。渠道为空时落 `_FALLBACK_SKILL`，保持「界面没选
+    画风也能画」的老行为。
+    """
+    recent = _recent_lines(history, limit=3) or "（无）"
+    anchor_line = anchor or "（无）"
+    if anchor and anchor_skill:
+        anchor_line = "（这张当时用的渠道是 %s）\n%s" % (anchor_skill, anchor)
+    content = _WEB_TEMPLATE.format(
+        skill=(skill or "默认"), recent=recent, anchor=anchor_line,
+        text=text or "")
+    with _llm_scope(provider, model, bool(strict)):
+        data = _ask(content)
+    if not data:
+        return None
+    if data.get("prompt"):
+        data["skill"] = skill or _FALLBACK_SKILL
+    return data
+
+
 _MASTER_TEMPLATE = (
     "你是大大怪，一个生图 AI。用户给画面，你写成提示词调工具画出来；"
     "用户聊天、提问、要提示词，你直接回话。\n"
@@ -2822,7 +2886,8 @@ def _role_key_ok(skill, key):
 
 
 def _translate(text, history, skill=None, weighted=False, no_default=False,
-               doc=None, provider=None, model=None, strict=False, anchor=None):
+               doc=None, provider=None, model=None, strict=False, anchor=None,
+               anchor_skill=""):
     """给本轮转译套上 agent 的模型选择，再跑正文。
 
     正文 `_translate_body` 保持原签名和 `_ask(content)` 单参调用形态，
@@ -2831,14 +2896,19 @@ def _translate(text, history, skill=None, weighted=False, no_default=False,
     `anchor`（2026-11-27）：卡片上「引用」交上来的**那张图当初的提示词**。
     有它就当【上一张】喂给模板（比内存/账本更可信——用户明确指的是这张），
     模型在它上面改词、纯文生图重跑。
+
+    `anchor_skill`（2026-12-01）：被引用那张**当时的渠道**（账本可查）。
+    只当事实写给模型看，不当硬闸门——用户没点名渠道时它会看见
+    「这张当时用的是 X，建议沿用」，换不换仍由模型判。
     """
     with _llm_scope(provider, model, strict):
         return _translate_body(text, history, skill=skill, weighted=weighted,
-                               no_default=no_default, doc=doc, anchor=anchor)
+                               no_default=no_default, doc=doc, anchor=anchor,
+                               anchor_skill=anchor_skill)
 
 
 def _translate_body(text, history, skill=None, weighted=False, no_default=False,
-                    doc=None, anchor=None):
+                    doc=None, anchor=None, anchor_skill=""):
     """一次 LLM 调用 → 生图任务，或一句聊天回复。**所有提示词都由它产出**。
 
     2026-10-05 晚用户拍板重做：**只有一条模板 `_MASTER_TEMPLATE`**（人设 +
@@ -2924,7 +2994,16 @@ def _translate_body(text, history, skill=None, weighted=False, no_default=False,
         # 用户点引用时前端交上来的原词，直接当【上一张】——它比内存 / 账本
         # 里那条更可信，用户明确指的就是这张。模型在它上面改新需求、纯文生图
         # 重跑，整条路不垫图。
-        prev = {"skill": named or "", "prompt": anchor}
+        prev = {"skill": (named or anchor_skill or ""), "prompt": anchor}
+        # 2026-12-01 用户拍板：**不设硬闸门，只把事实说给模型**。引用那张当时
+        # 用的渠道照实写出来，并说明「没点名就建议沿用」——换不换由模型判。
+        # 写进 hint 而不是塞进【上一张】那一行，是因为那行原本只是事实底稿，
+        # 加指令会被下一轮的「再来一张」误读成「必须用这个渠道」。
+        if anchor_skill and not named:
+            hint += ("\n用户引用的是他自己之前画的那张，**当时用的渠道是 %s**。"
+                     "他这轮没点名别的渠道——除非新需求明显换了画风（比如要"
+                     "写实、要另一种风格），否则沿用 %s 去画，别自作主张换渠道。"
+                     "\n" % (anchor_skill, anchor_skill))
     else:
         try:
             prev = _last_job(qq_api.current_session_key())
@@ -3271,6 +3350,11 @@ def _revise(text, data_urls, history, channel=None, at_me=False, doc=None,
     own = bool(anchor_prompt)        # 引用的**是不是自家图**（账本命中）
     if own:
         anchor_note = "是这张图当时的真实提示词（账本可查），最可信"
+        # 2026-12-01：把「这张当时用的渠道」也当事实说出来，不设闸门。
+        # 用户原话：「不要用代码硬闸门，得跟 AI 说一下用户之前用过什么渠道」。
+        if anchor_skill:
+            anchor_note += ("；这张当时用的渠道是 %s，他这次没点名别的渠道时"
+                            "建议沿用，换不换你自己判" % anchor_skill)
         recent = ""
     else:
         anchor_skill, anchor_prompt = "（无）", "（无）"
@@ -3911,8 +3995,22 @@ def decide(own_text, history, voluntary, data_urls=None, at_me=True,
     # 默认 = silver 单图（此前是 anima多图 3 张，用户实测画质不行否掉了）。
     # 这个分支原本就在，不用另加判断。
     src = _quote_merge(quoted, text) if quoted.strip() else text
+    # 2026-12-01 用户报的 bug：引用回执（带 HT 编号）+ 说新需求 → 画出来的是
+    # silver，不是那张原来的渠道。原因就是这一支原来只把引用文本拼进 `src`、
+    # 历史还清空，模型手上**没有任何「这张当时用的什么渠道」**的信息，只能猜，
+    # 而它默认爱猜 silver。账本查得到就把 prompt + 渠道当事实写进模板（不设
+    # 闸门，换不换仍由模型判）。
+    anchor_prompt = anchor_skill = ""
+    if quoted.strip():
+        _ap, _apskill, _seed = _ledger_hit(quoted)
+        if _ap:
+            anchor_prompt, anchor_skill = _ap, _apskill
+            if text:
+                # 回执文字只有编号和「已出图」的壳，没有画面信息，别重复塞一遍。
+                src = text
     data = _translate(src, [] if quoted.strip() else history, doc=doc,
-                      provider=provider, model=model, strict=strict)
+                      provider=provider, model=model, strict=strict,
+                      anchor=anchor_prompt or None, anchor_skill=anchor_skill)
     if data and data.get("reply"):
         return data["reply"]
     if data and data.get("comic"):

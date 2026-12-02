@@ -44,7 +44,7 @@ class _Base(unittest.TestCase):
         self.tr_result = {"skill": "silver", "prompt": "MASTER-OUT"}
         self.tag_result = "TAGS-OUT"
 
-        def _translate(text, hist, skill=None, **k):
+        def _translate(text, hist=None, skill=None, **k):
             self.trans.append({"text": text, "skill": skill, "hist": hist})
             return self.tr_result
 
@@ -80,11 +80,17 @@ class _Base(unittest.TestCase):
         self.dg = direct_gen
         self._orig_tr = direct_gen._translate
         direct_gen._translate = _translate
+        # 2026-12-01 用户拍板：网页「一句话」改走轻模板 `_web_translate`
+        # （约 1k 字符），不再复用 QQ 那条 9.7k 的主模板。同一个桩挂上去，
+        # 下面那些「走一次转译」的断言口径不变。
+        self._orig_light = direct_gen._web_translate
+        direct_gen._web_translate = _translate
         self._orig_tags = direct_gen._tags_with_request
         direct_gen._tags_with_request = _tags
 
     def tearDown(self):
         self.dg._translate = self._orig_tr
+        self.dg._web_translate = self._orig_light
         self.dg._tags_with_request = self._orig_tags
         for p in self._p:
             p.stop()

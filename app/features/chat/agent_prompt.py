@@ -279,6 +279,19 @@ _TOOL_HINTS = [
      "**暖调 `moss-warm`**（光润皮肤 + 光影 sky02 + painterly 三槽：软高光不油、布料有明暗层次、"
      "暖窗光溢到皮肤和白布料上，适合安静室内、白棉布衣服、侧窗光一类题材）；"
      "`anima-guangrun` = 「anima光润」。"
+     "- 2026-12-01 第二批画风渠道（同一套 Anima 双底模骨架，一段 aestheticV11 / Harem16，"
+     "二段 RealSkin 或 AnimeReality；对方说中文名时按右边 id 传 `skill`）："
+     "**蜜桃 `sty-peach` / 琥珀 `sty-amber` / 蜂糖 `sty-honey` / 蜜柑 `sty-mandarin` / "
+     "椰奶 `sty-coconut` / 桂花 `sty-osmanthus` / 藕粉 `sty-lotus` / 麦芽 `sty-malt` / "
+     "姜糖 `sty-ginger` / 栗子 `sty-chestnut` / 红枣 `sty-jujube` / 豆沙 `sty-bean` / "
+     "奶油 `sty-cream`** —— 暖色调、层次分明、脸不容易崩；用户夸过的观感优先推这批。"
+     "- 2026-12-01 下午第三批（机位/光向路线，同属 aestheticV11 一段 + RealSkin 二段）："
+     "**晨光 `sty-noon` / 俯望 `sty-overlook` / 轮廓光 `sty-rimlight` / 窗光 `sty-windowglow` / "
+     "仰拍 `sty-upward` / 特写 `sty-closeup` / 侧光 `sty-sidelight` / 半身 `sty-halfbody` / "
+     "窗台 `sty-sillseat` / 人偶 `sty-doll` / 玻璃 `sty-glass` / 低眉 `sty-bowhead` / "
+     "夕晖 `sty-sunflare` / 樱粉 `sty-blossom` / 雨巷 `sty-rainway` / 街头 `sty-street`** —— "
+     "这一批差异主要在机位与光向（尤其「雨巷」是冷蓝调、「夕晖」是强逆光），"
+     "用户要「冷调/氛围感/逆光」时优先点名这几条。"
      "`moss-sweep` 是内部 20 槽扫描台，**别当画风推荐给对方**。"),
     (("write_file",),
      "- 想创建新 Skill？用 write_file 写入 skill.md / workflow.json"),
@@ -337,7 +350,15 @@ def _build_skill_list(agent_id=None, brief=False):
     if not skill_list:
         return "（暂无）"
     if brief:
-        return "、".join(skill_list)
+        # 中文展示名一起给（2026-12-01）：渠道 id 是 ASCII，用户在 QQ 里说的是
+        # 「糖果」「紫罗兰」「暖调」这种中文名，只列 id 的话 9B 得自己猜对应关系，
+        # 实测会退化成「找不到渠道」。写成 `sty-candy（糖果）` 两个名字都在。
+        names = []
+        for s in skill_list:
+            d = load_skill(s)
+            label = ((d or {}).get("label") or "").strip()
+            names.append(f"{s}（{label}）" if label and label != s else s)
+        return "、".join(names)
     descs = []
     for s in skill_list:
         data = load_skill(s)
@@ -354,7 +375,9 @@ def _build_skill_list(agent_id=None, brief=False):
             kind = "生图" if data.get("workflow") is not None else "写作"
         # 曾经这里还标 [带底模] / [无底模]。2026-09-30 角色底模机制随 SD 渠道
         # 一起下线（代码不再读 character.txt），标签恒为「无底模」，纯噪声 → 去掉。
-        descs.append("- **" + s + "**（" + kind + "）: " + first_line)
+        descs.append("- **" + s + ("（" + (data.get("label") or "").strip() + "）"
+                                  if (data.get("label") or "").strip() else "")
+                     + "**（" + kind + "）: " + first_line)
     return "\n".join(descs) if descs else "（暂无）"
 
 
