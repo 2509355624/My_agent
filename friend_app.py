@@ -184,6 +184,14 @@ def _secure(resp):
     if (request.path or "").startswith("/api/gal/") and \
             resp.headers.get("Cache-Control"):
         return resp
+    # workspace 的 js/css 带 `?v=` 时，5174 已经给了「一年 immutable」
+    # （2026-12-03）。这里不要再改回 no-cache —— 页面壳本身是 no-cache，
+    # 版本号写在 HTML 里，文件内容变了版本号跟着变，不存在看旧样式的坑。
+    # 只有上游明确给了 immutable 才让路；没给版本号的资源仍是 no-cache。
+    if resp.headers.get("Cache-Control") and \
+            "immutable" in resp.headers.get("Cache-Control") and \
+            (request.path or "").startswith("/workspace/"):
+        return resp
     # 图片缓存一年：item id 是一次性的（重传换新 id），同一个 URL 的字节不变，
     # 所以可以 immutable，翻回上一页、第二天再打开都不用重传。原先 10 分钟
     # 等于「每次进来都从头拉一遍」，几十张缩略图全走家用上行，慢得有道理。
@@ -1008,11 +1016,22 @@ def _forward(prefix, sub, allow_guest=False, force_guest=False,
     # 一个都没带——5174 给 `/api/gen/img` 下的 `private, max-age=31536000,
     # immutable` 到了 5175 就被丢掉，浏览器每次刷新都得整张重下，白走一遍
     # 家用上行。ETag / Last-Modified 一起带上，才能协商出 304。
+    #
+    # **Content-Length 不能盲抄**（2026-12-03）：5174 现在给文本响应开 gzip，
+    # `requests` 会自动把 gzip 解成明文（`r.content`），而上游的 Content-Length
+    # 是压缩后的字节数。抄过来浏览器按小长度读，只拿到前半截 →
+    # `r.json()` 解析失败，前端显示「服务器返回看不懂（… 200）」。上游压过就不抄，
+    # 让 Werkzeug 按明文长度自己算。
+    compressed = bool(r.headers.get("Content-Encoding"))
     for h in ("Content-Length", "ETag", "Last-Modified", "Cache-Control",
               "Accept-Ranges", "Content-Range"):
+        if h == "Content-Length" and compressed:
+            continue
         if r.headers.get(h):
             resp.headers[h] = r.headers[h]
-    sess.close()
+    if compressed:
+        # set_data 之后 Werkzeug 会补 Content-Length；显式再确认一遍，别留空。
+        resp.headers["Content-Length"] = str(len(resp.get_data()))
 
     # 把 5174 下发的游客 cookie 转给浏览器（2026-11-03）。
     # 不转的话，游客每发一句话都被当成新游客，永远停在第一轮。
