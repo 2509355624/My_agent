@@ -462,9 +462,21 @@
       c.addEventListener("click", function () {
         var k = c.dataset.chip;
         if (k === "style") { openStyles(); return; }
+        /* 画廊整个换回早期独立页（2026-12-03 用户：「全部换成之前那一套」）。
+           工作台这套是「网格能出预览、点进去详情全白、还只加载最下面几张」，
+           不如直接去 `/gallery` —— 那套详情能看、上传的新图也在最前面。 */
+        if (k === "gallery") { global.location.href = "/gallery"; return; }
         push(k);
       });
     });
+
+    /* 任何「看作品集」的入口（消息卡、我的、存档、参考图）都走同一条：
+       直接去老页面，`#w=` 能定位到那一本。省得两套查看器各修一遍。 */
+    if (global.WSGallery) {
+      global.WSGallery.open = function (w) {
+        global.location.href = "/gallery" + (w && w.id ? "#w=" + w.id : "");
+      };
+    }
 
     el.sheet.addEventListener("click", function (e) {
       if (e.target.closest("[data-close]")) closeStyles();
@@ -498,6 +510,8 @@
       var views = saved && Array.isArray(saved.views) ? saved.views : [];
       S.restoring = true;
       views.forEach(function (v) {
+        /* 画廊已经换回 `/gallery`，刷新后别再把这套子页恢复出来。 */
+        if (v && v.name === "gallery") return;
         if (v && v.name && global.WSViews.titles.hasOwnProperty(v.name)) {
           push(v.name, v.opts || {});
         }
