@@ -7,7 +7,6 @@ import json
 import os
 import logging
 import base64
-import gzip as _gzip
 import ipaddress
 import socket
 import time
@@ -900,41 +899,6 @@ app.register_blueprint(pages.bp)
 
 
 
-
-
-@app.after_request
-def _gzip_text(resp):
-    """文本类响应 gzip（2026-12-03）。
-
-    为什么：工作台壳子 30 个 CSS/JS 共 468KB 纯文本，隧道上要原样从家用上行
-    发出去；压完约 1/4。只在「客户端明说收 gzip + 200 + 不是文件流」时压，
-    分块/带 Range/已经编码过的响应一律跳过，免得把 send_file 的断点续传玩坏。
-    """
-    try:
-        if resp.status_code != 200 or resp.headers.get("Content-Encoding"):
-            return resp
-        if "gzip" not in (request.headers.get("Accept-Encoding") or "").lower():
-            return resp
-        ctype = (resp.headers.get("Content-Type") or "").lower()
-        if not any(k in ctype for k in
-                   ("text/", "javascript", "json", "xml", "svg")):
-            return resp
-        # `send_file` 发的是文件流（direct_passthrough），`get_data()` 对它拿不到
-        # 东西。这些文件是 CSS/JS/HTML，一两百 KB，读进内存再压完全够用；
-        # 带 Range 的部分响应（status 206）上面已经跳过了。
-        if resp.direct_passthrough:
-            resp.direct_passthrough = False
-        data = resp.get_data()
-        if len(data) < 1024:
-            return resp
-        resp.set_data(_gzip.compress(data, 6))
-        resp.headers["Content-Encoding"] = "gzip"
-        # 同一个 URL 对「收了 gzip 的」和「没接受的」是两份内容，必须声明。
-        resp.headers["Vary"] = "Accept-Encoding"
-        resp.headers.pop("Content-Length", None)
-    except Exception:                                  # noqa: BLE001
-        pass
-    return resp
 
 
 @app.after_request

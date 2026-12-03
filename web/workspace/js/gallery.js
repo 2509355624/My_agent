@@ -15,8 +15,7 @@
 
   function listUrl(page) {
     var q = "?page=" + page + "&size=" + SIZE;
-    var u = "/api/gal/list" + q + (S.grp ? "&grp=" + encodeURIComponent(S.grp) : "");
-    return global.WSHard ? global.WSHard.bust(u) : u;   // 强刷那次带 _h，绕开 ETag
+    return "/api/gal/list" + q + (S.grp ? "&grp=" + encodeURIComponent(S.grp) : "");
   }
 
   // ── 顶栏：文件夹横滑标签 ──────────────────────────────
@@ -122,10 +121,11 @@
       img.loading = "lazy";
       img.decoding = "async";
       img.alt = work.title;
-      /* 只要 `s=t`（别带 fit=1m，一屏 24 张会胖 8 倍）。什么时候挂直链、
-         什么时候先批量取，全交给 `gallery_pics.js`：隧道下一屏 24 次往返
-         就是「一张一张往下冒」的根因。 */
-      img.dataset.id = work.cover;
+      /* **只要 `s=t`，不要再带 `fit=1m`**（2026-11-24 用户：「我怀疑你把聊天
+         界面返回 1m 图片的那个讨论用到了我的画廊里面」——他猜对了）。
+         缩略图本身 9KB，加上 fit 就变成 75KB，一屏 24 张多花约 8 倍流量，
+         手机端直接卡成幻灯片。网格只要看得清是哪张，要点开看清晰图走查看器。 */
+      img.src = "/api/gal/img/" + work.cover + "?s=t";
       pic.appendChild(img);
     }
 
@@ -205,7 +205,6 @@
         S.works.push(w);
         el.grid.appendChild(card(w));
       });
-      if (global.WSPics) global.WSPics.fillGrid(el.grid);
 
       S.more = !!d.has_more;
       S.page = page + 1;
@@ -395,9 +394,14 @@
         return;
       }
       v.list = (d.items || []).filter(function (it) { return !it.hidden; });
-      /* 已隐藏的图不进横向轨道（2026-11-24：「点击已隐藏的作品集，看到半透明
-         的图，作品集无法左右滑动」）：它占一屏，滑到那儿没有内容也没有下一步。
-         作品级 can_hide_item 只有详情接口给，补回 v.work——隐藏按钮靠它。 */
+      /* **已隐藏的图不进横向轨道**（2026-11-24 用户：「点击已隐藏的作品集，
+         直接看到半透明的已隐藏的图片，然后作品集无法左右滑动了……站长账号
+         直接看图片被卡死」）。原因不在于半透明，而在于它占了一屏：轨道是
+         `scroll-snap x mandatory`，滑到那张既没有内容、又没有下一步，手指
+         就在原地打转；同时它还会被当成「当前这张」去下载。
+         工作台里站长和群友一样：藏起来的就是不出现，要恢复去管理页。 */
+      /* 作品级的 can_hide_item 只有详情接口给（列表里那份没有），补到
+         `v.work` 上——隐藏按钮显示与否全靠它。 */
       if (d.work) {
         v.work.can_hide_item = !!d.work.can_hide_item;
         v.work.can_hide = !!d.work.can_hide;
@@ -408,14 +412,10 @@
         slide.className = "gv-slide";
         var img = document.createElement("img");
         img.alt = work.title;
-        /* 一条作品可能二三十张：以前这里给每张都挂 src，隧道上就是二三十个
-           请求一起挤，谁先回谁显示。改成只让浏览器加载滑到的那几张。 */
-        img.loading = "lazy";
         img.src = imgUrl(it);
         slide.appendChild(img);
         v.node.track.appendChild(slide);
       });
-      if (global.WSPics) WSPics.warm(v.list.slice(0, 8).map(function (it) { return it.id; }));
 
       // 从「我的 → 收藏」进来时定位到收藏的那张。各来源 idx 口径不一，
       // 按 item id 找位置最稳。

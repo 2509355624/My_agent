@@ -9,7 +9,7 @@ import socket
 import time
 import requests
 from flask import (Flask, request, jsonify, send_from_directory, send_file,
-                   Response, stream_with_context, redirect, make_response)
+                   Response, stream_with_context, redirect)
 from app.core import agents
 from app.core import agents as agent_store
 from app.core import cancel as cancel_mod
@@ -176,27 +176,8 @@ def workspace_page():
 
 @bp.route("/workspace/")
 def workspace_index():
-    """新界面壳体。登录页在 /workspace/index.html。
-
-    **强刷**（2026-12-03 用户：「加一个强刷，现在依旧加载缓慢」）：带 `?hb=…`
-    进来时，把壳子里所有 `?v=…` 换成 `?v=hb<那个值>`。静态资源是按版本号
-    做一年 immutable 的，版本号一变就是全新的 URL —— 浏览器和 Cloudflare
-    都不会再拿旧副本，等于一次性重下整套前端，用来判断「到底是缓存旧了
-    还是线路本来就慢」。不加 `hb` 时还是原来的直发，一分钱开销都不多。
-    """
-    hb = re.sub(r"[^0-9a-zA-Z]", "", (request.args.get("hb") or ""))[:24]
-    if not hb:
-        return send_from_directory(WORKSPACE_DIR, "chat.html")
-    try:
-        with open(os.path.join(WORKSPACE_DIR, "chat.html"), "rb") as f:
-            html = f.read().decode("utf-8")
-    except OSError:
-        return send_from_directory(WORKSPACE_DIR, "chat.html")
-    html = re.sub(r"\?v=[0-9a-zA-Z]+", "?v=hb" + hb, html)
-    resp = make_response(html)
-    resp.headers["Content-Type"] = "text/html; charset=utf-8"
-    resp.headers["Cache-Control"] = "no-cache, no-store"
-    return resp
+    """新界面壳体。登录页在 /workspace/index.html。"""
+    return send_from_directory(WORKSPACE_DIR, "chat.html")
 
 
 @bp.route("/workspace/<path:sub>")
@@ -205,22 +186,6 @@ def workspace_asset(sub):
 
     5174 的 static_folder 指向 web/，本来能直接取到这些文件；这条路由是为了
     让路径口径和 5175 一致（那边没有静态服务，必须显式发），也顺手挡掉路径穿越。
-
-    **带 `?v=` 的给一年 immutable（2026-12-03）**：工作台壳子是 30 个 CSS/JS，
-    原来每个响应都是 `no-cache`，进一次工作台就要跟服务器逐个协商一遍。
-    隧道上单次往返 1.3 秒、6 并发，光这一圈就 5~9 秒白屏——这是「卡在同一个
-    地方」的主因之一。页面里的引用本来就都带版本号（`gallery.js?v=20261127d`
-    这种），改文件就改版本号，所以带 `v` 的可以放心长缓存。没带 `v` 的（手敲
-    地址、老页面）只给 60 秒，避免拿旧文件。
     """
-    ver = request.args.get("v")
-    resp = send_from_directory(WORKSPACE_DIR, sub,
-                               max_age=31536000 if ver else 60)
-    if ver:
-        # 过登录态的私有资源：浏览器可以存，中间的公共代理不能存。
-        # `public` 是 send_file 默认给的，不清掉会变成 public+private 自相矛盾。
-        resp.cache_control.public = False
-        resp.cache_control.private = True
-        resp.cache_control.immutable = True
-    return resp
+    return send_from_directory(WORKSPACE_DIR, sub)
 
