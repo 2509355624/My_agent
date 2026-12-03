@@ -850,7 +850,11 @@
     S.busy = true;
     if (reset) {
       S.page = 1; S.more = true; S.works = []; $("grid").innerHTML = "";
-      restoreWallPos();          // 上次看到第几页，这次一进来就补回去
+      /* 2026-12-03 用户：「画廊这边有 bug，能不能不要定位上次看的位置」
+         ——原来进来要先把上次看到的那几页一页页串行补回来，滑到第 10 页
+         就是 9 次连续列表请求（隧道上 10 秒往上）。现在不还原了，永远
+         从第 1 页开始，第一屏该多快就多快。 */
+      RESTORE = null;
     }
     var photo = isPhoto();
     var q;
@@ -894,8 +898,9 @@
     }).then(function () {
       S.busy = false;
       renderPager();
-      // 还原位置优先：目标那页还没补齐就接着补，补齐了才滚过去；
-      // 还原期间不做「首屏没撑满就自动续载」，否则两路会打架。
+      /* 位置还原已经停用（见上面 reset 分支）：这里剩下的 `RESTORE` 只由
+         `gotoPage()` 设置——用户自己在翻页条里点「第 10 页」时，才需要把
+         中间那几页补出来再滚过去。 */
       if (RESTORE) { pumpRestore(); return; }
       // 首屏没撑满一屏时，IntersectionObserver 只会在页面刚加载时回调一次，
       // 那会儿 busy 还是 true，直接被 return 吞掉；之后 sentinel 一直没离开
