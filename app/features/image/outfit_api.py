@@ -76,6 +76,17 @@ _SKILL_DIR = os.path.join(
     "skills", "_qwen_outfit")
 _WORKFLOW = os.path.join(_SKILL_DIR, "workflow.json")
 
+# 姿势 LoRA（路线③④作者验证过的那一份，159MB，放在 ComfyUI 的 loras 目录里）
+POSE_LORA = "VNCCS_QI2_PoseStudioV1.1.safetensors"
+
+# 本地白模姿势卡（2026-12-03）：skills/pose_library/dolls/index.json + images/
+_POSE_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__))))),
+    "skills", "pose_library", "dolls")
+_POSE_INDEX = os.path.join(_POSE_DIR, "index.json")
+_POSE_CACHE = {"mtime": 0, "rows": []}
+
 _ROOT = state_path("outfit")
 _PER_TOKEN_INFLIGHT = 1          # 每令牌在途 ≤ 1（换装单张低频）
 _ALL_INFLIGHT = 4                # 全局在途 ≤ 4（不抢 QQ/漫画的独木桥）
@@ -102,10 +113,18 @@ _SUBMIT_PER_IP_HOUR = 8          # 每 IP 每小时最多提交 8 张
 PROMPTS = {
     "outfit": ("The woman from Image 1 is wearing the complete outfit from "
                "Image 2, with her face, hair, pose and background unchanged."),
-    "pose": ("Keep the person in the first image unchanged — face, identity, "
-             "outfit and background. Replace only the pose with the pose of the "
-             "person in the second image, matching arm and hand positions and "
-             "body orientation faithfully."),
+    # 2026-12-03 换姿势换成「两句式」：照 VNCCS PoseStudio 作者验证过的写法，
+    # 只讲关系、不堆禁令。
+    # 为什么换：旧版把 face/identity/outfit/background 全锁死，等于先禁止所有
+    # 改动再要求改姿势，模型最省事的解法就是「什么都不改」——本站 2026-11-15
+    # 与 2026-12-03 两次实测都是原图复刻（见 docs 里那份提示词对照记录）。
+    # 背景这次**故意不锁**：白模是纯白底，锁背景会让姿势和构图打架；先让姿势
+    # 准，背景掉白可接受（2026-12-03 用户拍板）。
+    # 图序注意：本站换装是「被换的人」→ image_1（主图，构图/比例由它定），
+    # 「来源」→ image_2，跟作者脚本正好相反，所以两句式的指向也要反过来写。
+    "pose": ("replace the pose of <image 1> with the pose of <image 2>. "
+             "keep the character of <image 1>: her face, hair and the exact "
+             "outfit she is wearing."),
 }
 MODES = tuple(PROMPTS)           # ("outfit", "pose")
 
@@ -178,6 +197,42 @@ def _check_token():
     return k, parsed, None
 
 
+def _pose_cards():
+    """读本地姿势卡索引（按 mtime 缓存，换图不用重启）。→ [{id,name,category,file}]"""
+    try:
+        mtime = os.path.getmtime(_POSE_INDEX)
+    except OSError:
+        return []
+    if _POSE_CACHE.get("mtime") != mtime:
+        try:
+            with open(_POSE_INDEX, encoding="utf-8") as f:
+                data = json.load(f)
+            rows = data.get("poses") if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return []
+        if not isinstance(rows, list):
+            return []
+        _POSE_CACHE.update(mtime=mtime, rows=rows)
+    return _POSE_CACHE.get("rows") or []
+
+
+def _pose_card_file(pid):
+    """姿势卡 id → 磁盘路径。只认索引里登记过的，再兜一层「必须留在卡目录内」。"""
+    if not pid:
+        return None
+    row = next((r for r in _pose_cards() if r.get("id") == pid), None)
+    if not row:
+        return None
+    rel = str(row.get("file") or "")
+    if not rel:
+        return None
+    path = os.path.normpath(os.path.join(_POSE_DIR, rel))
+    root = os.path.realpath(_POSE_DIR)
+    if not os.path.realpath(path).startswith(root):
+        return None
+    return path if os.path.isfile(path) else None
+
+
 def _save_png(fs, dst):
     """上传图统一转 PNG 落盘 + 正 EXIF（复用漫画台的口径，抄一份避免跨模块耦合）。"""
     from PIL import Image, ImageOps
@@ -195,10 +250,29 @@ def _save_png(fs, dst):
 
 
 def _build_workflow(target_name, source_name, mode):
-    """读骨架 → 替两张图 + 提示词 + 种子 → 返回可提交的 workflow dict。"""
+    """读骨架 → 替两张图 + 提示词 + 种子 → 返回可提交的 workflow dict。
+
+    换姿势（2026-12-03）额外两件事，只在 pose 模式生效，换衣服完全不动：
+      * 插 `LoraLoaderModelOnly` 挂 VNCCS_PoseStudio 姿势 LoRA @1.0 —— 不挂的话
+        模型会把人偶图当普通参考、直接无视姿势（作者文档 + 本站实测）；
+      * resolution 1024 → 1248（面积档 ≈1024×1536）。别写 1536：那是边长，
+        Qwen 这个节点收的是面积，写 1536 实测打爆 16G 内存、ComfyUI 直接重启。
+    """
     wf = load_workflow(_WORKFLOW)
     if not wf:
         raise RuntimeError("换装工作流读不出来（服务端缺 skills/_qwen_outfit/workflow.json）")
+    if mode == "pose":
+        wf["15"] = {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {
+                "model": ["10", 0],
+                "lora_name": POSE_LORA,
+                "strength_model": 1.0,
+            },
+        }
+        wf["30"]["inputs"]["model"] = ["15", 0]
+        if "20" in wf and "resolution" in wf["20"].get("inputs", {}):
+            wf["20"]["inputs"]["resolution"] = 1248
     s = json.dumps(wf)
     s = s.replace('"__OUTFIT_TARGET__"', json.dumps(target_name))
     s = s.replace('"__OUTFIT_SOURCE__"', json.dumps(source_name))
@@ -213,6 +287,37 @@ def _build_workflow(target_name, source_name, mode):
 
 # ─── 路由 ────────────────────────────────────────────────
 
+@bp.route("/api/outfit/poses", methods=["GET"])
+def api_poses():
+    """换姿势可选的本地白模姿势卡（只认 index.json 里登记过的，别让路径乱跑）。"""
+    k, parsed, err = _check_token()
+    if err:
+        return err
+    rows = [{"id": r["id"], "name": r.get("name", ""),
+             "category": r.get("category", "")} for r in _pose_cards()]
+    return jsonify({"ok": True, "poses": rows})
+
+
+@bp.route("/api/outfit/poseimg", methods=["GET"])
+def api_poseimg():
+    """姿势卡缩略图：现场压成 webp，别把 0.3MB 的原图挨个怼过隧道。"""
+    k, parsed, err = _check_token()
+    if err:
+        return err
+    pid = (request.args.get("id") or "").strip()
+    path = _pose_card_file(pid)
+    if not path:
+        return "", 404
+    import io
+    from PIL import Image
+    im = Image.open(path)
+    im.thumbnail((240, 320))
+    buf = io.BytesIO()
+    im.convert("RGB").save(buf, "WEBP", quality=80)
+    buf.seek(0)
+    return send_file(buf, mimetype="image/webp")
+
+
 @bp.route("/api/outfit/check", methods=["GET"])
 def api_check():
     """页面打开先探一下令牌（免登录），顺便回固定配置给前端。"""
@@ -226,15 +331,27 @@ def api_check():
 
 @bp.route("/api/outfit/upload", methods=["POST"])
 def api_upload():
-    """收两张图（前端已压到长边 960px），落盘到 state/outfit/<hash>/。"""
+    """收两张图，落盘到 state/outfit/<hash>/。
+
+    2026-12-03 起换姿势可以不传第一张：带 `pose=<卡 id>` 时直接用本地白模姿势卡。
+    手传真人图当姿势源会被模型把参考人拼进来（作者文档 + 本站实测），所以前端
+    默认走卡；留着手传是给「卡里没有的姿势」兜底，提示语里会写明别传真人。
+    """
     k, parsed, err = _check_token()
     if err:
         return err
     a, b = request.files.get("a"), request.files.get("b")
-    if not a or not b:
-        return jsonify({"ok": False, "error": "要传两张图：左边来源、右边被穿的人"}), 400
+    pose_id = (request.form.get("pose") or "").strip()
+    card = _pose_card_file(pose_id) if pose_id else None
+    if pose_id and not card:
+        return jsonify({"ok": False, "error": "姿势卡不存在，刷新页面重选一张"}), 400
+    if not b or not (a or card):
+        return jsonify({"ok": False,
+                        "error": "缺图：姿势源（选卡或传白模）+ 要换姿势的人"}), 400
     # 大小防呆：前端已压到几十 KB，这里挡住误传原图/恶意大包把内存顶爆。
     for fs in (a, b):
+        if fs is None:
+            continue
         try:
             fs.stream.seek(0, os.SEEK_END)
             size = fs.stream.tell()
@@ -246,7 +363,16 @@ def api_upload():
                             "error": "图片太大或为空（单张上限 12MB，传前会压缩）"}), 400
     d = _tdir(k)
     try:
-        _save_png(a, os.path.join(d, "a.png"))
+        if card:
+            # 卡是素体白模，直接复制成 a.png（转一次 PNG 保证口径一致）
+            from PIL import Image
+            im = Image.open(card)
+            im.load()
+            os.makedirs(d, exist_ok=True)
+            im.convert("RGB").save(os.path.join(d, "a.png"), "PNG")
+            im.close()
+        else:
+            _save_png(a, os.path.join(d, "a.png"))
         _save_png(b, os.path.join(d, "b.png"))
     except Exception as e:
         log.warning("换装上传解析失败：%s", e)

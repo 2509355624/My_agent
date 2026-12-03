@@ -80,6 +80,20 @@
   .back { margin-left: auto; color: var(--dim); font-size: 12px;
     text-decoration: none; }
   .back:hover { color: var(--accent); }
+  /* 换姿势的本地白模卡（2026-12-03）：选卡比手传真人图靠谱得多 */
+  .poses{display:none;margin-top:16px;}
+  .poses.show{display:block;}
+  .poses .head{font-size:12.5px;color:var(--dim);margin-bottom:8px;line-height:1.6;}
+  .poses .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(86px,1fr));
+    gap:8px;max-height:320px;overflow-y:auto;padding:2px;}
+  .pcell{border:1.5px solid var(--border);border-radius:10px;overflow:hidden;
+    background:var(--input);cursor:pointer;transition:.15s;}
+  .pcell.on{border-color:var(--accent);}
+  .pcell:hover{border-color:var(--accent);}
+  .pcell img{width:100%;height:104px;object-fit:contain;display:block;background:#fff;}
+  .pcell span{display:block;font-size:10.5px;color:var(--dim);padding:3px 5px;
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+  .pcell.on span{color:var(--accent);}
   @media (max-width: 560px) {
     .wrap { padding: 14px 12px 30px; }
     .card { padding: 12px; }
@@ -121,7 +135,12 @@
     </div>
     <input type="file" id="fileA" accept="image/*">
     <input type="file" id="fileB" accept="image/*">
-    <p class="tip"><b>左：来源；右：被换的人。</b></p>
+    <div class="poses" id="posePick">
+      <div class="head">选一张<b>白模姿势卡</b>当目标姿势（卡里没有的姿势可以点左框自己传白模，
+        <b>别传真人照</b>——模型会把那个人拼进画面）。</div>
+      <div class="grid" id="poseGrid"></div>
+    </div>
+    <p class="tip" id="pairTip"><b>左：来源；右：被换的人。</b></p>
   </div>
 
   <button class="btn" id="go" disabled>开始换装</button>
@@ -148,6 +167,7 @@
   var K = new URLSearchParams(location.search).get("k") || "";
   var mode = "outfit";
   var files = {a:null, b:null};       // {blob, url}
+  var poseId = "", poseLoaded = false; // 换姿势选中的白模卡 id
   var busy = false, curTag = "";
   var UPLOAD_TRIES = 3;               // 上传最多试 3 次（首次 + 自动重传 2 次）
 
@@ -189,6 +209,7 @@
       if(busy) return;
       document.querySelectorAll(".mode").forEach(function(x){ x.classList.remove("on"); });
       b.classList.add("on"); mode = b.getAttribute("data-mode");
+      syncMode();
     });
   });
 
@@ -205,6 +226,10 @@
     shrink(f).then(function(blob){
       if(files[slot] && files[slot].url) URL.revokeObjectURL(files[slot].url);
       files[slot] = {blob:blob, url:URL.createObjectURL(blob)};
+      if(slot === "a"){                      // 手传了就取消选的卡
+        poseId = "";
+        document.querySelectorAll(".pcell").forEach(function(x){ x.classList.remove("on"); });
+      }
       var img = $("img" + slot.toUpperCase());
       img.src = files[slot].url; img.classList.remove("hidden");
       $("slot" + slot.toUpperCase()).classList.add("has");
@@ -245,6 +270,10 @@
       e.stopPropagation();
       if(busy) return;
       files[slot] = null;
+      if(slot === "a"){
+        poseId = "";
+        document.querySelectorAll(".pcell").forEach(function(x){ x.classList.remove("on"); });
+      }
       var img = $("img" + slot.toUpperCase());
       img.classList.add("hidden"); img.src = "";
       var s = $("slot" + slot.toUpperCase()); s.classList.remove("has");
@@ -264,7 +293,62 @@
     }
   });
 
-  function refresh(){ $("go").disabled = busy || !(files.a && files.b); }
+  function refresh(){ $("go").disabled = busy || !((files.a || poseId) && files.b); }
+
+  // 换姿势 = 选本地白模卡；换衣服维持原来「传两张图」。
+  // 姿势源必须是白模素体，真人图会被模型当成「要画的人」拼进去（实测结论）。
+  function syncMode(){
+    var isPose = mode === "pose";
+    $("posePick").classList.toggle("show", isPose);
+    $("pairTip").innerHTML = isPose
+      ? "<b>左：白模姿势卡；右：要换姿势的人（全身图最准）。</b>"
+      : "<b>左：来源；右：被换的人。</b>";
+    var sa = $("slotA");
+    sa.querySelector(".badge").textContent = isPose ? "图 1 · 姿势卡" : "图 1 · 来源";
+    sa.querySelector(".ph").innerHTML = isPose
+      ? "<b>姿势卡</b>下面选一张，或点这里传白模"
+      : "<b>来源</b>点这里选图";
+    if(isPose && !poseLoaded) loadPoses();
+    refresh();
+  }
+
+  function loadPoses(){
+    poseLoaded = true;
+    fetch("/api/outfit/poses?k=" + encodeURIComponent(K))
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        if(!j.ok) return;
+        var g = $("poseGrid"); g.innerHTML = "";
+        if(!j.poses || !j.poses.length){
+          g.innerHTML = '<div style="color:var(--mute);font-size:12.5px">本地还没有姿势卡（skills/pose_library/dolls）</div>';
+          return;
+        }
+        j.poses.forEach(function(p){
+          var d = document.createElement("div");
+          d.className = "pcell"; d.setAttribute("data-id", p.id);
+          var im = document.createElement("img");
+          im.loading = "lazy";
+          im.src = "/api/outfit/poseimg?k=" + encodeURIComponent(K) + "&id=" + encodeURIComponent(p.id);
+          var nm = document.createElement("span"); nm.textContent = p.name || p.id;
+          d.appendChild(im); d.appendChild(nm);
+          d.addEventListener("click", function(){ if(!busy) pickPose(p, d); });
+          g.appendChild(d);
+        });
+      })
+      .catch(function(){ poseLoaded = false; });
+  }
+
+  function pickPose(p, el){
+    poseId = p.id;
+    document.querySelectorAll(".pcell").forEach(function(x){ x.classList.remove("on"); });
+    el.classList.add("on");
+    files.a = null;                       // 手传的白模让位给卡
+    var img = $("imgA");
+    img.src = "/api/outfit/poseimg?k=" + encodeURIComponent(K) + "&id=" + encodeURIComponent(p.id);
+    img.classList.remove("hidden");
+    var s = $("slotA"); s.classList.add("has"); s.querySelector(".ph").style.display = "none";
+    refresh();
+  }
 
   // 上传这一步单独做「自动重传」：网络抖一下 / 手机切后台 / 隧道断一下，
   // 5175 收到半截 multipart 就吐 HTML 400（2026-11-11 实机排查），重传一次
@@ -274,7 +358,10 @@
   // 不清 files），文案告诉用户「直接再点一次即可，不用重新选图」。
   function uploadWithRetry(attempt){
     var fd = new FormData();
-    fd.append("k", K); fd.append("a", files.a.blob, "a.png"); fd.append("b", files.b.blob, "b.png");
+    fd.append("k", K);
+    if(poseId && !files.a){ fd.append("pose", poseId); }
+    else if(files.a){ fd.append("a", files.a.blob, "a.png"); }
+    fd.append("b", files.b.blob, "b.png");
     return fetch("/api/outfit/upload", {method:"POST", body:fd})
       .then(function(r){ return asJson(r, "图片没传完就被断开了"); })
       .catch(function(e){
@@ -290,7 +377,7 @@
   }
 
   $("go").addEventListener("click", function(){
-    if(busy || !(files.a && files.b)) return;
+    if(busy || !((files.a || poseId) && files.b)) return;
     busy = true; refresh(); $("result").classList.remove("show");
     // ⚠️ 上传阶段绝不能关页：两张图还在往服务器传，中途断开 5175 会收到
     // 半截 multipart、直接吐 400，任务根本没提交（2026-11-11 实机排查）。
@@ -362,6 +449,8 @@
     $("asyncHint").classList.remove("show");
     say("就绪 · 可再传两张图");
   });
+
+  syncMode();
 })();
 </script>
 </body>
