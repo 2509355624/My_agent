@@ -2799,6 +2799,18 @@ def process(job):
         if not quiet:
             _notice(job)
         return
+    # 画廊缩略图预热（2026-12-03）：`web/生图页`、`web/moss漫画` 就是画廊的
+    # GALLERY_ROOTS，出图后第一次点进画廊时缩略图本来是现算的（一张 0.2~0.5 秒，
+    # 一屏十几张就是两三秒纯 CPU）。这里顺手排进后台队列，等扫描/点进去缓存
+    # 已经躺在 `state/gallery_cache` 里。排不进去只记日志，不影响出图与投递。
+    try:
+        from app.features.gallery import gallery as _gal
+        wp = [comfy_out.local_output_file(r) for r in names]
+        wp = [p for p in wp if p]
+        if wp:
+            _gal.warm(wp, ("t",))
+    except Exception:
+        log.warning("画廊缩略图预热失败", exc_info=True)
     # 用户在我们等图的这段时间里点了终止（2026-11-23）：图刚出来、还没投递，
     # 这时候停最省事——不置 skill_done，不写「已完成」，网页侧看到的是
     # cancelled 而不是 done，QQ 侧也不会凭空多出这一张。

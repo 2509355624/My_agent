@@ -186,6 +186,22 @@ def workspace_asset(sub):
 
     5174 的 static_folder 指向 web/，本来能直接取到这些文件；这条路由是为了
     让路径口径和 5175 一致（那边没有静态服务，必须显式发），也顺手挡掉路径穿越。
+
+    **带 `?v=` 的给一年 immutable（2026-12-03）**：工作台壳子是 30 个 CSS/JS，
+    原来每个响应都是 `no-cache`，进一次工作台就要跟服务器逐个协商一遍。
+    隧道上单次往返 1.3 秒、6 并发，光这一圈就 5~9 秒白屏——这是「卡在同一个
+    地方」的主因之一。页面里的引用本来就都带版本号（`gallery.js?v=20261127d`
+    这种），改文件就改版本号，所以带 `v` 的可以放心长缓存。没带 `v` 的（手敲
+    地址、老页面）只给 60 秒，避免拿旧文件。
     """
-    return send_from_directory(WORKSPACE_DIR, sub)
+    ver = request.args.get("v")
+    resp = send_from_directory(WORKSPACE_DIR, sub,
+                               max_age=31536000 if ver else 60)
+    if ver:
+        # 过登录态的私有资源：浏览器可以存，中间的公共代理不能存。
+        # `public` 是 send_file 默认给的，不清掉会变成 public+private 自相矛盾。
+        resp.cache_control.public = False
+        resp.cache_control.private = True
+        resp.cache_control.immutable = True
+    return resp
 
