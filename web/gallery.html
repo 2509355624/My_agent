@@ -795,7 +795,12 @@
       if (head.length) {
         prefetch(head.map(function (x) { return x.id; }), mode, 6000).then(function () {
           head.forEach(function (x) {
-            if (!x.el.isConnected || x.el.complete) return;
+            if (!x.el.isConnected) return;
+            /* **别再判 `x.el.complete`**（2026-12-03 用户：「头顶那几个一直
+               不加载、点进作品集全白」）。`<img>` 在没有 `src` 属性的时候
+               `complete` 就是 `true`（规范如此），而首屏这批正是「先不挂
+               src、等批取回来再挂」——于是每个都被判成「已经加载完了」直接
+               skip，src 一辈子没挂上去，永远是灰底。 */
             x.el.src = picSrc(x.id, mode);      // 批取失败会退回直链
           });
         });
