@@ -78,6 +78,11 @@ _WORKFLOW = os.path.join(_SKILL_DIR, "workflow.json")
 
 # 姿势 LoRA（路线③④作者验证过的那一份，159MB，放在 ComfyUI 的 loras 目录里）
 POSE_LORA = "VNCCS_QI2_PoseStudioV1.1.safetensors"
+# 换姿势的出图档（2026-12-03 用户第二次调参：降分辨率 + 20 步）：
+# resolution 是**面积**不是边长，1024 配 2:3 卡出 ≈832×1248；1248 那档折 25 步
+# 要 190~300s，会撞穿队列给 qwen 的 220s 上限，所以两头一起收。
+POSE_RES = 1024
+POSE_STEPS = 20
 
 # 本地白模姿势卡（2026-12-03）：skills/pose_library/dolls/index.json + images/
 _POSE_DIR = os.path.join(
@@ -257,8 +262,10 @@ def _build_workflow(target_name, source_name, mode):
     换姿势（2026-12-03）额外两件事，只在 pose 模式生效，换衣服完全不动：
       * 插 `LoraLoaderModelOnly` 挂 VNCCS_PoseStudio 姿势 LoRA @1.0 —— 不挂的话
         模型会把人偶图当普通参考、直接无视姿势（作者文档 + 本站实测）；
-      * resolution 1024 → 1248（面积档 ≈1024×1536）。别写 1536：那是边长，
-        Qwen 这个节点收的是面积，写 1536 实测打爆 16G 内存、ComfyUI 直接重启；
+      * resolution 按 POSE_RES（现 1024 面积档 ≈832×1248）、步数按 POSE_STEPS
+        （现 20）——两个值都为把单张压进队列给 qwen 的 220s 上限，别再随手调回
+        1248+25（实测 190~300s，会被超时掐掉）。别写 1536 当 resolution：那是
+        边长，节点收的是面积，写 1536 实测打爆 16G 内存、ComfyUI 直接重启；
       * 两张图**对调**：人偶（姿势源）进 image_1、角色进 image_2。姿势 LoRA 是
         按这个顺序训的，顺序反了模型会无视人偶（网页队列实测过）。
         出图尺寸/比例跟随 image_1，所以姿势卡在 upload 阶段就补成 2:3，
@@ -279,7 +286,12 @@ def _build_workflow(target_name, source_name, mode):
         }
         wf["30"]["inputs"]["model"] = ["15", 0]
         if "20" in wf and "resolution" in wf["20"].get("inputs", {}):
-            wf["20"]["inputs"]["resolution"] = 1248
+            wf["20"]["inputs"]["resolution"] = POSE_RES
+        # 步数也从 25 降到 20（2026-12-03 用户拍板）：1248 档 25 步实测 190~300s，
+        # 撞穿队列给 qwen 定的 220s 上限（17:20 那张就死在超时）。
+        # 1024 面积档 + 20 步折算 ≈110s，余量足够；姿势 LoRA 在低步数下仍然认型。
+        if "30" in wf and "steps" in wf["30"].get("inputs", {}):
+            wf["30"]["inputs"]["steps"] = POSE_STEPS
     s = json.dumps(wf)
     s = s.replace('"__OUTFIT_TARGET__"', json.dumps(target_name))
     s = s.replace('"__OUTFIT_SOURCE__"', json.dumps(source_name))
