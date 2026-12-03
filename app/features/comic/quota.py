@@ -48,16 +48,18 @@ FRIEND_COMIC_ROOT = "群友漫画台"
 # 之后走站主付费官方」的代充；漫画/写真是纯显卡，但也一律由站主在管理页按账号
 # 给次数。写 0 不是失误——「开箱就能玩」由中转站的免费层兜着，GPU 的活按账号开。
 DEFAULTS = {
-    "script": 0,       # 剧本生成：中转站免费；代充走站主官方
+    "script": 0,       # 剧本生成：中转站免费；挂了直接走官方（2026-12-02 起不卡次数）
     "revise": 0,       # 修订助手 / 重新补正：同上
     "comic": 0,        # 漫画「一次生成机会」= 一本（站长管理页加）
     "portrait": 0,     # 写真「一次」= 一本 5 张（站长管理页加）
-    "max_panels": 10,  # 一本最多几格
+    "max_panels": 14,  # 一本最多几格。2026-12-02 用户拍板 10 → 14：一本 14 格
+                       # 正好演完一条完整故事线，而且不查库的编剧一本才 6 万 token，
+                       # 摊到每格比 QQ 出单图还便宜，没必要再按成本卡 10。
     "max_shots": 5,    # 写真一本最多几张
 }
 KINDS = ("script", "revise", "comic", "portrait")
 # 管理页可调的档位（格数）。改额度直接改数字也认，这里只是前端快捷选项。
-PANEL_TIERS = (10, 15, 20, 25, 30)
+PANEL_TIERS = (10, 14, 15, 20, 25, 30)
 # 单次「加次数」的上限（2026-11-10）。站主给赞助用户一次充 100 次不必狂点 +1，
 # 但这个口子是对公网管理页开放的（站主直连 5174），留一个防手抖/误输入的顶，
 # 不设成无限。真要更多就多次提交，账本仍是服务端原子累加，不会串。
@@ -260,7 +262,7 @@ def limits(qq):
     _overlay(lim, acc.get("limits") or {})
     for k in KINDS:
         lim[k] = max(0, int(lim.get(k) or 0))
-    lim["max_panels"] = max(1, int(lim.get("max_panels") or 10))
+    lim["max_panels"] = max(1, int(lim.get("max_panels") or 14))
     lim["max_shots"] = max(1, int(lim.get("max_shots") or 5))
     return lim
 

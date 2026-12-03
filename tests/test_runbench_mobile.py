@@ -12,10 +12,13 @@ def _html():
 
 
 class RunbenchSimpleTest(unittest.TestCase):
-    def test_no_pink_purple_gradient_on_buttons(self):
+    def test_buttons_use_accent_gradient(self):
+        # 2026-12-02 用户要求跑图台按「随机抽卡原型」改视觉：主色换成紫，
+        # 按钮改成紫→青渐变。原来「按钮只许纯色 var(--accent)」的断言作废。
         html = _html()
-        self.assertNotIn("linear-gradient(135deg,var(--accent),var(--accent2))", html)
-        self.assertIn("background:var(--accent);", html)
+        self.assertIn("--accent:#c084fc;", html)
+        self.assertIn(
+            "linear-gradient(135deg,rgba(192,132,252,.92),rgba(56,189,248,.86))", html)
 
     def test_head_is_short_and_links_home(self):
         html = _html()

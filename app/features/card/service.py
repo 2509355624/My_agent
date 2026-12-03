@@ -69,6 +69,7 @@ import re
 import time
 
 from app.integrations import llm
+from app.core import usage
 from app.config import IMAGE_DEFAULT_SKILL, state_path
 
 log = logging.getLogger("card")
@@ -388,7 +389,8 @@ def draft(brief, provider=None, model=None, timeout=150):
         raise ValueError("先写一句角色描述")
     msgs = [{"role": "system", "content": _SYSTEM},
             {"role": "user", "content": _USER_TMPL % brief}]
-    text = llm.call_llm(msgs, timeout=timeout, provider=provider, model=model)
+    with usage.feature("card"):          # 角色卡生成：单独一列，别混进 other
+        text = llm.call_llm(msgs, timeout=timeout, provider=provider, model=model)
     card = _normalize(_parse(text))
     log.info("角色卡已生成：%s（分类 %s，%d 字）", card["name"],
              "/".join(card["categories"]) or "-",

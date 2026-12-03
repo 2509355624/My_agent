@@ -76,7 +76,7 @@ from app.config import (
     BASE_DIR, QQ_AGENT_ID, QQ_BOT_NAME, QQ_BLACKLIST_USERS,
     QQ_CONTEXT_MAX_CHARS, QQ_CONTEXT_MESSAGES,
     QQ_DEBOUNCE_SECONDS, QQ_GROUP_AT_ONLY, QQ_GROUP_KEYWORDS,
-    QQ_LONG_REPLY_CARD_CHARS, QQ_MAX_CONCURRENCY,
+    QQ_LONG_REPLY_CARD_CHARS, QQ_LONGTERM_MEMORY, QQ_MAX_CONCURRENCY,
     QQ_MEMORY_INJECT_LIMIT, QQ_MEMORY_INJECT_MAX_CHARS,
     QQ_PENDING_MAX_CHARS, QQ_PENDING_MAX_ITEMS,
     QQ_PRIVATE_ENABLE, QQ_QUOTE_MAX_CHARS, QQ_TOKEN, QQ_TURN_TIMEOUT,
@@ -281,7 +281,7 @@ def _stable_blocks(session_key, aid=QQ_AGENT_ID):
                 and allows_tool(aid, "send_sticker")) else "")
     if menu:
         parts.append(menu)
-    if session_key.startswith("group_"):
+    if session_key.startswith("group_") and QQ_LONGTERM_MEMORY:
         # 记忆按**当前生效的 agent** 读（2026-10-20）。压缩历史时
         # `_digest_turns_async(run_agent, ...)` 写的是被借 agent 自己的
         # `memory/group_<号>.jsonl`，读取端原先却写死 QQ_AGENT_ID——借用线
@@ -451,11 +451,6 @@ def _session_key(target, target_id):
 # 理由（黑名单、群不在白名单、@ 了却什么都没发）都该照旧丢掉。
 REASON_NO_MENTION = "未 @ 且未命中关键词"
 
-# 「/直通-」前缀 = 用户明确下单，**等同被 @**（2026-10-07 用户拍板）：
-# 自己人刷图时不想 @、也不想花 token，带上这个前缀就直接触发。比关键词档
-# 更前——关键词可能被群里闲聊误撞，前缀是刻意写的命令，不会误伤。
-_DIRECT_PREFIX_RE = re.compile(r"^\s*[\/／]\s*直通\s*[-－—]")
-
 # 「自定义预设」= 查公开预设池（2026-10-30）。2026-10-30 二修改成**关键词
 # 命中**，不再要求斜杠 + 整句（用户口径是「群友有时候会打错字」），正则与
 # `app/direct_gen.py` 那两份保持一字不差。
@@ -472,7 +467,7 @@ _PRESET_WEB_RE = re.compile(
 
 # 「/画廊」= 要画廊地址（2026-11-01）。**必须带斜杠且顶在句首**——「画廊」
 # 两个字在群聊里太常见，纯关键词命中等于每聊一次就甩一次链接。斜杠已经是
-# 门槛，所以这条**不用再喊名字**（与 `/直通-` 前缀同理）。正则与
+# 门槛，所以这条**不用再喊名字**。正则与
 # `app/direct_gen.py` 那份保持一字不差。
 _GALLERY_RE = re.compile(r"^\s*[\/／]\s*画廊")
 # 「/换装」= 双图换装网页（2026-11-11），同 /画廊：斜杠即命令、群里免 @。
@@ -628,9 +623,6 @@ def _should_reply(ev, target, target_id, text, at_me, has_image=False,
 
     if at_me:
         return (has_content, "被 @")
-    # 「/直通-」前缀等同被 @：用户刻意写的下单命令，直接放行（见上方常量注释）。
-    if _DIRECT_PREFIX_RE.match(text):
-        return True, "直通前缀"
     # 「/画廊」同理：斜杠即命令，群里不用 @ 也不用喊名字（见上方常量注释）。
     if _GALLERY_RE.match(text):
         return True, "画廊指令（带斜杠）"

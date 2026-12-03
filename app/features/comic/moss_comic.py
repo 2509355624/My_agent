@@ -29,6 +29,7 @@ import os
 import re
 
 from app.integrations import llm
+from app.core import usage
 from app.config import BASE_DIR
 
 log = logging.getLogger("moss_comic")
@@ -1481,8 +1482,9 @@ def repair(spec, problems, brief, pages, layout, ratio, style_text,
     msgs = [{"role": "system", "content": system_prompt()},
             {"role": "user", "content": "\n".join(lines)}]
     try:
-        text = llm.call_llm(msgs, timeout=timeout, provider=provider,
-                            model=model, max_tokens=max(4096, int(pages) * 900))
+        with usage.feature("comic"):
+            text = llm.call_llm(msgs, timeout=timeout, provider=provider,
+                                model=model, max_tokens=max(4096, int(pages) * 900))
     except Exception:                            # noqa: BLE001
         return None, ""
     new_spec, _why = parse_json(text or "")
@@ -1516,8 +1518,9 @@ def write(brief, pages=4, style="", ratio="1024x1536", provider=None,
     # 不显式开口子就会被服务端默认上限截在半句话上 → JSON 解析直接失败，
     # 白烧一次调用。同 `comic_story.write_story` 的口径。
     budget = max(4096, int(pages) * 900)
-    text = llm.call_llm(messages, timeout=timeout, provider=provider,
-                        model=model, max_tokens=budget)
+    with usage.feature("comic"):
+        text = llm.call_llm(messages, timeout=timeout, provider=provider,
+                            model=model, max_tokens=budget)
     raw = text or ""
     spec, why = parse_json(raw)
     if spec is None:
@@ -1656,10 +1659,11 @@ def digest(spec, provider=None, timeout=90):
     `scene` 只给紧接着的下一页当画面锚。
     """
     try:
-        text = llm.call_llm(
-            [{"role": "system", "content": _DIGEST_SYSTEM},
-             {"role": "user", "content": _digest_user(spec)}],
-            timeout=timeout, provider=provider, max_tokens=900)
+        with usage.feature("comic"):
+            text = llm.call_llm(
+                [{"role": "system", "content": _DIGEST_SYSTEM},
+                 {"role": "user", "content": _digest_user(spec)}],
+                timeout=timeout, provider=provider, max_tokens=900)
     except Exception:                           # noqa: BLE001
         log.exception("moss 存档卡调用失败，走规则兜底")
         return _digest_fallback(spec)

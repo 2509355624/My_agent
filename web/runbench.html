@@ -9,22 +9,35 @@
   html, body { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
   * { margin:0; padding:0; box-sizing:border-box; }
   :root {
-    --bg:#0a0a0f; --elev:#12121a; --input:#1a1a24; --border:#2a2a3a;
-    --text:#e8e8f0; --dim:#8888a0; --mute:#555570;
-    --accent:#ff6ba9; --accent2:#7c5cff; --success:#4ade80; --error:#f87171;
-    --r:14px;
+    /* 2026-12-02 按随机抽卡原型对齐：深黑底 + 紫/青双光晕 + 玻璃卡 */
+    --bg:#08090d; --elev:rgba(255,255,255,.055); --input:rgba(255,255,255,.075);
+    --border:rgba(255,255,255,.11);
+    --text:#e8eaf0; --dim:#9aa1b2; --mute:#6b7280;
+    --accent:#c084fc; --accent2:#38bdf8; --success:#4ade80; --error:#f87171;
+    --r:18px;
+    --glass:linear-gradient(160deg,rgba(255,255,255,.085),rgba(255,255,255,.045));
   }
   html,body{min-height:100%;background:var(--bg);color:var(--text);
     font-family:"Microsoft YaHei","PingFang SC",system-ui,sans-serif;
     font-size:15px;line-height:1.6;-webkit-tap-highlight-color:transparent;}
+  body{
+    background:
+      radial-gradient(1100px 620px at 18% -10%,rgba(192,132,252,.16),transparent 60%),
+      radial-gradient(900px 520px at 92% 8%,rgba(56,189,248,.13),transparent 62%),
+      var(--bg);
+    background-attachment:fixed;
+  }
   .wrap{max-width:960px;margin:0 auto;padding:20px 16px calc(44px + env(safe-area-inset-bottom));}
-  header{display:flex;align-items:center;gap:10px;margin-bottom:4px;}
+  header{display:flex;align-items:center;gap:10px;margin:-20px -16px 4px;
+    padding:14px 16px;position:sticky;top:0;z-index:50;
+    background:rgba(8,9,13,.72);backdrop-filter:blur(14px);
+    border-bottom:1px solid var(--border);}
   header .back{margin-left:auto;color:var(--dim);font-size:12px;text-decoration:none;}
   header .back:hover{color:var(--accent);}
-  header h1{font-size:18px;font-weight:600;}
-  header .tag{font-size:11px;color:var(--accent);border:1px solid var(--accent);
-    border-radius:20px;padding:2px 9px;opacity:.9;}
-  .sub{color:var(--dim);font-size:13px;margin-bottom:18px;}
+  header h1{font-size:17px;font-weight:700;letter-spacing:.04em;}
+  header .tag{font-size:11px;color:var(--accent);border:1px solid rgba(192,132,252,.4);
+    background:rgba(192,132,252,.1);border-radius:20px;padding:2px 9px;opacity:.95;}
+  .sub{color:var(--dim);font-size:13px;margin:14px 0 18px;}
 
   /* Tab 切换 */
   .tabs{display:flex;gap:6px;margin-bottom:16px;border-bottom:1px solid var(--border);}
@@ -38,10 +51,16 @@
   .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));
     gap:14px;}
   @media(max-width:380px){.grid{grid-template-columns:repeat(2,1fr);gap:10px;}}
-  .card{background:var(--elev);border:1px solid var(--border);border-radius:var(--r);
-    overflow:hidden;cursor:pointer;transition:.15s;display:flex;flex-direction:column;}
-  .card:hover{border-color:var(--accent);}
-  .card .thumb{position:relative;width:100%;aspect-ratio:3/4;background:var(--input);
+  .card{background:var(--glass);border:1px solid var(--border);border-radius:var(--r);
+    overflow:hidden;cursor:pointer;display:flex;flex-direction:column;
+    backdrop-filter:blur(12px);
+    box-shadow:0 18px 40px -18px rgba(0,0,0,.8);
+    translate:0 0;
+    transition:border-color .18s,box-shadow .18s,translate .18s;}
+  .card:hover{border-color:rgba(192,132,252,.42);
+    box-shadow:0 22px 46px -18px rgba(192,132,252,.28);translate:0 -2px;}
+  .card .thumb{position:relative;width:100%;aspect-ratio:3/4;
+    background:linear-gradient(160deg,rgba(255,255,255,.06),rgba(0,0,0,.35));
     overflow:hidden;display:flex;align-items:center;justify-content:center;}
   .card .thumb img{width:100%;height:100%;object-fit:cover;}
   .card .thumb .ph{color:var(--mute);font-size:12px;text-align:center;padding:10px;
@@ -55,23 +74,24 @@
   .card .desc{font-size:11.5px;color:var(--dim);line-height:1.5;
     display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;}
   /* 出图按钮：卡片本体不点弹窗（避免上下滑动误触），要出图点这个按钮 */
-  .card .go{margin:0 11px 12px;padding:9px 0;border:0;border-radius:9px;
-    background:var(--accent);
-    color:#fff;font-size:13.5px;font-weight:600;cursor:pointer;letter-spacing:1px;}
+  .card .go{margin:0 11px 12px;padding:9px 0;border:0;border-radius:11px;
+    background:linear-gradient(135deg,rgba(192,132,252,.92),rgba(56,189,248,.86));
+    color:#0b0c10;font-size:13.5px;font-weight:700;cursor:pointer;letter-spacing:1px;}
   .card .go:active{opacity:.85;}
 
   .empty{padding:50px 20px;text-align:center;color:var(--mute);font-size:14px;line-height:1.8;}
   .empty b{color:var(--dim);}
 
   /* 弹框 */
-  .mask{position:fixed;inset:0;background:#000c;display:none;align-items:center;
-    justify-content:center;z-index:200;padding:20px;}
+  .mask{position:fixed;inset:0;background:rgba(4,5,8,.72);backdrop-filter:blur(6px);
+    display:none;align-items:center;justify-content:center;z-index:200;padding:20px;}
   .mask.on{display:flex;}
-  .dlg{background:var(--elev);border:1px solid var(--border);border-radius:var(--r);
-    padding:20px;width:100%;max-width:480px;max-height:86vh;overflow:auto;}
+  .dlg{background:rgba(18,20,28,.97);border:1px solid var(--border);border-radius:var(--r);
+    padding:20px;width:100%;max-width:480px;max-height:86vh;overflow:auto;
+    box-shadow:0 30px 80px -30px #000;}
   .dlg .dtitle{font-size:16px;font-weight:700;margin-bottom:4px;}
   .dlg .dsub{font-size:12.5px;color:var(--dim);margin-bottom:14px;line-height:1.6;}
-  .dlg textarea{width:100%;min-height:110px;resize:vertical;background:var(--input);
+  .dlg textarea{width:100%;min-height:110px;resize:vertical;background:rgba(0,0,0,.42);
     border:1px solid var(--border);border-radius:11px;color:var(--text);
     padding:12px;font-size:15px;font-family:inherit;line-height:1.6;outline:none;}
   .dlg textarea:focus{border-color:var(--accent);}
@@ -84,7 +104,8 @@
   .pbar button:active{opacity:.8;}
   .dlg .acts{display:flex;gap:10px;margin-top:14px;}
   .btn{flex:1;padding:13px;border:0;border-radius:12px;font-size:15px;font-weight:700;
-    color:#fff;cursor:pointer;background:var(--accent);
+    color:#0b0c10;cursor:pointer;
+    background:linear-gradient(135deg,rgba(192,132,252,.92),rgba(56,189,248,.86));
     transition:.15s;}
   .btn:disabled{opacity:.45;cursor:not-allowed;}
   .btn.ghost{background:var(--input);border:1px solid var(--border);color:var(--dim);
@@ -206,6 +227,64 @@
     min-height:22px;line-height:1.7;}
   .bstatus.ok{color:var(--success);} .bstatus.err{color:var(--error);}
 
+  /* ── 随机抽卡（2026-12-02）────────────────────────────
+     三张卡一次抽完，每张给「换 / 跑 / 复制」。抽到的提示词是成品英文，
+     点「跑」直接入队（kind=raw），不过模型转译。 */
+  .gbar{display:flex;align-items:center;gap:10px;margin-bottom:14px;}
+  .nsw{display:flex;align-items:center;gap:7px;padding:7px 12px;border-radius:99px;
+    background:var(--input);border:1px solid var(--border);font-size:12.5px;
+    color:var(--dim);cursor:pointer;user-select:none;transition:.15s;}
+  .nsw:has(input:checked){color:var(--error);border-color:var(--error);}
+  .nsw input{appearance:none;-webkit-appearance:none;width:34px;height:18px;
+    border-radius:99px;background:#3a3a4c;position:relative;margin:0;cursor:pointer;
+    transition:.15s;flex:0 0 auto;}
+  .nsw input::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;
+    border-radius:99px;background:#cfd0e0;transition:.15s;}
+  .nsw input:checked{background:var(--error);}
+  .nsw input:checked::after{left:18px;background:#fff;}
+  .chanpick{margin-left:auto;padding:7px 13px;border-radius:99px;background:var(--input);
+    border:1px solid var(--border);color:var(--text);font-size:12.5px;cursor:pointer;
+    font-family:inherit;max-width:56%;overflow:hidden;text-overflow:ellipsis;
+    white-space:nowrap;transition:.15s;}
+  .chanpick:hover{border-color:var(--accent);}
+
+  .ggrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;}
+  @media(max-width:720px){.ggrid{grid-template-columns:1fr;}}
+  .gcard{background:var(--glass);border:1px solid var(--border);border-radius:var(--r);
+    padding:14px;display:flex;flex-direction:column;gap:9px;transition:.15s;
+    min-height:150px;backdrop-filter:blur(12px);
+    box-shadow:0 18px 40px -18px rgba(0,0,0,.8);}
+  .gcard.r18{border-color:#f8717155;}
+  .gcard .gtop{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:700;}
+  .gcard .gtop .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+  .gcard .rate{font-size:10px;padding:2px 7px;border-radius:99px;
+    border:1px solid var(--border);color:var(--dim);font-weight:400;letter-spacing:.5px;}
+  .gcard.r18 .rate{color:var(--error);border-color:var(--error);}
+  .gcard .gdesc{font-size:13px;color:var(--dim);line-height:1.65;
+    display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden;}
+  .gcard .gst{font-size:11.5px;color:var(--success);min-height:0;line-height:1.5;}
+  .gcard .gst.err{color:var(--error);}
+  .gcard .gacts{display:flex;gap:8px;margin-top:auto;}
+  .gcard .gacts button{flex:1;padding:10px 0;border-radius:10px;
+    border:1px solid var(--border);background:var(--input);color:var(--text);
+    font-size:13px;font-weight:600;cursor:pointer;font-family:inherit;transition:.15s;}
+  .gcard .gacts button:active{opacity:.8;}
+  .gcard .gacts button.pri{
+    background:linear-gradient(135deg,rgba(192,132,252,.92),rgba(56,189,248,.86));
+    border:0;color:#0b0c10;font-weight:700;letter-spacing:1px;}
+  .gcard .gacts button:disabled{opacity:.45;}
+  .gfoot{margin-top:16px;}
+  .gfoot .btn{width:100%;padding:15px;font-size:16px;letter-spacing:2px;}
+
+  /* 全屏渠道层：跑图台同款卡片网格，点一张即定默认渠道 */
+  .fullmask{position:fixed;inset:0;z-index:300;display:none;
+    background:
+      radial-gradient(1100px 620px at 18% -10%,rgba(192,132,252,.16),transparent 60%),
+      radial-gradient(900px 520px at 92% 8%,rgba(56,189,248,.13),transparent 62%),
+      var(--bg);
+    overflow-y:auto;padding:20px 16px calc(40px + env(safe-area-inset-bottom));}
+  .fullmask.on{display:block;}
+
 </style>
 </head>
 <body>
@@ -221,6 +300,8 @@
        「之前随心配其实没人用……自定义预设根本没人存」） -->
   <div class="tabs">
     <button class="tab on" data-tab="channel">官方渠道 <span class="cnt" id="cntChannel"></span></button>
+    <!-- 随机抽卡（2026-12-02）：不写需求，直接抽三张成品提示词，选一张就跑 -->
+    <button class="tab" data-tab="gacha">随机抽卡</button>
     <!-- 连续多图入口 2026-11-27 下线（用户拍板）。
          原因在排队机制本身，不在这个功能：一张一张轮流拿票，一个人连排 5 张，
          其他人的第一张就得等在他后面——两个人各 5 张，最后一个要等 10 轮。
@@ -231,6 +312,26 @@
   </div>
 
   <div class="grid" id="channelGrid"></div>
+
+  <!-- ── 随机抽卡面板 ───────────────────────────────── -->
+  <div class="hidden" id="gachaPanel">
+    <div class="gbar">
+      <label class="nsw" for="nswSw"><input type="checkbox" id="nswSw"><span>NSFW</span></label>
+      <button class="chanpick" id="btnChan">渠道：未选 ▾</button>
+    </div>
+    <div class="ggrid" id="gachaGrid"></div>
+    <div class="gfoot"><button class="btn" id="btnRoll">抽卡</button></div>
+  </div>
+
+  <!-- 全屏渠道层：点一张图定死默认渠道，跟官方渠道同一个网格 -->
+  <div class="fullmask" id="chanMask">
+    <header>
+      <h1>选个渠道</h1>
+      <a class="back" href="javascript:void(0)" id="chanClose">完成</a>
+    </header>
+    <p class="sub">点一张卡就用它出图，之后抽到的卡都跑这个渠道。</p>
+    <div class="grid" id="chanGrid"></div>
+  </div>
 
   <!-- 我的预设：入口已下线，整块注释（对应的渲染与 Tab 判定也一并注释）。
        代码留着，要恢复就把这里和 app/features/bench/web.py 里预设那条判定
@@ -399,7 +500,9 @@
       curTab = b.getAttribute("data-tab");
       $("channelGrid").classList.toggle("hidden", curTab !== "channel");
       // 我的预设那格已注释掉，这里不再 toggle presetGrid。
+      $("gachaPanel").classList.toggle("hidden", curTab !== "gacha");
       $("batchPanel").classList.toggle("hidden", curTab !== "batch");
+      if(curTab === "gacha") ensureGacha();
       if(curTab === "batch") buildSlots();
     });
   });
@@ -925,6 +1028,150 @@
     if(bTimer){ clearInterval(bTimer); bTimer = null; }
   }
 
+  // ── 随机抽卡 ──────────────────────────────
+  // 三张成品提示词，不写需求：抽到就跑，跑的是同一个串行队列。
+  // 默认渠道存 localStorage（键带令牌后缀，换会话即是另一套）。
+  var GKEY = "runbench.gacha.chan:" + (K ? K.slice(-12) : "anon");
+  var gCards = [], gBusy = false, gChan = "", gDrawn = false;
+
+  function gLoadChan(){ try{ return localStorage.getItem(GKEY) || ""; }catch(_){ return ""; } }
+  function gSaveChan(v){ try{ localStorage.setItem(GKEY, v); }catch(_){ /* 隐私模式会抛，忽略 */ } }
+
+  function gChanLabel(){
+    var c = (allChannels || []).filter(function(x){ return x.id === gChan; })[0];
+    return c ? c.label : gChan;
+  }
+  function gShowChan(){ $("btnChan").textContent = "渠道：" + (gChanLabel() || "未选") + " ▾"; }
+
+  function pickChan(){
+    var saved = gLoadChan();
+    if(saved && (allChannels || []).some(function(c){ return c.id === saved; })) return saved;
+    return (allChannels && allChannels[0]) ? allChannels[0].id : "";
+  }
+
+  function ensureGacha(){
+    if(!gChan) gChan = pickChan();
+    gShowChan();
+    if(!gDrawn) roll();
+  }
+
+  function gState(i, msg, err){
+    var el = $("gachaGrid").children[i];
+    var s = el && el.querySelector(".gst");
+    if(s){ s.className = "gst" + (err ? " err" : ""); s.textContent = msg || ""; }
+  }
+
+  function gCardHtml(c, i){
+    return '<div class="gcard' + (c.nsfw ? " r18" : "") + '" data-i="' + i + '">' +
+      '<div class="gtop"><span class="nm">' + esc(c.title) + '</span>' +
+      '<span class="rate">' + (c.nsfw ? "R18" : "SFW") + '</span></div>' +
+      '<div class="gdesc">' + esc(c.desc) + '</div>' +
+      '<div class="gst"></div>' +
+      '<div class="gacts">' +
+        '<button data-act="cp">复制</button>' +
+        '<button data-act="re">换</button>' +
+        '<button class="pri" data-act="go">跑</button>' +
+      '</div></div>';
+  }
+
+  function renderG(){ $("gachaGrid").innerHTML = gCards.map(gCardHtml).join(""); }
+
+  function roll(){
+    if(gBusy) return;
+    gBusy = true; $("btnRoll").disabled = true;
+    var nsfw = $("nswSw").checked ? 1 : 0;
+    fetch("/api/runbench/cards?k=" + encodeURIComponent(K) + "&nsfw=" + nsfw + "&n=3")
+      .then(function(r){ return asJson(r, "抽卡失败，再点一次"); })
+      .then(function(j){
+        if(!j.ok) throw new Error(j.error || "抽卡失败");
+        gCards = j.cards || [];
+        gDrawn = true;
+        renderG();
+      })
+      .catch(function(e){ say("<b>抽卡失败：</b>" + e.message, "err"); })
+      .then(function(){ gBusy = false; $("btnRoll").disabled = false; });
+  }
+
+  function rerollOne(i){
+    if(gBusy) return;
+    gBusy = true;
+    var nsfw = $("nswSw").checked ? 1 : 0;
+    fetch("/api/runbench/cards?k=" + encodeURIComponent(K) + "&nsfw=" + nsfw + "&n=1")
+      .then(function(r){ return asJson(r, "没换成功"); })
+      .then(function(j){
+        if(!j.ok || !(j.cards || []).length) throw new Error(j.error || "没换成功");
+        gCards[i] = j.cards[0];
+        var el = $("gachaGrid").children[i];
+        if(el) el.outerHTML = gCardHtml(gCards[i], i);
+      })
+      .catch(function(e){ gState(i, e.message, true); })
+      .then(function(){ gBusy = false; });
+  }
+
+  function copyCard(i){
+    var c = gCards[i]; if(!c) return;
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      navigator.clipboard.writeText(c.positive)
+        .then(function(){ gState(i, "已复制"); })
+        .catch(function(){ gState(i, "复制不了，长按卡片试试", true); });
+    } else { gState(i, "这个浏览器不支持一键复制", true); }
+  }
+
+  function runCard(i){
+    var c = gCards[i]; if(!c) return;
+    if(!gChan){ say("还没选渠道", "err"); return; }
+    var btn = $("gachaGrid").children[i].querySelector('[data-act="go"]');
+    btn.disabled = true;
+    gState(i, "提交中…");
+    // kind=raw：prompt 已是成品英文，后端跳过 _translate 直接入队
+    fetch("/api/runbench/gen", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({k:K, kind:"raw", name:gChan, prompt:c.positive})
+    })
+      .then(function(r){ return asJson(r, "提交没成功"); })
+      .then(function(j){
+        if(!j.ok) throw new Error(j.error || "提交失败");
+        gState(i, "✅ 已提交 " + j.tag + "，出图发回 QQ");
+      })
+      .catch(function(e){ gState(i, "出图失败：" + e.message, true); })
+      .then(function(){ btn.disabled = false; });
+  }
+
+  $("gachaGrid").addEventListener("click", function(e){
+    var b = e.target.closest("button[data-act]");
+    if(!b) return;
+    var i = parseInt(b.closest(".gcard").getAttribute("data-i"), 10);
+    var act = b.getAttribute("data-act");
+    if(act === "cp") copyCard(i);
+    else if(act === "re") rerollOne(i);
+    else runCard(i);
+  });
+  $("btnRoll").addEventListener("click", roll);
+
+  // NSFW 点击即开，不弹确认：开着时三张全从 R18 姿势池抽
+  $("nswSw").addEventListener("change", function(){ gDrawn = false; roll(); });
+
+  // 渠道全屏层（跟官方渠道同一套卡片，点一张即定默认）
+  function renderPick(){
+    var g = $("chanGrid"); g.innerHTML = "";
+    (allChannels || []).forEach(function(c){
+      var el = document.createElement("div");
+      el.className = "card";
+      el.innerHTML = '<div class="thumb">' + (c.cloud ? '<span class="cloud">云端</span>' : '') +
+        coverHtml(c.cover, c.has_cover, c.label, "还没设封面") + '</div>' +
+        '<div class="meta"><div class="name">' + esc(c.label) + '</div>' +
+        (c.summary ? '<div class="desc">' + esc(c.summary) + '</div>' : '') + '</div>';
+      if(c.id === gChan) el.style.borderColor = "var(--accent)";
+      el.addEventListener("click", function(){
+        gChan = c.id; gSaveChan(c.id); gShowChan();
+        $("chanMask").classList.remove("on");
+      });
+      g.appendChild(el);
+    });
+  }
+  $("btnChan").addEventListener("click", function(){ renderPick(); $("chanMask").classList.add("on"); });
+  $("chanClose").addEventListener("click", function(){ $("chanMask").classList.remove("on"); });
+
   // ── 初始化 ──────────────────────────────
   fetch("/api/runbench/check?k=" + encodeURIComponent(K))
     .then(function(r){ return r.json(); })
@@ -934,6 +1181,8 @@
       renderChannels(j.channels);
       // renderPresets(j.presets);   // 我的预设已下线（2026-11-25）
       $("cntChannel").textContent = (j.channels||[]).length;
+      // 抽卡默认渠道要等渠道列表回来才能定
+      gChan = pickChan(); gShowChan();
       // $("cntPreset").textContent = (j.presets||[]).length;
       // 连续多图的格子依赖渠道列表，等列表回来再建
       var pref = loadPref();

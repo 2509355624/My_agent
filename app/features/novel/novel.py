@@ -67,6 +67,7 @@ import uuid
 from app.features.persona import rag as persona_rag
 from app.features.persona import writing_style
 from app.integrations import llm
+from app.core import usage
 from app.features.persona import service as persona
 from app.config import (BASE_DIR, PERSONA_MODEL, PERSONA_PROVIDER,
                         state_path)
@@ -613,17 +614,18 @@ def _call(messages, max_tokens, temperature, opts=None, timeout=None):
     """
     o = opts or {}
     _before = llm.current_usage()
-    _out = llm.call_llm(
-        messages,
-        # 2026-12-02 统一调度：opts 没指定就走管理页「全局文本模型调度」，
-        # 不再默认钉中转站——前台切官方时，小说也跟着走官方。
-        provider=o.get("provider") or None,
-        model=o.get("model") or None,
-        strict=bool(o.get("strict", False)),
-        max_tokens=max_tokens,
-        temperature=temperature,
-        timeout=timeout,
-    )
+    with usage.feature("novel"):          # 小说：开场/每轮/导演三处共用这一个入口
+        _out = llm.call_llm(
+            messages,
+            # 2026-12-02 统一调度：opts 没指定就走管理页「全局文本模型调度」，
+            # 不再默认钉中转站——前台切官方时，小说也跟着走官方。
+            provider=o.get("provider") or None,
+            model=o.get("model") or None,
+            strict=bool(o.get("strict", False)),
+            max_tokens=max_tokens,
+            temperature=temperature,
+            timeout=timeout,
+        )
     # 跨轮累计（2026-11-12）：`llm.current_usage()` 每轮重置，只记**这一轮**。
     # 额度面板要的是「这本小说一共花了多少」，所以在这里累加起来。
     try:

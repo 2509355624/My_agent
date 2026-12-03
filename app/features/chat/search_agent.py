@@ -59,6 +59,7 @@ import logging
 import re
 
 from app.integrations import llm
+from app.core import usage
 from app.features.chat.agent import parse_tool_calls, _strip_tool_blocks
 from app.tools.normal.search_tags import search_tags
 from app.tools.normal.web_search import tool as _web_search_tool
@@ -243,7 +244,10 @@ def search(need, max_rounds=MAX_ROUNDS):
 
     for round_no in range(1, max_rounds + 1):
         try:
-            reply = llm.call_llm(messages, timeout=CALL_TIMEOUT)
+            # feat=search：查库是生图链路里最贵的一段（10 轮 × 每次全量重发），
+            # 单独列出来才看得见它吃多少（2026-12-02）。
+            with usage.feature("search"):
+                reply = llm.call_llm(messages, timeout=CALL_TIMEOUT)
         except Exception as e:
             log.warning("[search] 第 %d 轮调用失败：%s [%s]", round_no, e, _sk())
             return last_doc or _strip(last_results)

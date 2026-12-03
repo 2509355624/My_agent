@@ -47,6 +47,7 @@ QQ 私聊/群发 `/跑图台` → 机器人回一条带令牌的网页链接 →
 import json
 import logging
 import os
+import random
 import threading
 import time
 
@@ -164,6 +165,82 @@ def _preset_rows():
     return rows
 
 
+# ── 随机抽卡（2026-12-02）────────────────────────────────
+#
+# 池子由 `D:\AI\预设池分析\build_gacha_pool.py` 从 7.3 万条预设过滤生成，
+# 落在 `state/gacha_pool.json`（7.7MB，不入 git），首次抽卡读进内存常驻。
+# 抽到的卡是**成品英文提示词**，前端点「跑」直接入队（kind="raw"），不再过
+# `_translate` —— 抽卡的价值就是跳过模型（用户拍板）。
+
+_NEG = ("worst quality, low quality, artist name, blurry, jpeg artifacts, "
+        "chromatic aberration")
+
+# 角色卡自带衣服时不再叠一件（否则「和服 + 蓑衣」）
+_OUTFIT_W = ("uniform", "dress", "skirt", "kimono", "coat", "jacket", "shirt",
+             "sweater", "hoodie", "suit", "bikini", "swimsuit", "armor",
+             "leotard", "robe", "cloak", "cape")
+
+_POOL = {"data": None}
+_POOL_LOCK = threading.Lock()
+
+
+def _gacha_pool():
+    with _POOL_LOCK:
+        if _POOL["data"] is None:
+            try:
+                with open(state_path("gacha_pool.json"), encoding="utf-8") as f:
+                    _POOL["data"] = json.load(f)
+            except Exception:
+                log.warning("抽卡池读不出来", exc_info=True)
+                _POOL["data"] = {}
+        return _POOL["data"]
+
+
+def _zh(table, key):
+    return (table or {}).get(key) or key
+
+
+def _draw_card(pool, nsfw_on):
+    """抽一张。nsfw_on 只切姿势池；角色两边都抽（私有场景，用户拍板）。"""
+    want = bool(nsfw_on)
+    cand = [p for p in pool["poses"] if bool(p[2]) == want] or pool["poses"]
+    pose = random.choice(cand)
+
+    role = random.choice(pool["roles"])
+    tags = list(role[1])
+    has_outfit = any(w in t.lower() for w in _OUTFIT_W for t in tags)
+    outfit = None if has_outfit else random.choice(pool["outfits"])
+
+    scene = random.choice(pool["scene"]["in" if random.random() < .5 else "out"])
+    tm = random.choice(pool["time"])
+    weather = random.choice(pool["weather"]) if random.random() < .5 else ""
+    shot = random.choice(pool["shots"])
+    artist = random.choice(pool["artists"]) if random.random() < .2 else ""
+
+    head = ["masterpiece", "best quality",
+            "explicit" if pose[2] else "safe", "1girl"]
+    parts = (head + tags + ([("@" + artist)] if artist else [])
+             + [scene, tm] + ([weather] if weather else [])
+             + pose[1] + (outfit[1] if outfit else []) + shot[1])
+    seen, pos = set(), []
+    for t in parts:
+        t = str(t).replace("_", " ").strip()
+        low = t.lower()
+        if not t or low in seen:
+            continue
+        seen.add(low)
+        pos.append(t)
+
+    zh = pool.get("zh") or {}
+    desc = "，".join([_zh(zh.get("scene"), scene), _zh(zh.get("time"), tm)]
+                     + ([_zh(zh.get("weather"), weather)] if weather else []))
+    desc += "。" + pose[0] + ("，穿" + outfit[0] if outfit else "") + "。"
+
+    return {"title": role[0], "nsfw": bool(pose[2]), "desc": desc,
+            "scene": _zh(zh.get("scene"), scene),
+            "positive": ", ".join(pos), "negative": _NEG}
+
+
 # ─── 路由 ────────────────────────────────────────────────
 
 @bp.route("/api/runbench/check", methods=["GET"])
@@ -177,6 +254,29 @@ def api_check():
                          "channels": _channel_rows(),
                          "presets": _preset_rows(),
                          "prompt_max": _PROMPT_MAX})
+
+
+@bp.route("/api/runbench/cards", methods=["GET"])
+def api_cards():
+    """随机抽卡：一次给 n 张成品卡（默认 3）。
+
+    数据在服务端，前端只拿几条 —— 页面不用背 7.7MB。
+    `nsfw=1` 只从 R18 姿势池抽，角色照抽。
+    """
+    k, parsed = _check_token()
+    if k is None:
+        return parsed
+    pool = _gacha_pool()
+    if not pool.get("roles"):
+        return jsonify({"ok": False,
+                        "error": "抽卡池没建好，先跑 build_gacha_pool.py"}), 503
+    nsfw_on = str(request.args.get("nsfw") or "").lower() in ("1", "true", "yes")
+    try:
+        n = max(1, min(int(request.args.get("n") or 3), 5))
+    except ValueError:
+        n = 3
+    return jsonify({"ok": True, "nsfw": nsfw_on,
+                    "cards": [_draw_card(pool, nsfw_on) for _ in range(n)]})
 
 
 @bp.route("/api/runbench/list", methods=["GET"])
@@ -204,7 +304,7 @@ def api_gen():
     name = str(body.get("name") or "").strip()
     prompt = str(body.get("prompt") or "").strip()
     image = str(body.get("image") or "").strip()
-    if kind not in ("channel", "preset"):
+    if kind not in ("channel", "preset", "raw"):
         return jsonify({"ok": False, "error": "出图类型不对"}), 400
     if not name:
         return jsonify({"ok": False, "error": "没选卡片"}), 400
@@ -462,6 +562,8 @@ def _run(tag, k, parsed, kind, name, prompt, image=""):
             "%s_%s" % (target, target_id), target, target_id, user_text=prompt)
         if kind == "preset":
             text = _run_preset(prompt, name)
+        elif kind == "raw":
+            text = _run_raw(prompt, name)
         else:
             text = _run_channel(prompt, name, image)
         # text 是回执：失败都以「错误」开头（错误: / 错误：），成功（入队成功、
@@ -663,6 +765,24 @@ def _run_preset(prompt, preset):
     result = generate_image._generate_image(
         prompt, skill="_anima_random", anima_preset=preset, _skip_confirm=True)
     return str(result or "").strip()
+
+
+def _run_raw(prompt, skill):
+    """随机抽卡直达出图：prompt 已是成品英文，跳过 `_translate` 直接入队。
+
+    和官方渠道只差一步——不经模型转译。抽卡的价值就是跳过模型（用户拍板），
+    `text` 传同一段英文，回执里能直接看到画了什么。
+    """
+    from app.features.image import direct_gen as dg
+    # prompt_fix=True：**只有这条路**开 AI 补正（2026-12-02 用户拍板）。
+    # QQ 点名渠道、已有 AI 辅助的渠道一律不碰——所以这个开关由本函数显式给，
+    # 不能写进公共默认值。
+    out = dg._enqueue(skill, prompt, prompt, skip_dup=True, prompt_fix=True)
+    # 拒收（在途满 / 队列满）返回的是不带前缀的人话，`_run` 会当成功打勾，
+    # 和 `_run_channel` 同一道兜底。
+    if out and not out.startswith("错误") and "已经排着" in out:
+        return "错误：" + out.split("。")[0].strip() + "。"
+    return out or ""
 
 
 def _run_channel(prompt, skill, image="", tags=None):

@@ -382,20 +382,31 @@ class RunTurnContextTest(_TmpAgentsMixin, unittest.TestCase):
 
     def test_longterm_memory_lives_in_stable_head_for_groups_only(self):
         # 长期记忆同样搬进了系统头；私聊不注入（那是群里的记忆）
+        # 2026-12-03 起默认关掉（生图机器人不吃群聊记忆），这里验的是「开着」
+        # 时的注入位置，所以显式把开关补成 True。
         longterm._append("qq", "9", {"s": "上次聊到在改识图超时"})
-        self.assertIn("上次聊到在改识图超时", qq_bot._stable_blocks("group_9"))
-        self.assertNotIn("上次聊到在改识图超时",
-                         qq_bot._stable_blocks("private_1"))
+        with mock.patch.object(qq_bot, "QQ_LONGTERM_MEMORY", True):
+            self.assertIn("上次聊到在改识图超时", qq_bot._stable_blocks("group_9"))
+            self.assertNotIn("上次聊到在改识图超时",
+                             qq_bot._stable_blocks("private_1"))
+
+    def test_longterm_memory_not_injected_when_switch_off(self):
+        """总开关关掉时，历史摘要一条都不进群聊系统头。"""
+        longterm._append("qq", "9", {"s": "上次聊到在改识图超时"})
+        with mock.patch.object(qq_bot, "QQ_LONGTERM_MEMORY", False):
+            self.assertNotIn("上次聊到在改识图超时",
+                             qq_bot._stable_blocks("group_9"))
 
     def test_stable_blocks_are_byte_stable(self):
         # 系统头每次重算必须逐字节一样——不一样的话头会每轮重写，
         # 反而把整段前缀缓存打没（这是搬到头里的前提条件）。
         self._write_sticker()
         longterm._append("qq", "9", {"s": "上次聊到在改识图超时"})
-        first = qq_bot._stable_blocks("group_9")
-        self.assertTrue(first)
-        self.assertEqual([qq_bot._stable_blocks("group_9") for _ in range(3)],
-                         [first] * 3)
+        with mock.patch.object(qq_bot, "QQ_LONGTERM_MEMORY", True):
+            first = qq_bot._stable_blocks("group_9")
+            self.assertTrue(first)
+            self.assertEqual([qq_bot._stable_blocks("group_9")
+                              for _ in range(3)], [first] * 3)
 
     def test_recent_image_line_injected(self):
         # 生图回执：图由 worker 直接发回会话，模型在提交之后就收不到任何回音，

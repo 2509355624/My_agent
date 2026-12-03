@@ -36,7 +36,7 @@ import time
 from app.core import agents
 from app.core import agents as agent_store
 from app.core import usage
-from app.config import QQ_MEMORY_DIGEST_TIMEOUT
+from app.config import QQ_LONGTERM_MEMORY, QQ_MEMORY_DIGEST_TIMEOUT
 from app.integrations.llm import call_llm
 
 log = logging.getLogger("longterm")
@@ -85,6 +85,10 @@ def digest_async(agent_id, group_id, lines):
     lines 是 recent._trim 丢掉的那几百行原始 JSON 文本（还没解析）。坏行
     在这里丢掉；解析完一条都不剩就不起线程了。
     """
+    # 总开关关掉时连线程都不起（2026-12-03）：生图机器人不吃群聊记忆，
+    # 每攒 200 条消息烧一次摘要调用纯属白花钱，见 QQ_LONGTERM_MEMORY。
+    if not QQ_LONGTERM_MEMORY:
+        return
     try:
         recs = _parse_lines(lines)
     except Exception:
@@ -107,6 +111,8 @@ def digest_messages_async(agent_id, group_id, msgs):
     user 内容里本来就带着说话人名字）。走更短的 _TURN_SYSTEM、150 字上限。
     永不抛错、永不阻塞——调用点在 save_history 里。
     """
+    if not QQ_LONGTERM_MEMORY:
+        return
     lines = []
     for m in msgs or []:
         if not isinstance(m, dict) or m.get("role") == "system":

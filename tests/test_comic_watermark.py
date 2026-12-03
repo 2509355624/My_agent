@@ -79,6 +79,47 @@ class WatermarkStampTest(unittest.TestCase):
         self.assertFalse([f for f in os.listdir(self.d) if f.startswith(".wm_")])
 
 
+class WatermarkStyleTest(unittest.TestCase):
+    """2026-12-02 重做：半透明 / 字号 / 投影三个参数真的落到像素上。"""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.src = os.path.join(self.d, "04_final.png")
+        Image.new("RGB", (600, 900), (180, 180, 180)).save(self.src)
+        self.marks = [{"text": "dy：233", "x": 0.5, "y": 0.5}]
+
+    def _out(self, tag, **kw):
+        dst = os.path.join(self.d, tag + ".png")
+        wm.stamp(self.src, dst, self.marks, **kw)
+        with Image.open(dst).convert("L") as im:
+            return list(im.getdata())
+
+    def test_higher_opacity_is_brighter(self):
+        # 底是 180 灰，白字叠上去：透明度越高整张越亮，这就是"半透明"的证据
+        strong = sum(self._out("op90", opacity=0.9))
+        weak = sum(self._out("op30", opacity=0.3))
+        self.assertGreater(strong, weak)
+
+    def test_shadow_adds_dark_pixels(self):
+        # 投影是深色的：带投影的版本一定存在比底色更暗的像素，不带就没有
+        with_shadow = min(self._out("sh_on", opacity=0.55, shadow=True))
+        no_shadow = min(self._out("sh_off", opacity=0.55, shadow=False))
+        self.assertLess(with_shadow, 180)
+        self.assertGreaterEqual(no_shadow, 180 - 2)
+
+    def test_bigger_size_puts_more_ink(self):
+        big = sum(self._out("sz10", size=0.10))
+        small = sum(self._out("sz02", size=0.02))
+        self.assertGreater(big, small)
+
+    def test_bad_params_fall_back(self):
+        # 脏参数不许炸，落回默认继续出图
+        dst = os.path.join(self.d, "bad.png")
+        self.assertEqual(wm.stamp(self.src, dst, self.marks,
+                                  opacity="x", size="y"), 1)
+        self.assertTrue(os.path.isfile(dst))
+
+
 class NormalizeTest(unittest.TestCase):
     def test_drops_empty_and_invalid_coords(self):
         marks = [{"text": "ok", "x": 0.5, "y": 0.3},
@@ -108,22 +149,32 @@ class TaskPathTest(unittest.TestCase):
         t.dir = os.path.join("comics", "C20261121-001")
         self.assertEqual(t.watermark_dir,
                          os.path.join("comics", "C20261121-001", "watermark"))
-        self.assertEqual(t.watermark_path("04", "dy233"),
+        self.assertEqual(t.watermark_path("04", "final", "dy233"),
                          os.path.join("comics", "C20261121-001",
-                                      "watermark", "04_dy233.png"))
+                                      "watermark", "dy233", "04_final.png"))
+        # 快手那套水印各自一个标记夹，抖音夹里的图不会被它覆盖
+        self.assertEqual(t.watermark_path("04", "final", "ks233"),
+                         os.path.join("comics", "C20261121-001",
+                                      "watermark", "ks233", "04_final.png"))
 
 
 class RouteTest(unittest.TestCase):
-    def test_route_exists_and_reads_only_final(self):
+    def test_route_supports_both_sources_and_never_writes_originals(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         src = open(os.path.join(root, "app", "features", "comic", "routes.py"),
                    encoding="utf-8").read()
         self.assertIn('@bp.route("/api/comic/watermark", methods=["POST"])', src)
-        self.assertIn("watermark_path(p.no, name)", src)
-        self.assertIn("task.final_path(p)", src)
-        # 水印 API 绝不写 raw/ final/
         seg = src[src.index("def api_comic_watermark"):]
-        self.assertNotIn("task.raw_path(p)", seg)
+        # 2026-12-02：底图和成品图都能当源（用户要"给哪一批"可选）
+        self.assertIn("task.final_path(p)", seg)
+        self.assertIn("task.raw_path(p)", seg)
+        # 两种源都只作为**源**读，成品一律走 watermark_path（按水印标记分夹）
+        self.assertIn("dst = task.watermark_path(p.no, source, tag)", seg)
+        # 重跑同一个水印＝清空这个标记夹再写（用户 2026-12-02 明确要覆盖）
+        self.assertIn("_wm_clear_tag(task.watermark_tag_dir(tag))", seg)
+        self.assertIn("source == \"raw\"", seg)
+        self.assertIn("pages", seg)
+        self.assertIn("opacity", seg)
 
     def test_studio_has_button_and_editor(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -133,6 +184,11 @@ class RouteTest(unittest.TestCase):
         self.assertIn("openWatermark()", html)
         self.assertIn("/api/comic/watermark", html)
         self.assertIn('id="wmCanvas"', html)
+        # 2026-12-02 重做的三个控件：透明度、字号、批次
+        self.assertIn('id="wmOpacity"', html)
+        self.assertIn('id="wmSize"', html)
+        self.assertIn('id="wmSrc"', html)
+        self.assertIn('id="wmPages"', html)
 
 
 if __name__ == "__main__":

@@ -176,6 +176,38 @@ def current_tail():
     return int(getattr(_local, "tail", 0) or 0)
 
 
+class feature:
+    """功能标签：只给流水**加一列**，不动归属（tag）。
+
+    2026-12-02：对账发现「会话维度」回答不了「哪个功能烧的钱」——漫画、小说、
+    联网搜索、角色卡、展示页这些入口原来都没设 scope，全落进 other 一个桶，
+    账单上 ¥0.337 说不清是谁花的。但给它们设 scope 又会把「这本漫画是谁点的」
+    从会话行挤掉，两头都要。
+
+    所以单开一列：`feat` 只进流水（calls-<date>.jsonl），不参与 sessions /
+    by_model 聚合，也不影响 current_tag()。不是同类 cid 就什么都不变——
+    没有 feat 的调用照旧写不出这个键（log_call 会丢掉值为 None 的字段）。
+    """
+
+    def __init__(self, name):
+        self.name = name
+        self._prev = None
+
+    def __enter__(self):
+        self._prev = getattr(_local, "feat", None)
+        _local.feat = self.name
+        return self
+
+    def __exit__(self, *exc):
+        _local.feat = self._prev
+        return False
+
+
+def current_feature():
+    """当前线程的功能标签；没设过返回 None（流水里就不写这一列）。"""
+    return getattr(_local, "feat", None)
+
+
 class scope_or:
     """子归属：外层已经有归属就继承，没有才用自己的类别名。
 
@@ -275,6 +307,11 @@ def log_call(entry):
     """
     date = entry.get("date") or _today()
     e = {"t": time.strftime("%H:%M:%S"), "date": date, "tag": current_tag()}
+    # 功能维度（2026-12-02 补）：失败行也要带，否则「谁失败的多」照样看不见。
+    # 没设就不写这个键——老格式的账不该凭空多一列 null。
+    feat = current_feature()
+    if feat:
+        e["feat"] = feat
     for k, v in entry.items():
         if v is not None:
             e[k] = v

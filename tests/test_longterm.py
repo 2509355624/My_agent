@@ -125,7 +125,10 @@ class DigestAsyncTest(_TmpAgentsMixin, unittest.TestCase):
         self._setup_tmp()
 
     def _run_async(self, lines, group="9"):
+        # 总开关默认关（生图机器人不吃群聊记忆），这些用例测的是「开着时的
+        # 摘要行为」，所以显式把开关补成 True。
         with mock.patch.object(longterm.threading, "Thread", _SyncThread), \
+             mock.patch.object(longterm, "QQ_LONGTERM_MEMORY", True), \
              mock.patch.object(longterm, "call_llm", return_value="回忆"):
             longterm.digest_async("qq", group, lines)
 
@@ -141,8 +144,21 @@ class DigestAsyncTest(_TmpAgentsMixin, unittest.TestCase):
 
     def test_async_no_valid_lines_no_thread_no_file(self):
         with mock.patch.object(longterm.threading, "Thread", _SyncThread), \
+             mock.patch.object(longterm, "QQ_LONGTERM_MEMORY", True), \
              mock.patch.object(longterm, "call_llm") as llm:
             longterm.digest_async("qq", "9", ["{bad", ""])
+        llm.assert_not_called()
+        self.assertFalse(os.path.exists(_mem_path(self.root)))
+
+    def test_switch_off_never_calls_llm(self):
+        """总开关关掉（生图机器人的默认）时，连线程都不该起。"""
+        with mock.patch.object(longterm.threading, "Thread") as th, \
+             mock.patch.object(longterm, "QQ_LONGTERM_MEMORY", False), \
+             mock.patch.object(longterm, "call_llm") as llm:
+            longterm.digest_async("qq", "9", [_line("甲", "m1")])
+            longterm.digest_messages_async(
+                "qq", "9", [{"role": "user", "content": "m2"}])
+        th.assert_not_called()
         llm.assert_not_called()
         self.assertFalse(os.path.exists(_mem_path(self.root)))
 

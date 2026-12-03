@@ -13,7 +13,7 @@ from app.features.image import jobs as image_jobs
 from app.features.image import char_guard
 from app.features.image import nai as nai_mod
 from app.core.cancel import Cancelled, is_cancelled
-from app.config import (COMFYUI_URL, DISABLED_IMAGE_SKILLS,
+from app.config import (COMFYUI_URL,
                         IMAGE_DEFAULT_SKILL, QQ_AGENT_ID)
 from app.core.skills import load_skill, load_workflow
 
@@ -140,86 +140,13 @@ def _i2i_denoise(skill):
 # 判据现在只活在上面列的那三份文案里。历史上留着它们是因为本地 9B 执行不了
 # 负向指令（实测「不要图生图」两句里一句照样传 source_image），而那个模型
 # 已经不用了。
-# 同族但**你没点名、我留着没动**的两道：`_hd_tier_guard`（原话没有档位依据
-# 却传了 hd_* → 降回默认档）、`_t2i_guard`（明说「文生图」却传了 source_image
-# → 去掉垫图）。要一起拆的话说一声。
 
 
-# ── 尺寸档守卫（2026-10-04）────────────────────────────────────────
-# 「高清」在中文里是两个意思：**带「档」是档位名**（用户从 ComfyUI 导工作流时
-# 就是这么叫的：高清快档 / 高清二档 / 高清三档），**不带「档」是画质形容词**
-# （高清一点 / 清晰 / 画质好），后者要的是「别糊」而不是「要更大尺寸」。
-#
-# 为什么要有这层：实测 9B（qwen3.8-9b-heretic）**只学得会正向映射**——
-# 描述里写「高清二档 → hd_2_*」它记住了，但「只说了画质形容词就不传 skill」
-# 这条**负向规则它执行不了**：7 个 case 各跑 2 遍，光说「高清」的两个都传了
-# hd_fast/hd_2，「清晰点」传了 hd_fast。而这条判据是确定性的（有没有「档」字
-# / 有没有像素数字），拿代码判一次比指望小模型记住可靠。
-# 跟上面拆掉的那几道同一个证据源（qq_api 的本轮原话），网页端没有原话 → 不拦。
-_HD_TER_RE = re.compile(
-    r"(?:高清|超清)?\s*"
-    r"(快\s*档|一\s*档|二\s*档|三\s*档|1档|2档|3档)"        # 档位名
-    r"|(?<![0-9A-Za-z_])anima(?![0-9A-Za-z_])"               # 2026-10-07 anima ≡ 三档
-    r"|(?:1\d{3}|2\d{3})\s*[x×*]\s*(?:1\d{3}|2\d{3})"        # 1328×2000
-    r"|(?:当|做|作)\s*壁纸|竖屏长图|要最大",                  # 明确用途
-    re.I,
-)
-_HD_QUALITY_ONLY_RE = re.compile(
-    r"高清|清晰|清楚|画质|精细|高清度|不糊|别糊|别太糊|太糊|模糊|模糊点")
+# ── 意图判断全部交回模型（2026-12-02 拆闸）─────────────────────────
+# 原先的 `_hd_tier_guard`（原话没档位依据却传 hd_* → 代码降回默认档）、
+# `_t2i_guard`（明说文生图却传 source_image → 代码去掉垫图）两道代码判意图
+# 的守卫已删除。档位、垫不垫图都由模型在工具参数里自己判，代码不再扫原话纠正。
 
-
-def _hd_tier_guard(skill, default_skill):
-    """模型传了 hd_* 档，但对方原话里没有档位依据 → 降回默认档，返回 (skill, note)。
-
-    只在 QQ 会话轮里判（拿不到原话时一律放行：没证据源就别拦）。
-    **只降不升**：对方明明报了「二档」而模型没传 skill，不在这里补——补了就是
-    代码替模型猜用户意图，而"报了档却没传"在实测里没出现过（9B 恰恰相反，
-    是见到「高清」就乱传）。真要补也不能猜画风，只能等模型自己传。
-    """
-    if not skill or not skill.startswith("hd_"):
-        return skill, ""
-    from app.features.qq import api as qq_api
-
-    text = qq_api.current_turn_text()
-    if text is None:                      # 网页端 / 单测：无证据，不拦
-        return skill, ""
-    if _HD_TER_RE.search(text):
-        return skill, ""                   # 有档位依据，放行
-    if not _HD_QUALITY_ONLY_RE.search(text):
-        return skill, ""                   # 连画质词都没提，判不准，别乱动
-    log.info("尺寸档降级：原话只有画质形容词（%r），不带 skill 参数降回 %s",
-             text[:60], default_skill)
-    # 把原话里**实际命中的那个词**回给对方，别只说「这类词」——
-    # 他得知道到底是哪个词让系统换了渠道，下次才好改口。
-    hit = _HD_QUALITY_ONLY_RE.search(text).group(0)
-    return default_skill, (
-        "（系统已自动调整：对方原话里的「%s」只是画质形容词、没报任何档位名或"
-        "具体像素，所以没用 %s，已按默认的 %s 出图。对方真要更大尺寸，"
-        "下次让他直接说「anima」「三档」或报像素。）" % (hit, skill, default_skill)
-    )
-
-
-# ── 文生图守卫（2026-10-04）────────────────────────────────────────
-# 「明说了文生图就不许垫图」。它和 `_hd_tier_guard` 是同族（都扫本轮原话），
-# 2026-10-06 拆图生图硬闸时**用户没点名这两条，所以留着**——要一起拆再说。
-#
-# 当初加它的实测依据（本地 qwen3.8-9b-heretic，2 遍）：对方说「不要图生图了，
-# 文生图」，9B 两次里一次传了 `source_image`。跟 `_hd_tier_guard` 同一个病根
-# ——**负向指令它执行不了**（「别垫图」/「不要图生图」都是负向），而正向映射
-# 「文生图 = 不传 source_image」它学得会。与其指望它记住禁令，不如代码判。
-_T2I_ONLY_RE = re.compile(
-    r"文生图|纯文生"
-    r"|不(?:要|用|走)?(?:图生图|垫图|参照图|参考图)"
-    r"|别(?:用)?(?:图生图|垫图|参照图|参考图)"
-    r"|重新生成|重画|从头画|重新画"
-)
-
-# 刻意**不带外层括号**：回执那边会用「（垫图：%s）」把它括起来，套两层
-# 就变成「（（…））」。同理别用句号收尾——拼接处本来就有。
-_T2I_FORCED_NOTE = (
-    "系统已自动调整：对方本轮明说了「文生图」，所以没垫图、没参照他发的那张，"
-    "按他自己描述 / 反推的提示词重新画了一张"
-)
 
 # 渠道没有 i2i 骨架时的**降级**说明（2026-10-11）。
 #
@@ -238,26 +165,6 @@ _I2I_DEGRADE_NOTE = (
     "按提示词重新画了一张。对方要「只改一处、其余原样」，"
     "就用 qwen_image_v1 + source_image。）"
 )
-
-
-def _t2i_guard(is_i2i):
-    """对方明说「文生图」而模型却传了 source_image → 挡掉垫图，放行文生图。
-
-    返回 (是否继续, 给回执的说明)。与 `_hd_tier_guard` 一样只在 QQ 轮里判
-    （`current_turn_text()` 为 None = 网页端/单测，没有原话这个证据源，不拦）。
-    """
-    if not is_i2i:
-        return True, ""
-    from app.features.qq import api as qq_api
-
-    text = qq_api.current_turn_text()
-    if text is None:
-        return True, ""
-    m = _T2I_ONLY_RE.search(text)
-    if not m:
-        return True, ""
-    log.info("去掉垫图：本轮原话明说了「%s」，按文生图重画", m.group(0))
-    return True, _T2I_FORCED_NOTE
 
 
 # ── 「要提示词守卫」已删除（2026-10-06）──────────────────────────────
@@ -984,7 +891,7 @@ def _generate_image(prompt, skill=None, lora=None, source_image="",
                     denoise=None, seed=None, use_character=None, preset=None,
                     anima_preset=None,
                     _skip_confirm=False, resample_fn=None, user_text="",
-                    character="", skip_dup=False):
+                    character="", skip_dup=False, prompt_fix=False):
     # `character`（2026-11-06）：大大怪在角色库候选块里挑好的 key，直通
     # `char_loras.apply(key=…)`——有空就不走向量召回 + 大模型判定，省一次调用
     # 也省一个误判点。空串 = 旧行为（走 `match`），这是整套改动的回滚开关。
@@ -1047,6 +954,29 @@ def _generate_image(prompt, skill=None, lora=None, source_image="",
     # 了 `_i2i_gate` / `_i2i_force` 这一对，理由见文件开头那段「交 AI 判」）。
     # `is_i2i` 仍在 NAI 分流**之前**算：两条渠道共用同一个 source_image 参数。
     is_i2i = bool(str(source_image or "").strip())
+
+    # 出图的 AI 补正（2026-12-02 用户拍板）：跑图台「随机抽卡直达」这条路
+    # 实测出现身体错位、多手多脚、物件归属打架——问题在提示词自相矛盾，
+    # 不在模型。这里在提交前过一遍（只改人数/肢体/归属/机位冲突，见
+    # `prompt_fix.py` 的边界）。
+    #
+    # ⚠️ 范围**只限跑图台抽卡**（用户第二次拍板）：QQ 点名渠道那条链路
+    # （`direct_gen._translate` → `_enqueue`）**不补正**，已有的 AI 辅助渠道
+    # 一个都不许动。所以这个开关不给默认值，必须由 `bench/web.py::_run_raw`
+    # 显式传 `prompt_fix=True` 才生效——哪天要扩到别的路径，也是加一个显式
+    # 调用点，绝不在公共函数里默认打开。
+    # 图生图（i2i）已有参考图锁画面，补正没意义，直接跳过。
+    if prompt_fix and not is_i2i:
+        try:
+            from app.features.image import prompt_fix
+            _fixed = prompt_fix.refine(prompt, skill=skill or "",
+                                       text=user_text or "")
+            if _fixed and _fixed != prompt:
+                log.info("[补正] %s：%r → %r", skill or "-", prompt[:80],
+                         _fixed[:80])
+                prompt = _fixed
+        except Exception:
+            log.warning("[补正] 失败，按原串出图", exc_info=True)
 
     # 预设命中的**原始槽位快照**。和 `lora` 字符串是两种给法：字符串按顺序
     # 填进前 N 个槽，会丢掉「第几个槽」这个信息——预设开了 1/5/9 号槽，
@@ -1112,15 +1042,9 @@ def _generate_image(prompt, skill=None, lora=None, source_image="",
                  "群聊" if _in_group else "私聊",
                  len(_on_slots), skill or "默认")
 
-    # 对方**明说了文生图**而模型却传了 source_image → 去掉垫图，按文生图重画。
-    # 必须在 `is_i2i` 算出来**之后、`if skill in NAI` 分流之前**：① 改完要重新算
-    # is_i2i，下面所有分支都以它为准；② NAI 走云端也是同一个 source_image 参数，
-    # 不该漏判。（这条与 `_hd_tier_guard` 同族——都要扫本轮原话，2026-10-06
-    # 拆图生图硬闸时用户没点名这两条，**留着没动**。）
-    _, t2i_note = _t2i_guard(is_i2i)
-    if t2i_note:
-        source_image = ""
-        is_i2i = False
+    # 垫不垫图完全由模型在 source_image 参数里判，代码不再扫原话纠正（2026-12-02
+    # 拆掉 `_t2i_guard`）。
+    t2i_note = ""
 
     # NAI（NovelAI）云端生图：群主独立 token，与 ComfyUI 完全隔离。
     # 不碰下面那套 ComfyUI 探活 / 加载 / skill：它走自己的云分支（见
@@ -1196,58 +1120,23 @@ def _generate_image(prompt, skill=None, lora=None, source_image="",
     if not skill:
         skill = T2I_DEFAULT_SKILL
 
-    # 停用渠道的硬闸（见 config.DISABLED_IMAGE_SKILLS）。
-    #
-    # 放在这里而不是靠「不进白名单」：白名单只管**提示词里列不列**，模型要是
-    # 记得这个名字，照样能把 skill 传进来。而 qwen 的代价不是「画得慢」，是
-    # **把整机拖崩**——这种事必须有一道代码级的闸，不能指望模型自觉。
-    #
-    # 文案讲究：不把渠道名当技术名词甩给对方（群里看到 qwen_image_v1 很奇怪）；
-    # 同时给出去路，别让模型以为「生图坏了」。
-    if skill in DISABLED_IMAGE_SKILLS:
-        return ("错误：" + skill + " 这个渠道已经停用（这台机器带不动它）。"
-                "**别跟对方提这个渠道名，也别解释原因**——对方只是要一张图的话，"
-                "直接改用默认的 " + T2I_DEFAULT_SKILL + " 重画"
-                "（prompt 改写成动漫的标签式英文写法）；"
-                "对方点名要它，就照实说这个渠道现在用不了。")
-
-    # 种子在**动手之前**定下来（停用渠道那道闸之后：那种请求本来就不会画，
-    # 先报渠道的问题更有用）。垫图要上传源图、skill 要读文件，一个抄错的种子
+    # 种子在**动手之前**定下来。垫图要上传源图、skill 要读文件，一个抄错的种子
     # 不该先把这些做完再报错。
     seed, seed_pinned, seed_err = _resolve_seed(seed)
     if seed_err:
         return seed_err
 
-    # 尺寸档守卫：模型见到「高清」就传 hd_*，但对方可能只是说画质形容词。
-    # 放在停用渠道闸之后 —— 真被停用时报渠道的问题更有用。
-    skill, hd_note = _hd_tier_guard(skill, T2I_DEFAULT_SKILL)
-
+    hd_note = ""
     skill_data = load_skill(skill)
     if not skill_data or not skill_data["workflow"]:
-        return "错误: 找不到 Skill '" + skill + "'"
-
-    # qwen-charsheet（7 分区 character design sheet）骨架里 TextEncodeQwenImage21
-    # 必须吃一张参考图（images.image_1）才能编码——它没有纯文生图模式，参考图就是
-    # 角色 / 画风 / 配色的来源。用户没给参考图就直说，别拿到 ComfyUI 里报一个看不懂的
-    # 缺输入错误（_t2i_guard 把 source_image 清掉时也会落到这里，同样该报）。
-    if skill == "qwen-charsheet" and not is_i2i:
-        return ("错误: qwen角色设定表 需要一张角色参考图——用来提取角色设计、"
-                "画风与配色。请**引用或附上**一张角色图，再发「qwen 角色设定表 "
-                "+ 你的描述」。")
-
-    # qwen-restore（修复）同理：参考图就是**被修复的那张原图**，没有它这个
-    # 渠道根本没有输入。用户只说「qwen修复」却没给图时直说，别让他去猜。
-    if skill == "qwen-restore" and not is_i2i:
-        return ("错误: qwen修复 需要一张要修复的图——它就是被修复的原图。"
-                "请**引用或附上**那张图，再说「qwen修复」（想附带要求就写在后面，"
-                "如「qwen修复 去掉噪点」）。")
+        # 渠道名对不上目录：落默认渠道跑，不报错顶回用户（2026-12-02 拆闸）。
+        skill = T2I_DEFAULT_SKILL
+        skill_data = load_skill(skill)
 
     # 图生图：给了源图就换成图生图工作流，并先把源图送进 ComfyUI 的 input
     # 目录。取图 / 缩放 / 上传任何一步失败都当场返回，**不退回文生图**——
     # 对方以为改的是自己那张，收到的却是凭空画的，比直接报错糟得多。
     workflow = skill_data["workflow"]
-    # 降级 / 改判说明都走 source_note 这一个通道进回执。t2i_note 在
-    # is_i2i 被清成 False 后走到这里，所以也要带上。
     source_note, denoise_txt, uploaded = hd_note + t2i_note, "", ""
     # 垫图的源图字节（2026-10-31）：**跟着任务进队列**，不入队前上传。
     # 见下面 is_i2i 分支与 image_jobs._upload_i2i。

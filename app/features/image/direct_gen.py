@@ -1886,7 +1886,8 @@ _MASTER_TEMPLATE = (
     "- **只有两种意图走这条路**：① 用户要看**连续剧情**——明说「漫画 / 连环画 / "
     "多格 / 条漫 / 分镜」；② 用户明确要**多个图**——明说「N 张」（生成10张 / 来5张 / "
     "出4张）或「一组 / 一套 / 多张」。用户点名「anima多图」也走这条，`panels` 省略。\n"
-    "- **其余一律 generate_image 出一张**：只描述一个画面；人多 / 多只 / 多元素"
+    "- **其余一律 generate_image 出一张**：只描述一个画面（哪怕写了很长一段场景细节，"
+    "也是在细化同一张，不是要多格）；人多 / 多只 / 多元素"
     "（还是一张）；说「漫画风 / 动漫感」（那是画风）；说「再画一张 / 换个姿势 / "
     "接着画」（那是改这张）；**拿不准**。\n"
     "\n"
@@ -2604,7 +2605,7 @@ def _random_resample(kind):
 
 
 def _enqueue(skill, prompt, text, source_image=False, seed=None,
-             resample_fn=None, character="", skip_dup=False):
+             resample_fn=None, character="", skip_dup=False, prompt_fix=False):
     """转译结果落队。返回要发回会话的文本；成功且回执已直发返回 ""。
 
     source_image=True → 垫本轮引用的那张图（传 "1"，下游 comfy_src.resolve
@@ -2619,6 +2620,9 @@ def _enqueue(skill, prompt, text, source_image=False, seed=None,
     「同会话同参数图在途就不排第二张」守卫。那个守卫是给 QQ 对话里模型的重复
     误提交用的；跑图台连排 5 张同渠道同提示词（种子各不同）是用户明确要的，
     不该被它吞掉。QQ / 群友路径不传，恒 False，行为不变。
+    prompt_fix=True（2026-12-02 用户拍板，**只有跑图台抽卡直达传**）→ 出图前
+    先让 AI 补正提示词里的身体错位/多手多脚/物件归属矛盾。QQ 点名渠道那条
+    链路不传，已有的 AI 辅助渠道一律不动。
     """
     from app.tools.normal import generate_image as gi
     extra = {}
@@ -2630,6 +2634,8 @@ def _enqueue(skill, prompt, text, source_image=False, seed=None,
         extra["resample_fn"] = resample_fn
     if character:
         extra["character"] = character
+    if prompt_fix:
+        extra["prompt_fix"] = True
     # 随心配预设复用（2026-11-13）：skill 已判成 `_anima_random`，原话里若
     # 带了某个预设名（如「随心配 可爱画风」），就把预设名传给下游按配方出图，
     # 不随机抽卡。只做「库里有没有这个名字」的事实匹配，不猜近似。
@@ -3542,21 +3548,6 @@ def decide(own_text, history, voluntary, data_urls=None, at_me=True,
         text = ""       # 裸图（只发图没说话）：见 _IMG_ONLY_RE 处的拍板
     session_key = qq_api.current_session_key()
     quoted = (qq_api.current_quoted_text() or "").strip()
-    # ── 「/直通-」零 token 直出（放在最前，比菜单更优先）────────────────
-    # 用户明确带前缀 = 拍板「这是下单」→ 跳过 AI、跳过搜索，直接入队。
-    # 渠道认不出 → 返回哨兵 ("")，**落回下面原管道**（严格匹配，不猜）。
-    if _DIRECT_RE.match(text):
-        d_skill, d_prompt, d_err = _parse_direct(text)
-        if d_err:
-            return d_err
-        if d_skill:
-            _remember_job(session_key, d_skill, d_prompt)
-            # 本轮带图（引用了 / 自己刚发）→ 垫这张图（qwen 图生图就靠这个）。
-            # 不带图 = 纯文生图，跟平时一样。source_image="1" 由 comfy_src
-            # 在生成时解析成「本轮引用的那张」。
-            return _enqueue(d_skill, d_prompt, text,
-                            source_image=bool(data_urls))
-        # d_skill == ""：渠道段认不出 → 不直通，继续往下交 AI。
     # ── 零成本关键词直出，先过「在跟我说话」这道闸（2026-10-31 用户拍板）──
     # 菜单 / 回执把这些词印在群聊里，谁复述一句就会被当成指令：说「使用指南」
     # 就刷一整篇长文，说「预设网页打不开」就把地址甩出来。判据见 app/trigger.py
@@ -3653,41 +3644,6 @@ def decide(own_text, history, voluntary, data_urls=None, at_me=True,
     if voluntary:
         return None
 
-    # ── 「反推提示词」直通（2026-10-07，零 AI 调用）──────────────────
-    # 明确命中 + 本轮带图 → 直接让识图模型出词、原样发，**不经过主人设、
-    # 不经过搜索、不经过改图管道**。放在搜索/引用图分支之前，才能真正零调用。
-    # 自家账本能中的（引用的是本机器人画的图）优先走账本——那段是当时真跑的
-    # 串，比看图现推准。没带图（纯文字「反推提示词」）→ 不劫这轮，交回下面
-    # （AI 会问一句「哪张图」）。quoted 也算带图线索：QQ 引用图时正文里没有
-    # data_urls，但 quoted 里有 HT 编号。
-    if _REVERSE_RE.match(text):
-        if data_urls:
-            own_prompt, _skill, _own_seed = _ledger_hit(quoted + " " + text)
-            if own_prompt:
-                return _reverse_text(own_prompt)
-            return _reverse_text(_recall_tags(data_urls))
-        own_prompt, _skill, _own_seed = _ledger_hit(quoted + " " + text)
-        if own_prompt:
-            return _reverse_text(own_prompt)
-
-    # ── 随机口令（2026-10-05）：/随机萝莉 /随机兽耳 /随机女仆 /今日老婆 ──
-    # 策展词池直拼提示词，零 LLM；走兜底单图渠道入队，额度闸门照常拦。
-    # ⚠️ **故意不跟默认的多图**（2026-10-16 换默认时没动这里）：`resample_fn`
-    # 只在单图那条 worker 上生效——被审核拦下静默换一条重抽是这个玩法的命根
-    # 子，comic 批量路没有这个钩子，改过去等于把「重抽」丢掉。要一起改成 3 张
-    # 就得先在批量路上把重抽做出来。
-    m = _RANDOM_CMD_RE.match(text)
-    if m:
-        theme = m.group(1)
-        prompt = random_tags.sample_prompt(theme)
-        _remember_job(session_key, _FALLBACK_SKILL, prompt)
-        return _enqueue(_FALLBACK_SKILL, prompt, text,
-                        resample_fn=_random_resample(theme))
-    if _WAIFU_CMD_RE.match(text):
-        _cn, prompt = random_tags.draw_waifu()
-        _remember_job(session_key, _FALLBACK_SKILL, prompt)
-        return _enqueue(_FALLBACK_SKILL, prompt, text,
-                        resample_fn=_random_resample("waifu"))
     # 「/更多渠道」：全部跑法罗列（零 API）。关键词命中即可（见 _MORE_CHAN_RE），
     # 但同样要先过「在跟我说话」的闸——它正是印在菜单最后一行那个词。
     if addressed and _MORE_CHAN_RE.search(text):
@@ -3743,72 +3699,11 @@ def decide(own_text, history, voluntary, data_urls=None, at_me=True,
             return ("这张图当初用的提示词：\n" + prompt
                     + ("\n" + extra if extra else ""))
 
-    # ── anima多图 专路（2026-10-16 用户拍板）──────────────────────────
-    # 用户**原话里点名**「anima多图」→ 一律走多图批量（`_anima_multi_batch`：
-    # 双模型两段、默认 3 张）。必须放在 `_parse_channel` 和「引用图轮 / 渠道词轮」
-    # **之前**拦下来，否则：
-    #   ① `anima` 会被 `_TIER_RE` 当档位词吃掉（≡三档 → hd_3_clear），代码还会
-    #      把 hd_3_clear 当 chan_hint 明写给 AI，AI 就永远不出 comic 契约
-    #      （2026-10-16 群 1104825153 实录：原话「anima 多图」→ 直达入队
-    #      hd_3_clear，用户原话「我都明确是多图了，还是走的 clear」）；
-    #   ② 带引用图时会被改图管道 `_revise` 截走，出的仍是**单张**。
-    # 为什么敢在这儿用代码定渠道：它是**点名词**（跟 nai/sd/anima线条 同一类），
-    # 「代码判渠道」本来就是既有设计；提示词创作仍在 `write_story` 那层由 LLM
-    # 把这份中文需求扩写成 tag，AI 没有被绕开。
-    if _ANIMA_MULTI_RE.search(text):
-        body = _ANIMA_MULTI_RE.sub(" ", text)
-        body = re.sub(r"^[\s，,、:：]+|[\s，,、:：]+$", "", body)
-        quoted_txt = quoted.strip()
-        if quoted_txt and not _PLACEHOLDER_QUOTE_RE.search(quoted_txt):
-            body = (quoted_txt + " " + body).strip() if body else quoted_txt
-        if not body and data_urls:
-            # ⚠️ 反推的是**画面 tag**，不是剧情。直接当 brief 递编剧，编剧无从
-            # 下笔就会照抄规范示例里的角色名（2026-10-16 实录：「，anima 多图」
-            # + 引用小猪图 → 和泉纱雾 + 和泉正宗 + 猪）。包一句中文再交出去。
-            body = _quote_as_brief(_recall_tags(data_urls[:3], numbered=False))
-        if not body:
-            return ("「anima多图」后面跟上你想要的需求（画什么、谁、什么场景），"
-                    "我一次给你出几张。")
-        m = re.search(r"(\d+)\s*[张格]", body)
-        panels = int(m.group(1)) if m else None
-        return _enqueue_comic({"brief": body, "panels": panels}, text)
-
-    ch, desc = _parse_channel(text)
-    if ch is None and at_me:
-        # 开头的 ASCII 词代码认不出（「MAI 正面提示词…」这种手滑的渠道词）：
-        # 只贴得回一个渠道就直接锁定，几个都像就回问一句——不赌、也不掉回
-        # 默认档。裸英文 tag 轮和问句轮不会被它碰（判据见 _lead_typo_channel）。
-        typo, typo_desc, cands = _lead_typo_channel(text)
-        if typo:
-            ch, desc = typo, typo_desc
-        elif cands:
-            return _LEAD_AMBIGUOUS_TEXT % " / ".join(cands)
-
-    # ── qwen-charsheet 专路：引用图 = 角色参考图，直接当 source 入队 ──
-    # 这个渠道**没有纯文生图模式**：TextEncodeQwenImage21 必须吃一张参考图
-    # （images.image_1）才能编码。用户「引用一张图 + 说 qwen 角色设定表」期望的是
-    # 「拿这张图出角色设定表」，不是「把这张图识图反推再文生图重画」（那条路
-    # 会把图当「要复刻的提示词」、source_image 却空着，最后撞上「需要参考图」闸）。
-    # 所以在下面的「引用图轮」之前拦截：有图就强制 source_image=1，prompt 用用户
-    # 自己的描述（没有就留空，版式指令全在工作流内置静态提示词里）。
-    # 没引用图不在这里拦，落到通用路径 → generate_image 的「需要参考图」闸给报错。
-    if ch == "qwen-charsheet" and data_urls:
-        prompt = (desc or "").strip()
-        _remember_job(session_key, ch, prompt)
-        return _enqueue(ch, prompt, text, source_image=True)
-
-    # ── qwen-restore 专路：引用图 = 要修复的原图，直接当 source 入队 ──
-    # 同 qwen-charsheet 的道理（2026-10-10 加，用户口径「引用图片 + qwen修复
-    # 就触发了」）：本渠道**没有文生图模式**，参考图就是被修复的那张原图。
-    # 而下面通用的「引用图 + 只打渠道词」分支（`if ch and not desc:` →
-    # `_enqueue(ch, tags, text, seed=seed)`）**不带 source_image**——它会去账本 /
-    # 识图反推提示词，把这张图当**文生图**重画一遍。用户要的是「把这张图本身
-    # 拿去修」，不是「照着这张图另画一张」，所以在「引用图轮」之前拦下来。
-    # 用户附带的要求（「qwen修复 脸修清楚点」）拼在固定的修复指令后面，见骨架。
-    if ch == "qwen-restore" and data_urls:
-        prompt = (desc or "").strip()
-        _remember_job(session_key, ch, prompt)
-        return _enqueue(ch, prompt, text, source_image=True)
+    # 渠道识别全部交回模型（2026-12-02 拆闸）：代码不再从原话里抠渠道词、
+    # 不做别名匹配 / 拼写猜测，也不按点名渠道提前入队。原话整句交给 AI，
+    # 由它在工具参数里填 skill；AI 返回的渠道不在表里时，下面 _translate /
+    # _revise 末尾落默认渠道。
+    ch, desc = None, text
 
     # ── 前置搜索：全部流程默认先走一遍搜索 Agent（用户 2026-10-06 拍板）──
     # 放在这里而不是 `_translate` 里面，是为了让下面**所有**会产出提示词的
@@ -3826,73 +3721,24 @@ def decide(own_text, history, voluntary, data_urls=None, at_me=True,
     # 「代码认死话术」的路由全删（`_GENERIC_I2I_RE` / `_RUN_THIS_RE` /
     # `_IMG_GEN_INTENT_RE` / `_DESCRIBE_RE` 都删了）。用户原话：「你期望
     # 用户说这六句话，但实际上他说的话根本匹配不到这六句话…必须走 AI」。
-    # 分三种：
-    #   ① 引用图 + 只打渠道/档位（没意见）→ 自家图直接账本提示词（零调用），
-    #      别人的图才识图反推（1 次）→ 入队。自家图连种子一起复刻。
-    #   ② 其余（有意见 / 有渠道 / 都没）→ 改图管道 `_revise`：把图 + 用户这句
-    #      交给 AI，一次调用出提示词。**要垫图由模型自己在 JSON 里填
-    #      `source_image`**，代码不扫机制词。图生文（「这画的是什么」）也走
-    #      这里——模型判不是修改请求就回一段反推文本。
+    # 2026-12-02 再拆：要不要垫图、走哪条渠道全由模型在 JSON 里填
+    # `source_image` / `skill`，代码不再按预设或渠道词抢先反推入队；
+    # 图生文（「这画的是什么」）也走这里，模型判不是修改请求就回一段反推文本。
     if data_urls:
-        # ── `zdy-` 预设 + 引用图（2026-10-30）────────────────────────────
-        # 用户给一张图 + 一个 `zdy-` 名字，要的是「照这张、用这套 LoRA 画一张」。
-        # **不能落进下面的 `_revise`**：那边把「图 + 一句话」当修改请求交给
-        # 模型，而 `zdy-233` 对模型只是个陌生词，它就读图回一段反推文本，
-        # 一张图都不出——2026-10-30 定格群连着三条都是这样，用户原话
-        # 「大大怪没有直接反推提示词然后给我直接生图」。
-        # 走的是跟「引用图 + 只打渠道」同一条路：自家图查账本、别人的图识图
-        # 反推，拿到的 tag 直接当提示词入队；**渠道交给预设自己定**（`ch` 传
-        # 下去可能是 None，`_enqueue` 会按预设记的渠道走）。
-        # 判据「去掉令牌后剩不超过 4 个字」：`zdy-233`、`zdy-233 跑一版`、
-        # `zdy-233 画个妹妹` 都算「只说预设」；带明确改图要求（「把衣服改成
-        # 红色」）的不劫，仍旧交给 `_revise`。
-        from app.features.image import lora_presets as _lp
-        _ph = _lp.extract(text)
-        if _ph:
-            _rest = re.sub(r"[\s，,、。！!？?~～…·\-—]+", "",
-                           text[:_ph[1]] + text[_ph[2]:])
-        else:
-            _rest = ""
-        if _ph and len(_rest) <= 4:
-            own_prompt, _skill, own_seed = _ledger_hit(quoted)
-            # 多图反推放开到 3 张（2026-10-05 用户拍板）：turbo 免费烧得
-            # 起。numbered=False——合并结果直接当生成提示词，「（第 N 张）」
-            # 中文前缀是污染。
-            tags = own_prompt or _recall_tags(data_urls[:3], numbered=False)
-            if not tags:
-                return "没认出引用的图，重发一次，或直接 @我 渠道 描述。"
-            _remember_job(session_key, ch, tags)
-            seed = own_seed if (own_seed and ch and
-                                _LOCAL_SEED_SKILL_RE.match(ch)) else None
-            return _enqueue(ch, tags, text, seed=seed)
-        if ch and not desc:
-            own_prompt, _skill, own_seed = _ledger_hit(quoted)
-            # 多图反推放开到 3 张（2026-10-05 用户拍板）：turbo 免费烧得
-            # 起。numbered=False——合并结果直接当生成提示词，「（第 N 张）」
-            # 中文前缀是污染。
-            tags = own_prompt or _recall_tags(data_urls[:3], numbered=False)
-            if not tags:
-                return "没认出引用的图，重发一次，或直接 @我 渠道 描述。"
-            _remember_job(session_key, ch, tags)
-            seed = own_seed if (own_seed and
-                                _LOCAL_SEED_SKILL_RE.match(ch)) else None
-            return _enqueue(ch, tags, text, seed=seed)
-        reply = _revise(text, data_urls, history, channel=ch, at_me=at_me,
+        # 带图轮一律交改图管道：图 + 用户这句一起给 AI，要不要垫图、走哪条
+        # 渠道由模型在 JSON 里填 source_image / skill，代码不再按预设或渠道词
+        # 抢先反推入队（2026-12-02 拆闸）。
+        reply = _revise(text, data_urls, history, channel=None, at_me=at_me,
                         doc=doc, provider=provider, model=model, strict=strict)
         return reply if reply is not None else ""
 
     # ── 成品提示词轮（带 NAI 权号 `::`）：过一次 AI，权号语法一个字不许动 ──
     # 这类串是用户自己调好的成品（`1.1::artist:x::`、`-1::tag::` 是 NAI 官方
     # 语法）。2026-10-05 晚用户拍板「ai 必须参与决策，绝对不能绕过 ai」：
-    # 不再零转译直通，照样过一次 AI。代码只认开头点名的渠道词
-    # （`_named_channel`），正文交给 AI；模板把「权号/画师串/负号/换行一律
-    # 原样保留」写成硬要求。渠道两边都判不出 → 回问，**绝不静默落默认档**
-    # （19:23 群聊那次就是这么把画师串喂给 anima 的）。
+    # 不再零转译直通，照样过一次 AI；渠道由模型判，代码不再从开头抠渠道词。
     # 放在引用图轮之后、「再来一张」之前：带图的轮另有规则。
-    # 放行条件：@ 轮，或关键词轮但**用户自己点了渠道词**——群里别人贴一段串
-    # 来讨论，不该被当成下单。
-    if _FINAL_PROMPT_RE.search(text) and (at_me or _named_channel(text)[0]):
-        skill, body = _weighted_channel(text)
+    if _FINAL_PROMPT_RE.search(text) and at_me:
+        skill, body = None, text
         if not re.search(r"[0-9A-Za-z\u4e00-\u9fff]", body):
             return ("权号串我只看到渠道词，正文是空的。把整段提示词一起发，"
                     "别只有渠道词。")
@@ -3919,74 +3765,13 @@ def decide(own_text, history, voluntary, data_urls=None, at_me=True,
     # 带图轮的「再来一张」事实更全：`_revise` 里有账本 + `{recent}`。
     last = _last_job(session_key)
 
-    # 只打了渠道词（「大大怪 三档」+ 引用 / 干发「三档」）。
-    if ch and not desc:
-        if quoted and not _NOISE_QUOTE_RE.search(quoted) \
-                and not quoted.startswith("🎨"):
-            # 引用正文是占位符（图取不到/消息读不出）→ 绝不喂转译：9B 会
-            # 把最近对话里的旧 tag 抄出来（02:59 实录），直接告诉用户重发。
-            if _PLACEHOLDER_QUOTE_RE.search(quoted):
-                return ("引用的内容没能取到（图片可能已过期，或引用的是我发的"
-                        "消息）。把图/文字重新发出来再发渠道词，或直接 "
-                        "@我 渠道 描述。")
-            # 引用正文当描述，锁定渠道交给 AI（2026-10-05 用户拍板：AI 必须
-            # 参与决策——「引用正文抽英文段直通」和「引用反推回复剥头直用」
-            # 这两条零转译旁路都已删除）。
-            # 转译**不带最近历史**：引用正文是唯一描述来源，历史里有旧 tag
-            # 时小模型照抄（负向规则它执行不了，只能断来源）。
-            data = _translate(quoted, [], skill=ch, doc=doc,
-                              provider=provider, model=model, strict=strict)
-            if data and data.get("reply"):
-                return data["reply"]
-            if data and data.get("comic"):
-                return _enqueue_comic(data["comic"], text)
-            if data:
-                _remember_job(session_key, data["skill"], data["prompt"])
-                return _enqueue(data["skill"], data["prompt"], text,
-                     character=(data.get("character") or ""))
-            return ("引用的内容没转成生图指令，引用一条带画面描述的消息"
-                    "再试，或直接 @我 渠道 描述。")
-        # 引用回执（HT- 编号）→ 重跑上次任务，渠道可换。
-        # ⚠️ 2026-10-17：原来这里还带 `or _AGAIN_RE.search(text)`（干说「再来
-        # 一张」也走这条），已删——那句话交回 AI 判（见本节开头那段注释）。
-        # 留下的是「引用回执」这个**结构判据**：用户引用的就是我发的那条带
-        # HT 编号的回执，指向明确，不需要猜。
-        if last and _NOISE_QUOTE_RE.search(quoted):
-            skill = ch if ch in _allowed_skills() else last["skill"]
-            _remember_job(session_key, skill, last["prompt"])
-            return _enqueue(skill, last["prompt"], text)
-        return ("只发渠道词的话，后面直接跟上描述再发（如「三档 女骑士」），"
-                "或引用一条带描述的消息再发渠道词。")
+    # 引用自家生图回执（HT- 编号）→ 重跑上次任务。这是结构判据（引用的就是
+    # 我发的那条回执），不猜渠道；沿用账本/内存里上一张的渠道。
+    if last and quoted and _NOISE_QUOTE_RE.search(quoted):
+        _remember_job(session_key, last["skill"], last["prompt"])
+        return _enqueue(last["skill"], last["prompt"], text)
 
-    # 渠道词打头（「三档 clear 初音未来」）→ 锁定渠道。
-    if ch:
-        # 描述一律交给 AI（2026-10-05 用户拍板：英文提示词也过一次 AI，不再
-        # 「原样直通」——那条旁路正是 `1girl, soft lighting` 被正则删词的现场）。
-        # 引用正文和补充话合并成一条描述。
-        # 真引用了才断历史（引用是唯一描述来源，防抄旧 tag）；没引用照旧带
-        # 历史（「换成卡通风格 三档」的指代要靠它）。
-        src = _quote_merge(quoted, desc)
-        hist = [] if quoted.strip() else history
-        data = _translate(src, hist, skill=ch, doc=doc,
-                          provider=provider, model=model, strict=strict)
-        if data and data.get("reply"):
-            # 模型判这轮不是下单（点名了渠道也只是在聊）→ 直接回话。
-            return data["reply"]
-        if data and data.get("comic"):
-            return _enqueue_comic(data["comic"], text)
-        if data:
-            _remember_job(session_key, data["skill"], data["prompt"])
-            return _enqueue(data["skill"], data["prompt"], text,
-                     character=(data.get("character") or ""))
-        # 走到这儿 = `_translate` 拿回 None，也就是**模型调用失败**（`_ask`
-        # 返回空 / 吐的东西解析不成 JSON），不是用户格式打错。
-        # 2026-11-15 现场：主模型 cx_a1b2c3d4 连续返回 200 空正文，群友收到的
-        # 却是「这条没转译成生图指令。照格式来：@我 渠道 描述。」——既看不懂
-        # 「转译」是什么，又以为自己哪儿打错了，还白问一句「这是什么意思」。
-        # 真·格式问题（只打了渠道词没给描述）在上一段就拦下了，不会落到这里。
-        return "刚才没想明白，再发一次试试。"
-
-    # 走到这里 = 没图 / 没渠道词 / 没成品串 / 没「再来一张」的纯文本轮
+    # 走到这里 = 没图 / 没成品串 / 没「再来一张」的纯文本轮
     #（可能带引用）。一律交给 AI 判意图：要画图就出图，是聊天/提问就回话。
     # 2026-10-05 用户拍板：删掉 `_INTENT_RE`/`at_me` 闸与菜单兜底——
     # 「AI 识别用户的意图，是画图就画，是聊天就回话」，一次请求一次回复。

@@ -53,6 +53,7 @@ import io
 import json
 import os
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -75,8 +76,9 @@ from app.features.comic import thumb as comic_thumb
 from app.features.comic import watermark as comic_watermark
 from app.features.bench import api as runbench_api
 from app.core.skills import load_skill, skill_summary
+from app.core import usage
 from app import config as _cfg
-from app.config import BASE_DIR
+from app.config import BASE_DIR, COMFYUI_OUTPUT_DIR
 
 bp = Blueprint("comic_api", __name__)
 
@@ -176,36 +178,38 @@ def _relay_err(exc):
 
 
 def _friend_llm(qq, kind, label, run):
-    """群友 LLM 作业：先免费中转站，挂了才扣代充次数走站主官方。
+    """群友 LLM 作业：先免费中转站，挂了直接走站主官方（**不查、不卡次数**）。
+
+    2026-12-02 用户拍板：剧本文案这一层取消次数闸门。理由是他实测过一轮账——
+    10 页一本约 6 万 token，摊到每页 6 千，比 QQ 出单图（7.4 千）还便宜；
+    而「次数」本来是当初怕查库烧百万 token 才加的闸，现在默认不查库，闸门
+    没有存在的意义了。费用靠 `max_panels`（14 格）封顶，一本各自有上限。
+
+    ⚠️ 只放开**文本这一层**（编剧 / 修订）。GPU 那两项（comic / portrait 次数）
+    仍是按账号给的排队资源，不在这里放开。
 
     `run(provider, model, strict)` → 任意结果；抛异常 = 这一次没成（调用方的
     「补正失败不拖垮编剧」这类兜底要在 run 内部处理好，别把业务失败混成网络
-    失败）。返回 (结果, 是否扣了次数)；扣了次数但官方也失败时在这里退回。
+    失败）。返回 (结果, 是否走了官方)；官方也失败时把账退回来。
     """
     def _paid():
-        comic_quota.consume(qq, kind)
+        comic_quota.consume(qq, kind)      # 记账用；超额只是记不进去，不拦
         try:
-            return run(None, None, False), True
+            with usage.feature("comic"):
+                return run(None, None, False), True
         except Exception:
             comic_quota.refund(qq, kind)
             raise
 
     relay_p, relay_m = _relay_pair()
     if not relay_p:
-        # 免费层没配置：等同「中转站不在」——有次数扣着走官方，没有就明说。
-        if comic_quota.remaining(qq, kind) <= 0:
-            raise RuntimeError("中转站没有配置，免费的%s跑不了；"
-                               "找站长加次数就能用站主的额度继续" % label)
+        # 免费层没配置：等同「中转站不在」，直接走官方。
         return _paid()
     try:
-        return run(relay_p, relay_m, True), False
+        with usage.feature("comic"):       # 群友漫画：feat 单列，tag 仍归会话
+            return run(relay_p, relay_m, True), False
     except Exception as relay_exc:
-        if comic_quota.remaining(qq, kind) <= 0:
-            raise RuntimeError(
-                "中转站出问题（%s），免费的%s暂时跑不了；"
-                "找站长加次数，就能用站主的额度继续"
-                % (_relay_err(relay_exc), label)) from relay_exc
-        comic.log.info("中转站没跑成（%s），扣 1 次代充改走站主官方", _relay_err(relay_exc))
+        comic.log.info("中转站没跑成（%s），改走站主官方", _relay_err(relay_exc))
         return _paid()
 
 
@@ -883,7 +887,7 @@ def api_comic_script():
     #（见 _friend_llm）。站主直连照旧不查不扣。
     # 自带 key 依然不放行：provider/model 对群友直接忽略，不给自定义入口。
     try:
-        panels_n = int(data.get("panels") or 10)
+        panels_n = int(data.get("panels") or 14)
     except (TypeError, ValueError):
         panels_n = 10
     # 格数上限以 silver 编剧为准（2026-10-22 用户要 50 页，原来这里写死 30）。
@@ -2461,8 +2465,14 @@ def api_comic_img():
     thumb = comic_thumb.parse_rel(f)
     if thumb:
         src_rel = comic_thumb.src_rel(*thumb)
-    elif _re.fullmatch(r"(?:(?:raw|final)/\d{2}_(?:raw|final)|portraits/\d{2})\.png",
+    elif re.fullmatch(r"(?:(?:raw|final)/\d{2}_(?:raw|final)|portraits/\d{2})\.png",
                        f):
+        src_rel = f
+    elif ".." not in f and re.fullmatch(
+            r"watermark/(?:[^/\\]+/)?\d{2}_(?:final|raw)\.png", f):
+        # 2026-12-02：水印成品也要能在页面上直接看（用户要"加完水印有个链接"）。
+        # 认 `watermark/<水印标记>/<格号>_<源>.png`（老版平铺的也放行，免得旧图打不开）。
+        # 只认 watermark/ 下最多一层子目录、PNG、不含 `..`，不做通用静态目录。
         src_rel = f
     else:
         return jsonify({"ok": False, "error": "非法文件名"}), 404
@@ -2724,19 +2734,55 @@ def api_comic_download():
                      download_name="%s_final.zip" % task.task_id)
 
 
+# 水印成品只认这两种文件名：<两位格号>_final.png / <两位格号>_raw.png。
+# 清旧图时**只删这些**，标记夹里用户自己放的东西一律不动。
+_WM_FILE_RE = re.compile(r"^\d{2}_(?:final|raw)\.png$")
+
+
+def _wm_clear_tag(d):
+    """清空某个水印标记夹里的旧成品（重跑＝覆盖，旧图别留着占位）。"""
+    try:
+        if not os.path.isdir(d):
+            return
+        for n in os.listdir(d):
+            if _WM_FILE_RE.match(n):
+                try:
+                    os.remove(os.path.join(d, n))
+                except OSError as exc:
+                    log.warning("清旧水印失败 %s: %s", n, exc)
+    except Exception as exc:
+        log.warning("清旧水印目录失败 %s: %s", d, exc)
+
+
+def _wm_comfy_root(task):
+    """ComfyUI 那边本作品目录的 watermark 根：`.../web/漫画_<任务号>/watermark`。
+
+    2026-12-02 用户口径：他在资源管理器里翻的是这棵树，只在任务目录留一份
+    会觉得「根本没有」。镜像失败（盘满、路径怪）不该让这次水印整体失败。
+    """
+    try:
+        rel_out = comic._out_dir_for(task)
+        if not rel_out:
+            return ""
+        return os.path.join(COMFYUI_OUTPUT_DIR, *rel_out.split("/"), "watermark")
+    except Exception as exc:
+        log.warning("定位 ComfyUI 水印目录失败: %s", exc)
+        return ""
+
+
 @bp.route("/api/comic/watermark", methods=["POST"])
 def api_comic_watermark():
-    """给**已加气泡的成品图**叠水印，产出到独立 watermark/ 目录（2026-11-21）。
+    """给**底图（raw）或成品图（final）**叠水印，产出到独立 watermark/ 目录。
 
-    用户作品被搬运 → 要在图上留下自己的平台水印（dy：233 / ks：我是233）。
+    2026-11-21 初版只认 final/；2026-12-02 用户拍板放宽：
+    - `source`：`final`（默认，已加气泡的成品图）/ `raw`（底图）。两批图分开存，
+      文件名后缀也分开（底图那批多一个 `-raw`），重做互不覆盖。
+    - `pages`：只给这几格加（前端勾选），空/未传 = 全部有图的格。
+    - `opacity` 0~1（默认 0.55）、`size` 字号占图宽比例（默认 0.045）、
+      `shadow` 要不要那层投影（默认要）。
+    - marks：{text, x, y}，x/y 是 0~1 相对坐标，一套位置套到整批图。
 
-    - 源图只读 final/，raw/ 与 final/ 全程一个字节都不动。
-    - marks：水印列表，每项 {text, x, y}，x/y 是 0~1 相对坐标（前端点哪就传哪），
-      一套 marks 应用到所有已加气泡的格子，位置按相对比例落到每一格。
-    - 文件名 `格号_文字.png`（如 `04_dy233.png`），重做同名直接覆盖。
-    - name：文件名后缀，默认从第一条水印文字生成（safe_name）。
-
-    只处理 state=done（成品图存在）的格；没有成品图的格跳过并回报。
+    源图只读，raw/ 与 final/ 全程一个字节都不动；成品写 watermark/。
     """
     data = request.get_json(silent=True) or {}
     try:
@@ -2751,25 +2797,83 @@ def api_comic_watermark():
         return jsonify({"ok": False,
                         "error": "没有水印：先在图上点一下放水印、填上文字"}), 400
 
-    # 文件名后缀：显式 name 优先，否则取第一条文字清洗后的片段。
-    name = comic_watermark.safe_name(data.get("name") or items[0][0])
+    source = str(data.get("source") or "final").strip().lower()
+    if source not in ("raw", "final"):
+        source = "final"
+    # 勾选的格号：`p.no` 在任务里是**字符串** "01"（state.json 的键），前端
+    # 复选框给的是数字 1 —— 2026-12-02 就是这里对不上，全被跳过、报「没有可加
+    # 水印的成品图」。统一按「去前导零的字符串」比：1 与 "01" 都归一成 "1"。
+    def _pkey(v):
+        s = str(v).strip()
+        try:
+            return str(int(s))
+        except (TypeError, ValueError):
+            return s
+    want = {_pkey(x) for x in (data.get("pages") or [])}
+    opacity = data.get("opacity", 0.55)
+    size = data.get("size") or None
+    shadow = data.get("shadow", True) is not False
+
+    # 输出按「统一水印文字」分文件夹：用户口径 2026-12-02 —— 标记就是水印文字
+    # 净化后的结果（`dy：233` → `dy233`），**绝对匹配**：同一段文字永远同一个
+    # 文件夹，重跑就清空重写，不会因为又点了一次批量而多开一个目录。
+    tag = comic_watermark.safe_name(items[0][0], fallback="wm")
+    # 先清这个标记夹里的旧成品（只删 <两位格号>_<final|raw>.png，别的文件不动）
+    _wm_clear_tag(task.watermark_tag_dir(tag))
+    # ComfyUI 作品目录那棵树上也清同一标记夹，保证两边一致
+    mroot = _wm_comfy_root(task)
+    if mroot:
+        _wm_clear_tag(os.path.join(mroot, tag))
+
     done = []
     skipped = []
+    urls = []
+    mirrors = []
     for p in task.panels:
-        if p.state != "done" or not os.path.isfile(task.final_path(p)):
+        if want and _pkey(p.no) not in want:
+            continue
+        if source == "raw":
+            src = task.raw_path(p)
+            ok = os.path.isfile(src)
+        else:
+            src = task.final_path(p)
+            ok = p.state == "done" and os.path.isfile(src)
+        if not ok:
             skipped.append(p.no)
             continue
-        dst = task.watermark_path(p.no, name)
+        dst = task.watermark_path(p.no, source, tag)
         try:
-            comic_watermark.stamp(task.final_path(p), dst, marks)
+            comic_watermark.stamp(src, dst, marks,
+                                  opacity=opacity, size=size, shadow=shadow)
             done.append(p.no)
+            # 2026-12-02：在 ComfyUI 那边**同一个作品目录**里也留一份
+            # （`output/web/漫画_<任务号>/watermark/<水印标记>/`）——用户在资源
+            # 管理器里翻的是那棵目录树，只写 comics/ 他会觉得"根本没有"。
+            # 任务目录那份留着，因为网页预览的 `/api/comic/img` 只认任务目录。
+            if mroot:
+                try:
+                    mdir = os.path.join(mroot, tag)
+                    os.makedirs(mdir, exist_ok=True)
+                    shutil.copy2(dst, os.path.join(mdir, os.path.basename(dst)))
+                    if mdir not in mirrors:
+                        mirrors.append(mdir)
+                except Exception as exc:
+                    log.warning("水印镜像 格%s 失败: %s", p.no, exc)
+            # 回给前端的可直接点开的链接（`/api/comic/img` 现在认 watermark/）
+            urls.append({"no": p.no,
+                         "url": "/api/comic/img?task=%s&f=%s"
+                                % (task.task_id, os.path.relpath(dst, task.dir)
+                                   .replace("\\", "/"))})
         except Exception as exc:            # 某一格坏了不该拖垮整本
             log.warning("水印失败 格%s: %s", p.no, exc)
             skipped.append(p.no)
 
     if not done:
         return jsonify({"ok": False,
-                        "error": "没有可加水印的成品图（先给格子加气泡）"}), 400
-    return jsonify({"ok": True, "task": task.task_id, "name": name,
+                        "error": ("没有可加水印的底图（先生成底图）" if source == "raw"
+                                  else "没有可加水印的成品图（先给格子加气泡）")}), 400
+    return jsonify({"ok": True, "task": task.task_id, "tag": tag,
+                    "source": source, "urls": urls,
+                    "mirror_dir": mirrors[0] if mirrors else "",
                     "count": len(done), "done": done, "skipped": skipped,
                     "dir": os.path.relpath(task.watermark_dir, os.path.dirname(path))})

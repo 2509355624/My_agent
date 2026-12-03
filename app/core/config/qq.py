@@ -150,6 +150,12 @@ QQ_BOT_NAME = os.getenv("QQ_BOT_NAME", "小小怪").strip() or "小小怪"
 # 群聊缓存写满裁剪时，把丢掉的那批消息交给模型压成一条「回忆」，按群存进
 # agents/<id>/memory/，回复时随群聊背景一起注入——让它记得住以前聊过什么。
 # 详见 app/longterm.py。
+# 总开关（2026-12-03）：本机是**生图机器人**，群聊长期记忆既不注入提示词、
+# 也不值得每攒 200 条消息就烧一次摘要调用，默认关。关掉之后两条摘要线程
+# （recent 归档裁剪、会话窗口滚动）都直接返回，`format_memories` 也不再被
+# 拼进群聊 system 头；`agents/<id>/memory/` 里的历史摘要文件不动，改回
+# true 就原样接着用。
+QQ_LONGTERM_MEMORY = _env_bool("QQ_LONGTERM_MEMORY", False)
 # 每轮注入最近几条摘要 / 字数上限（从最新往前累计）。条数 0 = 不注入。
 QQ_MEMORY_INJECT_LIMIT = int(os.getenv("QQ_MEMORY_INJECT_LIMIT", "10"))
 QQ_MEMORY_INJECT_MAX_CHARS = int(os.getenv("QQ_MEMORY_INJECT_MAX_CHARS", "1500"))

@@ -33,6 +33,9 @@ from app.features.persona import rag as persona_rag
 from app.features.image import comfy_out
 from app.gateways import friend_auth
 from app.integrations import llm
+# 别名是必须的：`chat()` 里有个局部变量就叫 usage（`_record_usage()` 的返回值），
+# 直接写 usage.feature 会被 Python 判成「局部变量未赋值」→ UnboundLocalError。
+from app.core import usage as usage_stats
 from app.features.image import jobs as image_jobs
 from app.features.image import audit as image_audit
 from app.features.showcase import prompts as showcase_prompts
@@ -351,10 +354,11 @@ def chat():
             "messages": copy.deepcopy(messages),
         }
         try:
-            reply = str(llm.call_llm(
-                messages,
-                # 2026-12-02 统一调度：跟随管理页「全局文本模型调度」
-                max_tokens=800, temperature=0.8) or "").strip()
+            with usage_stats.feature("showcase"):   # 展示页扮演：单独一列
+                reply = str(llm.call_llm(
+                    messages,
+                    # 2026-12-02 统一调度：跟随管理页「全局文本模型调度」
+                    max_tokens=800, temperature=0.8) or "").strip()
             if not reply:
                 raise RuntimeError("empty model reply")
         except Exception:

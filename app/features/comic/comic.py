@@ -791,13 +791,21 @@ class Task:
     def final_path(self, p):
         return os.path.join(self.final_dir, "%s_final.png" % p.no)
 
-    # 水印独立目录（2026-11-21）：只读 final/，产出全放这里，绝不碰原图。
+    # 水印目录（2026-11-21，2026-12-02 改按水印文字分文件夹）：
+    # `watermark\<水印标记>\`，标记由「统一水印文字」净化而来（dy：233 → dy233）。
+    # 同一段水印文字永远落同一个文件夹，重跑＝覆盖这个文件夹里的旧图，
+    # 绝不因为"又点了一次"多开目录。原图 raw/ final/ 绝不碰。
     @property
     def watermark_dir(self):
         return os.path.join(self.dir, "watermark")
 
-    def watermark_path(self, no, name):
-        return os.path.join(self.watermark_dir, "%s_%s.png" % (no, name))
+    def watermark_tag_dir(self, tag):
+        return os.path.join(self.watermark_dir, tag)
+
+    def watermark_path(self, no, source="final", tag="wm"):
+        """`watermark/<水印标记>/<格号>_<源>.png`"""
+        return os.path.join(self.watermark_tag_dir(tag),
+                            "%s_%s.png" % (no, source))
 
     def load_state(self):
         """把 state.json 里记着的进度贴回面板，实现断点续跑。"""

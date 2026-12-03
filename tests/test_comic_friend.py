@@ -205,18 +205,35 @@ class TestFriendIdentity(_TempMixin, unittest.TestCase):
                 comic_api._friend_llm(QQ, "script", "剧本生成", run)
         mr.assert_called_once_with(QQ, "script")
 
-    def test_中转站挂了_没次数报错引导找站长(self):
+    def test_中转站挂了_没次数也直接走官方(self):
+        # 2026-12-02 用户拍板取消「次数」闸门：剧本这一层不再看剩余次数，
+        # 中转站挂了就直接走站主官方（原来这里会报「找站长加次数」）。
         def run(p, m, strict):
-            raise RuntimeError("down")
+            if strict:
+                raise RuntimeError("401 from relay")
+            return "ok-official"
 
         with mock.patch.object(comic_api._cfg, "PERSONA_PROVIDER", "relay-test"), \
                 mock.patch.object(comic_api._cfg, "PERSONA_MODEL", "m1"), \
-                mock.patch.object(comic_quota, "remaining", return_value=0), \
-                mock.patch.object(comic_quota, "consume") as mc:
-            with self.assertRaises(RuntimeError) as cm:
-                comic_api._friend_llm(QQ, "script", "剧本生成", run)
-        self.assertIn("找站长", str(cm.exception))
-        mc.assert_not_called()
+                mock.patch.object(comic_quota, "remaining", return_value=0) as mr, \
+                mock.patch.object(comic_quota, "consume") as mc, \
+                mock.patch.object(comic_quota, "refund") as mref:
+            res, charged = comic_api._friend_llm(QQ, "script", "剧本生成", run)
+        self.assertEqual((res, charged), ("ok-official", True))
+        mr.assert_not_called()        # 再也不查剩余次数
+        mc.assert_called_once_with(QQ, "script")
+        mref.assert_not_called()
+
+    def test_免费层没配置_也直接走官方(self):
+        def run(p, m, strict):
+            return "ok-official"
+
+        with mock.patch.object(comic_api._cfg, "PERSONA_PROVIDER", ""), \
+                mock.patch.object(comic_quota, "consume"), \
+                mock.patch.object(comic_quota, "remaining", return_value=0) as mr:
+            res, charged = comic_api._friend_llm(QQ, "script", "剧本生成", run)
+        self.assertEqual((res, charged), ("ok-official", True))
+        mr.assert_not_called()
 
     def test_输出目录按账号分三段(self):
         d = self.mk_task(name="C20261110-01_加了料的饮料")

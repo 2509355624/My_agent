@@ -14,6 +14,7 @@ import os
 import re
 
 from app.integrations import llm
+from app.core import usage
 from app.features.comic import comic
 
 log = logging.getLogger("comic.silver")
@@ -310,10 +311,11 @@ def write_script_detail(brief, panels=10, character="", provider=None, model=Non
     # 最后报「全挂了」，用户看到的就是「50 页根本没法生成」。下限 120 秒，
     # 每格 8 秒，最多 10 分钟（再久就该考虑分两批写了）。
     timeout = max(120.0, min(600.0, panels * 8.0))
-    raw = llm.call_llm([{"role": "system", "content": system},
-                        {"role": "user", "content": user}],
-                       provider=provider, model=model,
-                       timeout=timeout, max_tokens=budget, strict=strict)
+    with usage.feature("comic"):          # 站主工作台：一次 API 出 N 格，单列
+        raw = llm.call_llm([{"role": "system", "content": system},
+                            {"role": "user", "content": user}],
+                           provider=provider, model=model,
+                           timeout=timeout, max_tokens=budget, strict=strict)
     title, fixed, blocks = split(raw)
     script = parse(raw, panels, mode=mode)
     log.info("silver 自由视角剧本完成（%d 格，mode=%s，一次 API）", panels, mode)

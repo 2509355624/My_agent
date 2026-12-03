@@ -51,6 +51,7 @@ from app.features.comic import moss_revise
 from app.features.comic import moss_series
 from app.features.comic import moss_twopass
 from app.integrations import llm
+from app.core import usage
 from app.features.image import jobs as image_jobs
 from app.config import BASE_DIR, COMFYUI_OUTPUT_DIR
 from app.core.skills import load_workflow
@@ -731,15 +732,16 @@ def _twopass_call(system, user, max_tokens=8000, temperature=None, tag="",
     `provider` / `model` 是页面选的模型，透传给 llm：选中项当链头、失败自动降级；
     都不传时走全局默认链，和加下拉之前的行为一致。
     """
-    text = llm.call_llm(
-        [{"role": "system", "content": system},
-         {"role": "user", "content": user}],
-        max_tokens=max_tokens,
-        temperature=temperature,
-        timeout=300,
-        provider=provider,
-        model=model,
-    )
+    with usage.feature("comic"):
+        text = llm.call_llm(
+            [{"role": "system", "content": system},
+             {"role": "user", "content": user}],
+            max_tokens=max_tokens,
+            temperature=temperature,
+            timeout=300,
+            provider=provider,
+            model=model,
+        )
     return text or ""
 
 

@@ -143,6 +143,7 @@ import re
 
 from app.features.comic import writer as comic_writer
 from app.integrations import llm
+from app.core import usage
 from app.features.comic import comic
 from app.features.chat.agent import parse_tool_calls, _strip_tool_blocks
 from app.tools.sandbox import resolve_in_skills
@@ -2413,8 +2414,9 @@ def run_rounds(messages, provider=None, model=None, max_rounds=MAX_ROUNDS,
             messages.append({"role": "user", "content": _FORCE_WRITE})
 
         try:
-            reply = llm.call_llm(messages, timeout=CALL_TIMEOUT,
-                                 provider=provider, model=model, strict=strict)
+            with usage.feature("comic"):      # 12 轮 agent 循环：最贵的一段，单列
+                reply = llm.call_llm(messages, timeout=CALL_TIMEOUT,
+                                     provider=provider, model=model, strict=strict)
         except Exception as e:
             if strict:
                 # 中转站优先模式（2026-11-11）：调用失败要抛给 comic_api 的
@@ -3266,10 +3268,11 @@ def fix_script(brief, text, provider=None, model=None, timeout=None,
             % (brief or "（作者没给需求）", task_sec, text)},
     ]
     try:
-        fixed = _strip_preamble(llm.call_llm(messages, provider=provider,
-                                             model=model,
-                                             timeout=timeout or FIX_TIMEOUT,
-                                             strict=strict))
+        with usage.feature("comic"):
+            fixed = _strip_preamble(llm.call_llm(messages, provider=provider,
+                                                 model=model,
+                                                 timeout=timeout or FIX_TIMEOUT,
+                                                 strict=strict))
     except Exception as exc:
         if strict:
             # 中转站优先模式：失败抛给 _friend_llm 换道代充，别吞成补正失败。
@@ -3469,10 +3472,11 @@ def chat_revise(script, message, brief="", history=None, provider=None,
     out = {"reply": "", "script": None, "changed": False, "diff": [],
            "warnings": [], "model": ""}
     try:
-        text = _strip_preamble(llm.call_llm(messages, provider=provider,
-                                            model=model,
-                                            timeout=timeout or CHAT_TIMEOUT,
-                                            strict=strict))
+        with usage.feature("comic"):
+            text = _strip_preamble(llm.call_llm(messages, provider=provider,
+                                                model=model,
+                                                timeout=timeout or CHAT_TIMEOUT,
+                                                strict=strict))
     except Exception as exc:
         if strict:
             # 中转站优先模式：失败抛给 _friend_llm 换道代充，别吞成一句答复。

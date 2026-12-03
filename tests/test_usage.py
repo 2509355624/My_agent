@@ -191,6 +191,27 @@ class CallLogTest(UsageBase):
         self.assertEqual(r["kind"], "stream")
         self.assertTrue(r["ok"])
 
+    def test_feature_tag_lands_in_jsonl_without_touching_tag(self):
+        """feat 只加一列，不能动归属（tag）。
+
+        2026-12-02：漫画/小说/搜索/角色卡/展示页原来都没设 scope，全落进 other，
+        账单上那一坨钱说不清是谁花的。解法是单开 feat 列——所以它必须满足两个
+        条件：写进流水，且**不抢** tag（会话归属还要用来算「谁花的钱」）。
+        """
+        with usage.scope("private_123"), usage.feature("comic"):
+            usage.record(10, 20, 30, provider="deepseek",
+                         model="deepseek-flash")
+        r = self._rows()[0]
+        self.assertEqual(r["feat"], "comic")
+        self.assertEqual(r["tag"], "private_123", "feat 不该覆盖会话归属")
+        self.assertEqual(usage.current_feature(), None, "退出 with 要还回去")
+
+    def test_no_feature_leaves_the_key_out(self):
+        """没设 feat 的调用不写这个键（老格式的账不该凭空多一列空值）。"""
+        with usage.scope("group_9"):
+            usage.record(1, 2, provider="deepseek", model="deepseek-flash")
+        self.assertNotIn("feat", self._rows()[0])
+
     def test_failed_call_is_logged_too(self):
         with usage.scope("group_9"):
             usage.log_fail("volc", "deepseek-v4-flash-ga-260731",
