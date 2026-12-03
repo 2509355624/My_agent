@@ -15,7 +15,8 @@
 
   function listUrl(page) {
     var q = "?page=" + page + "&size=" + SIZE;
-    return "/api/gal/list" + q + (S.grp ? "&grp=" + encodeURIComponent(S.grp) : "");
+    var u = "/api/gal/list" + q + (S.grp ? "&grp=" + encodeURIComponent(S.grp) : "");
+    return global.WSHard ? global.WSHard.bust(u) : u;   // 强刷那次带 _h，绕开 ETag
   }
 
   // ── 顶栏：文件夹横滑标签 ──────────────────────────────

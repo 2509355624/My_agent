@@ -9,7 +9,7 @@ import socket
 import time
 import requests
 from flask import (Flask, request, jsonify, send_from_directory, send_file,
-                   Response, stream_with_context, redirect)
+                   Response, stream_with_context, redirect, make_response)
 from app.core import agents
 from app.core import agents as agent_store
 from app.core import cancel as cancel_mod
@@ -176,8 +176,27 @@ def workspace_page():
 
 @bp.route("/workspace/")
 def workspace_index():
-    """新界面壳体。登录页在 /workspace/index.html。"""
-    return send_from_directory(WORKSPACE_DIR, "chat.html")
+    """新界面壳体。登录页在 /workspace/index.html。
+
+    **强刷**（2026-12-03 用户：「加一个强刷，现在依旧加载缓慢」）：带 `?hb=…`
+    进来时，把壳子里所有 `?v=…` 换成 `?v=hb<那个值>`。静态资源是按版本号
+    做一年 immutable 的，版本号一变就是全新的 URL —— 浏览器和 Cloudflare
+    都不会再拿旧副本，等于一次性重下整套前端，用来判断「到底是缓存旧了
+    还是线路本来就慢」。不加 `hb` 时还是原来的直发，一分钱开销都不多。
+    """
+    hb = re.sub(r"[^0-9a-zA-Z]", "", (request.args.get("hb") or ""))[:24]
+    if not hb:
+        return send_from_directory(WORKSPACE_DIR, "chat.html")
+    try:
+        with open(os.path.join(WORKSPACE_DIR, "chat.html"), "rb") as f:
+            html = f.read().decode("utf-8")
+    except OSError:
+        return send_from_directory(WORKSPACE_DIR, "chat.html")
+    html = re.sub(r"\?v=[0-9a-zA-Z]+", "?v=hb" + hb, html)
+    resp = make_response(html)
+    resp.headers["Content-Type"] = "text/html; charset=utf-8"
+    resp.headers["Cache-Control"] = "no-cache, no-store"
+    return resp
 
 
 @bp.route("/workspace/<path:sub>")

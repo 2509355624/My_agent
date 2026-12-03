@@ -30,7 +30,11 @@
   var FALLBACK = 8;             // 2.5 秒兜底补多少张
   var CHUNK = 12;               // /thumbs 单次上限 24，按 12 走
 
-  function direct(id, mode) { return "/api/gal/img/" + id + "?s=" + mode; }
+  /* 强刷那一次给所有图片 URL 也加 `_h`：缩略图原本也是一年 immutable，
+     URL 不变就永远拿缓存里那份（哪怕那份是坏的）。 */
+  function bust(u) { return global.WSHard ? global.WSHard.bust(u) : u; }
+
+  function direct(id, mode) { return bust("/api/gal/img/" + id + "?s=" + mode); }
   function memKey(id, mode) { return id + ":" + mode; }
 
   /* 把一批 id 取成 data URI，存进 MEM。永远 resolve，失败静默。 */
@@ -44,7 +48,7 @@
     if (!need.length) return Promise.resolve();
     for (var i = 0; i < need.length; i += CHUNK) jobs.push(need.slice(i, i + CHUNK));
     var all = Promise.all(jobs.map(function (chunk) {
-      return fetch("/api/gal/thumbs?ids=" + chunk.join(",") + "&s=" + mode,
+      return fetch(bust("/api/gal/thumbs?ids=" + chunk.join(",") + "&s=" + mode),
                    { credentials: "same-origin" })
         .then(function (r) { return r.json(); })
         .then(function (d) {
