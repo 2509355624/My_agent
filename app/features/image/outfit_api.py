@@ -120,10 +120,12 @@ PROMPTS = {
     # 与 2026-12-03 两次实测都是原图复刻（见 docs 里那份提示词对照记录）。
     # 背景这次**故意不锁**：白模是纯白底，锁背景会让姿势和构图打架；先让姿势
     # 准，背景掉白可接受（2026-12-03 用户拍板）。
-    # 图序注意：本站换装是「被换的人」→ image_1（主图，构图/比例由它定），
-    # 「来源」→ image_2，跟作者脚本正好相反，所以两句式的指向也要反过来写。
-    "pose": ("replace the pose of <image 1> with the pose of <image 2>. "
-             "keep the character of <image 1>: her face, hair and the exact "
+    # 图序注意（2026-12-03 实测修正）：姿势 LoRA 是拿「人偶在 image_1、角色在
+    # image_2」训练的，顺序换过来模型就完全不认姿势（网页队列实测：姿势原样复刻、
+    # 只换了背景）。所以 pose 模式里 `_build_workflow` 会把两张图对调，提示词
+    # 保持作者原样（image_2 的角色 ← image_1 的姿势）。
+    "pose": ("replace the pose of <image 2> with the pose of <image 1>. "
+             "keep the character of <image 2>: her face, hair and the exact "
              "outfit she is wearing."),
 }
 MODES = tuple(PROMPTS)           # ("outfit", "pose")
@@ -256,12 +258,17 @@ def _build_workflow(target_name, source_name, mode):
       * 插 `LoraLoaderModelOnly` 挂 VNCCS_PoseStudio 姿势 LoRA @1.0 —— 不挂的话
         模型会把人偶图当普通参考、直接无视姿势（作者文档 + 本站实测）；
       * resolution 1024 → 1248（面积档 ≈1024×1536）。别写 1536：那是边长，
-        Qwen 这个节点收的是面积，写 1536 实测打爆 16G 内存、ComfyUI 直接重启。
+        Qwen 这个节点收的是面积，写 1536 实测打爆 16G 内存、ComfyUI 直接重启；
+      * 两张图**对调**：人偶（姿势源）进 image_1、角色进 image_2。姿势 LoRA 是
+        按这个顺序训的，顺序反了模型会无视人偶（网页队列实测过）。
+        出图尺寸/比例跟随 image_1，所以姿势卡在 upload 阶段就补成 2:3，
+        这样 1248 正好落 1024×1536。
     """
     wf = load_workflow(_WORKFLOW)
     if not wf:
         raise RuntimeError("换装工作流读不出来（服务端缺 skills/_qwen_outfit/workflow.json）")
     if mode == "pose":
+        target_name, source_name = source_name, target_name
         wf["15"] = {
             "class_type": "LoraLoaderModelOnly",
             "inputs": {
@@ -364,12 +371,26 @@ def api_upload():
     d = _tdir(k)
     try:
         if card:
-            # 卡是素体白模，直接复制成 a.png（转一次 PNG 保证口径一致）
+            # 卡是 900×1200（3:4）素体白模，直接复制成 a.png。pose 模式下它是
+            # image_1（出图尺寸跟着它走），所以在白底上补成 2:3，1248 才正好落
+            # 1024×1536；补白不是裁切，素体一根线都不会丢。
             from PIL import Image
             im = Image.open(card)
             im.load()
+            im = im.convert("RGB")
             os.makedirs(d, exist_ok=True)
-            im.convert("RGB").save(os.path.join(d, "a.png"), "PNG")
+            w, h = im.size
+            ratio = 2.0 / 3.0
+            if abs(w / h - ratio) > 0.01:
+                if w / h > ratio:                       # 太宽 → 补上下留白
+                    canvas = (w, int(round(w / ratio)))
+                else:                                   # 太窄 → 补左右留白
+                    canvas = (int(round(h * ratio)), h)
+                padded = Image.new("RGB", canvas, (255, 255, 255))
+                padded.paste(im, ((canvas[0] - w) // 2, (canvas[1] - h) // 2))
+                im.close()
+                im = padded
+            im.save(os.path.join(d, "a.png"), "PNG")
             im.close()
         else:
             _save_png(a, os.path.join(d, "a.png"))
