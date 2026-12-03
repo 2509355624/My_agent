@@ -56,21 +56,53 @@ def parse_script(task_dir):
     return panels
 
 
-def make_plan(task_dir):
+def ff_dur(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                        "format=duration", "-of", "csv=p=0", path],
+                       capture_output=True, text=True)
+    return float(r.stdout.strip())
+
+
+def audio_path(task_dir, no, idx):
+    return os.path.join(task_dir, "video", "audio", "%s_%d.mp3" % (no, idx))
+
+
+def do_tts(task_dir):
+    """42 句逐句合成（断点续跑：文件在就跳过），再用真实时长重建时间轴。"""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import tts_volc
+    panels = parse_script(task_dir)
+    os.makedirs(os.path.join(task_dir, "video", "audio"), exist_ok=True)
+    for p in panels:
+        for i, ln in enumerate(p["lines"]):
+            out = audio_path(task_dir, p["no"], i)
+            if os.path.exists(out):
+                continue
+            tts_volc.synth(ln["text"], ln["role"], out)
+            print("tts %s_%d %s %s" % (p["no"], i, ln["role"], ln["text"][:16]))
+    return make_plan(task_dir, use_audio=True)
+
+
+def make_plan(task_dir, use_audio=False):
     panels = parse_script(task_dir)
     t = 0.0
     for p in panels:
         p["start"] = round(t + PANEL_HEAD, 3)
         cur = p["start"]
-        for ln in p["lines"]:
-            dur = max(MIN_LINE_SEC, len(re.sub(r"\s", "", ln["text"])) / CHARS_PER_SEC)
+        for i, ln in enumerate(p["lines"]):
+            if use_audio:
+                dur = ff_dur(audio_path(task_dir, p["no"], i))
+            else:
+                dur = max(MIN_LINE_SEC,
+                          len(re.sub(r"\s", "", ln["text"])) / CHARS_PER_SEC)
             ln["start"] = round(cur, 3)
             ln["end"] = round(cur + dur, 3)
             cur = ln["end"] + LINE_GAP
         p["end"] = round(cur - LINE_GAP + PANEL_TAIL, 3)
         p["dur"] = round(p["end"] - t, 3)
         t = p["end"]
-    plan = {"fps": FPS, "size": [W, H], "total": round(t, 3), "panels": panels}
+    plan = {"fps": FPS, "size": [W, H], "total": round(t, 3),
+            "voiced": use_audio, "panels": panels}
     vdir = os.path.join(task_dir, "video")
     os.makedirs(vdir, exist_ok=True)
     with open(os.path.join(vdir, "timeline.json"), "w", encoding="utf-8") as f:
@@ -125,10 +157,11 @@ def build(task_dir):
     with open(os.path.join(vdir, "timeline.json"), encoding="utf-8") as f:
         plan = json.load(f)
     make_ass(plan, os.path.join(vdir, "subs.ass"))
+    voiced = plan.get("voiced")
     segs = []
     for p in plan["panels"]:
         img = os.path.join(task_dir, "raw", "%s_raw.png" % p["no"])
-        seg = os.path.join(vdir, "seg_%s.mp4" % p["no"])
+        seg = os.path.join(vdir, ("segv_%s.mp4" if voiced else "seg_%s.mp4") % p["no"])
         segs.append(seg)
         if os.path.exists(seg):
             print("seg %s 已存在，跳过" % p["no"])
@@ -143,22 +176,40 @@ def build(task_dir):
             "crop=%d:%d,boxblur=24:2[bg];"
             "[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[v]"
         ) % (FG_W * 2, ZOOM_END - 1.0, frames, FG_W, fg_h, FPS, W, H, W, H)
-        run([FFMPEG, "-y", "-loop", "1", "-i", img,
-             "-filter_complex", vf, "-map", "[v]",
-             "-t", "%.3f" % p["dur"], "-r", str(FPS),
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", seg])
+        cmd = [FFMPEG, "-y", "-loop", "1", "-i", img]
+        if voiced:
+            # 每句按时间轴 adelay 后 amix（normalize=0 不压音量），补静音到格长
+            parts, tags = [], []
+            for i, ln in enumerate(p["lines"]):
+                cmd += ["-i", audio_path(task_dir, p["no"], i)]
+                ms = int(round((ln["start"] - p["start"] + PANEL_HEAD) * 1000))
+                parts.append("[%d:a]adelay=%d:all=1[a%d]" % (i + 1, ms, i))
+                tags.append("[a%d]" % i)
+            vf += ";" + ";".join(parts) + ";" + "".join(tags) + (
+                "amix=inputs=%d:normalize=0:duration=longest,"
+                "apad,atrim=0:%.3f[a]" % (len(tags), p["dur"]))
+        cmd += ["-filter_complex", vf, "-map", "[v]"]
+        if voiced:
+            cmd += ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
+        cmd += ["-t", "%.3f" % p["dur"], "-r", str(FPS),
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", seg]
+        run(cmd)
         print("seg %s  %.2fs" % (p["no"], p["dur"]))
     lst = os.path.join(vdir, "concat.txt")
     with open(lst, "w", encoding="utf-8") as f:
         for s in segs:
             f.write("file '%s'\n" % os.path.basename(s))
-    joined = os.path.join(vdir, "joined.mp4")
+    joined = os.path.join(vdir, "joinedv.mp4" if voiced else "joined.mp4")
     run([FFMPEG, "-y", "-f", "concat", "-safe", "0", "-i", lst,
          "-c", "copy", joined])
-    out = os.path.join(vdir, "silent.mp4")
+    out = os.path.join(vdir, "voiced.mp4" if voiced else "silent.mp4")
     ass = os.path.join(vdir, "subs.ass").replace("\\", "/").replace(":", "\\:")
-    run([FFMPEG, "-y", "-i", joined, "-vf", "ass='%s'" % ass,
-         "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", out])
+    cmd = [FFMPEG, "-y", "-i", joined, "-vf", "ass='%s'" % ass,
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]
+    if voiced:
+        cmd += ["-c:a", "copy"]
+    cmd.append(out)
+    run(cmd)
     print("DONE %s (%.1fs)" % (out, plan["total"]))
     return out
 
@@ -170,7 +221,12 @@ if __name__ == "__main__":
     cmd, tdir = sys.argv[1], os.path.abspath(sys.argv[2])
     if cmd == "plan":
         make_plan(tdir)
+    elif cmd == "tts":
+        do_tts(tdir)
     elif cmd == "build":
+        build(tdir)
+    elif cmd == "voice":
+        do_tts(tdir)
         build(tdir)
     elif cmd == "all":
         make_plan(tdir)
