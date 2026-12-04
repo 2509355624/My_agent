@@ -3642,7 +3642,7 @@ class ReviseChannelListTest(unittest.TestCase):
         """加了清单别把 `.format` 的花括号写坏（模板里 JSON 示例是转义过的）。"""
         out = direct_gen._REVISE_TEMPLATE.format(
             escape="", search="", anchor_note="n", last_skill="jank",
-            last_prompt="p", recent="", lang="l", src_note="",
+            last_prompt="p", recent="", lang="l",
             text="silver 生成")
         self.assertIn("silver", out)
 

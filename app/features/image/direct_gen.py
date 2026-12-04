@@ -2451,7 +2451,6 @@ _REVISE_TEMPLATE = (
     "你是生图提示词修正器。用户引用一张图并提出要求（也可能只是让你看看、"
     "或问你点别的）。只输出 JSON 本体，格式：{{\"skill\": \"渠道id\", \"prompt\": "
     "\"修正后的完整英文提示词\", \"source_image\": 1}}（用不上的参数一律省略）\n"
-    "{src_note}"
     # ── 漫画（2026-10-16）──────────────────────────────────────────
     # 改图管道原先**根本没有** `generate_comic` 这条路，模型物理上吐不出漫画：
     # 带引用图 +「silver 10张 漫画」→ 落成 silver-hd **单图**（19:44 私聊
@@ -3806,19 +3805,10 @@ def _revise(text, data_urls, history, channel=None, at_me=False, doc=None,
     #      重启不丢）+ 会话最近一次生图（当**事实**写进模板 `{recent}`），
     #      判「重跑还是改」的活交回模型。代价 = 多 1 次 LLM（+1~2 秒）。
     last = _last_job(session_key)
-    src = qq_api.current_image_source()
     anchor_prompt, anchor_skill, _anchor_seed = _ledger_hit(quoted + " " + text)
     own = bool(anchor_prompt)        # 引用的**是不是自家图**（账本命中）
-    # 图是机器人上一张出的（2026-12-04）：那张的词就是最可信的底稿，比
-    # 「本会话最近一次生图」这条旁证更硬——它就是这一张。
-    if not own and src == "bot" and last:
-        anchor_prompt = last.get("prompt") or ""
-        anchor_skill = last.get("skill") or ""
-        own = bool(anchor_prompt)
     if own:
-        anchor_note = ("是这张图当时的真实提示词（就是你自己上一张出的），最可信"
-                       if src == "bot" else
-                       "是这张图当时的真实提示词（账本可查），最可信")
+        anchor_note = "是这张图当时的真实提示词（账本可查），最可信"
         # 2026-12-01：把「这张当时用的渠道」也当事实说出来，不设闸门。
         # 用户原话：「不要用代码硬闸门，得跟 AI 说一下用户之前用过什么渠道」。
         if anchor_skill:
@@ -3835,14 +3825,6 @@ def _revise(text, data_urls, history, channel=None, at_me=False, doc=None,
             "本会话最近一次生图（**可能**就是引用的这张，也可能无关，自己判）：\n"
             "渠道 %s\n提示词：%s\n" % (last["skill"], last["prompt"])
             if last else "")
-    if src == "user_slot":
-        src_note = ("这张图是对方**上一条消息里发来的**——这一轮他没重新发、也没引用"
-                    "它，说的就是这一张。\n")
-    elif src == "bot":
-        src_note = ("这张图**就是你上一次出的那张**——对方没重新发、也没引用，"
-                    "他说的就是这张。\n")
-    else:
-        src_note = ""
     # sty 族点名提示（2026-12-04）：引用图 +「换成焦糖」这种也走改图管道，
     # 不接这一句，模型同样翻不到 sty id、只会沿用原渠道。
     # 拼进 `anchor_note` 而不是新开 format 槽：`.format` 的参数字面在测试里
@@ -3850,7 +3832,6 @@ def _revise(text, data_urls, history, channel=None, at_me=False, doc=None,
     anchor_note += _style_channel_hint(text)
     ask = _REVISE_TEMPLATE.format(
         search=(_SEARCH_HEADER.format(doc=doc) if doc else ""),
-        src_note=src_note,
         anchor_note=anchor_note,
         last_skill=anchor_skill,
         last_prompt=anchor_prompt,
@@ -4232,11 +4213,6 @@ def decide(own_text, history, voluntary, data_urls=None, at_me=True,
         # 抢先反推入队（2026-12-02 拆闸）。
         reply = _revise(text, data_urls, history, channel=None, at_me=at_me,
                         doc=doc, provider=provider, model=model, strict=strict)
-        # 这张图是「补上来的」（对方上一条消息里的 / 机器人上一张出的）时，
-        # 模型判这轮不是改图就交回上层正常回话——对方说的本来就可能是别的
-        # 事，不该被悄悄吞掉（2026-12-04）。
-        if reply is None and qq_api.current_image_source():
-            return None
         return reply if reply is not None else ""
 
     # ── 成品提示词轮（带 NAI 权号 `::`）：过一次 AI，权号语法一个字不许动 ──

@@ -117,7 +117,7 @@ _turn_seq = itertools.count(1)
 
 def bind_context(session_key, target, target_id, quoted_images=None,
                  own_images=None, user_text=None, quoted_text=None,
-                 message_id=None, sender_uin=None, image_source=None):
+                 message_id=None, sender_uin=None):
     """绑定当前线程正在处理的 QQ 会话。target 取 "private" / "group"。
 
     quoted_images 是**本轮**消息引用（reply）到的图片直链，按被引消息里出现
@@ -137,10 +137,9 @@ def bind_context(session_key, target, target_id, quoted_images=None,
     2026-10-06 已拆，口径改写在提示词里交给模型判。
     不传 = 这一轮没有可判的原话（网页端）。
 
-    image_source（2026-12-04）：本轮那张图是哪来的——``"user_slot"`` = 对方上一条
-    消息里的图、``"bot"`` = 机器人自己上一张出的图、空串 = 本轮真收到/引用的图。
-    改图模板靠它区分「这是对方刚发的新图」还是「接着上一张说」，两种说法对模型
-    的判断完全不同。
+    image_source（2026-12-04）曾记「这张图是补上来的（上一条 / 上一张出的）」，
+    跟着「补最近一张图」整套一起下线了：现在只有本轮真收到或真引用的图，
+    不再需要这个来历字段。
 
     message_id / sender_uin（2026-10-30）：**点单那条消息本身**的 id 和点单人
     的 QQ 号。生图要几分钟，出图时早就不在「收消息」那一刻的上下文里了，所以
@@ -154,7 +153,6 @@ def bind_context(session_key, target, target_id, quoted_images=None,
     _local.quoted_text = str(quoted_text or "")
     _local.message_id = str(message_id or "")
     _local.sender_uin = sender_uin
-    _local.image_source = str(image_source or "")
     _local.turn_id = next(_turn_seq)
     if user_text is not None:
         _local.user_text = str(user_text)
@@ -164,7 +162,7 @@ def clear_context():
     """摘掉绑定。worker 线程是复用的，不清理会把上一个会话带进下一轮。"""
     for attr in ("session_key", "target", "target_id", "quoted_images",
                  "own_images", "turn_id", "user_text", "quoted_text",
-                 "message_id", "sender_uin", "image_source"):
+                 "message_id", "sender_uin"):
         if hasattr(_local, attr):
             delattr(_local, attr)
 
@@ -237,16 +235,6 @@ def current_turn_text():
       这恰恰是「没明说要图生图」，调用方要按没说要处理。
     """
     return getattr(_local, "user_text", None)
-
-
-def current_image_source():
-    """本轮那张图是哪来的：`"user_slot"` / `"bot"` / `""`（本轮真收到或引用的）。
-
-    补图（见 qq_bot._run_turn 的「上一条」段）时写进来。改图模板用它分清
-    「对方刚发的新图」和「接着上一张说」——后者可以直接拿上一张的提示词当
-    底稿，而前者只能看图说话。
-    """
-    return getattr(_local, "image_source", "") or ""
 
 
 # ─── 底层调用 ────────────────────────────────────────

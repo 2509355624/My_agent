@@ -1,21 +1,23 @@
 # -*- coding: utf-8 -*-
-r"""「上一张图」改从聊天记录取（2026-12-04 用户拍板）。
+r"""QQ 聊天记录取图：只认 http(s) 直链（2026-12-04）。
 
 现场：借用槽位里存的是 %TEMP%\wb_qq_img 下的裸盘路径，被当成图片地址喂给
 requests，群回执成了 `图片下载失败：No connection adapters were found for
 'C:\Users\…'`。用户原话：「不需要从我们本机里面拿这个图片，我们拿 QQ 那边
 真实的那张图片就行了，从聊天记录那边拿」。
 
-所以这里钉两件事：
-1. `last_image_message` 翻历史只认 http(s) 直链（腾讯 CDN），本机路径一律不认；
-2. `note_bot_image` 的槽位只剩元信息，不留 path / data_url。
+这里钉的是 `last_image_message` 的取链口径：翻历史只认 http(s) 直链
+（腾讯 CDN），本机路径一律不认、查不到返回空三元组。
+
+⚠️ 同一天晚些时候，「补最近一张图给 AI」整套已下线（`recent.py` 槽位已删）：
+现在只有本轮的图 / 引用的图会进 AI 视野。这个函数留着当只读排查工具，
+**不要在取图链路里再调它去补图**。
 """
 
 import unittest
 from unittest import mock
 
 from app.features.qq import api as qq_api
-from app.features.qq import recent
 
 
 def _msg(mid, uid, url, ts=0):
@@ -72,18 +74,6 @@ class LastImageMessageTest(unittest.TestCase):
                                side_effect=RuntimeError("boom")), \
              mock.patch.object(qq_api, "self_uin", return_value="200"):
             self.assertEqual(qq_api.last_image_message("group", 1), ("", "", 0))
-
-
-class BotSlotTest(unittest.TestCase):
-    def test_slot_keeps_metadata_only(self):
-        recent.note_bot_image("group_1", prompt="1girl, solo",
-                              skill="qwen_image_v1", seed=42, tag="HT-1")
-        slot = recent.get_bot_image("group_1")
-        self.assertNotIn("path", slot)
-        self.assertNotIn("data_url", slot)
-        self.assertEqual(slot["prompt"], "1girl, solo")
-        self.assertEqual(slot["skill"], "qwen_image_v1")
-        self.assertEqual(slot["seed"], 42)
 
 
 if __name__ == "__main__":

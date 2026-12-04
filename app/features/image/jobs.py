@@ -2865,17 +2865,9 @@ def process(job):
                            skill=job.skill or "", target=job.target,
                            target_id=job.target_id,
                            seed="" if job.seed is None else job.seed)
-            # 记「就是这一张」给下一轮用（2026-12-04）：对方随后只说「脚不对 /
-            # 六根手指」时，模型要看得见这张图，也要知道它当初的 prompt / seed。
-            # 只记真发出去的第一张——被审核拦下的不算。
-            try:
-                from app.features.qq import recent as qq_recent
-                qq_recent.note_bot_image(
-                    "%s_%s" % (job.target, job.target_id),
-                    prompt=job.prompt or "", skill=job.skill or "",
-                    seed=job.seed, tag=job.tag)
-            except Exception:                       # noqa: BLE001
-                log.warning("记上一张图失败，下一轮将没有可指的图", exc_info=True)
+            # 「记就是这一张给下一轮」已于 2026-12-04 晚跟补图机制一起下线：
+            # 上一张的 prompt / skill / seed 由 `_last_job` + 生图账本提供，
+            # 不再另存一份会话槽（那份槽正是「画胡桃跑成图生图」的入口）。
             if blocked and batch:
                 # 部分被拦：这批里发出去了几张、几张没过，一句话说完。
                 _notify_batch_blocked(job.target, job.target_id,

@@ -60,7 +60,6 @@ from app.features.qq import play_bot, solo_bot, trigger
 from app.features.image import direct_gen
 from app.features.comic import moss_bot
 from app.features.qq import api as qq_api
-from app.features.qq import recent as qq_recent
 from app.features.qq.message_parse import (
     _cq_arg, _file_name, _is_image_file, _file_ref,
     _resolve_file_ref, _parse_segments, _extract_quotes,
@@ -457,18 +456,6 @@ def _is_bare_image(text):
     s = _SIGNATURE_RE.sub("", s)
     s = s.replace("[图片]", "")
     return not s.strip(" ：:\n\t\r")
-
-
-def _ago(ts):
-    """给「上次那张图」配一个「多久以前」，让模型自己判还相不相关。"""
-    d = max(0.0, time.time() - (ts or 0))
-    if d < 90:
-        return "刚刚"
-    if d < 3600:
-        return "%d 分钟前" % int(d // 60)
-    if d < 86400:
-        return "%d 小时前" % int(d // 3600)
-    return "%d 天前" % int(d // 86400)
 
 
 # _should_reply 拒绝的原因之一，单独提出来是因为 _dispatch 要按它分流：
@@ -1379,6 +1366,9 @@ class SessionRunner:
             # 「把最近一张图捞出来给接话轮看」已于 2026-10-05 按用户要求整个
             # 移除：识图只认本轮明确给的图（消息本体 + 引用块），绝不翻最近
             # 消息的图——翻出来的图和当前话题对不上，反推/生图全跑偏。
+            # 2026-12-04 晚同一条规矩扩到**全部轮次**：那次只撤了接话轮，
+            # 正轮又被加回来一遍（12-04 上午），结果「画一个胡桃」照样被当成
+            # 改上一张图。别再往回加。
 
         text = _merge_batch(batch, prefix=(self.target == "group"))
         # 图片段单独收集：只发图不打字是合法用法（"帮我看下这个"），
@@ -1440,17 +1430,11 @@ class SessionRunner:
         if quote_blocks:
             text = "\n\n".join(quote_blocks + ([text] if text else []))
 
-        # 私聊留下「上一条消息里的图」（2026-12-04 用户拍板）：对方常常先发图、
-        # 下一句才说要改哪儿。群聊不记——群友一般自己引用。记在纯图早退之前，
-        # 因为「先发图、后说改哪儿」的那张图正是纯图那一轮。
-        if self.target == "private" and own_images:
-            try:
-                qq_recent.note_user_image(self.session_key, own_images[-1])
-            except Exception:                       # noqa: BLE001
-                log.exception("记上一条图失败 %s", self.session_key)
-
         # 纯图消息一个字都不回（2026-12-04 用户拍板，私聊群聊同一口径）：没给
-        # 需求就动手不合规范。图留在槽里，下一句带文字时自动接上。
+        # 需求就动手不合规范。
+        # 2026-12-04 晚**再回退**：配套的「图先留在槽里、下一句自动接上」整套
+        # 下线（见下方取图段注释）——发了图又没引用，这一轮就是什么都不做，
+        # 对方要改图得引用那张图。
         if not quoted_text.strip() and _is_bare_image(own_text):
             return
 
@@ -1464,50 +1448,11 @@ class SessionRunner:
         if not text and not data_urls:
             return
 
-        # 本轮一张图都没有 → 替对方把「上一条」找出来（2026-12-04 用户拍板）。
-        # 私聊先看对方上一条带图消息，再看机器人自己上一张出的图；群聊只看
-        # 机器人自己的（群友一般自己引用）。找到就当成这一轮的参考图：视觉上
-        # 看得到，图生图也垫得了它。`image_source` 一路带到 bind_context，让
-        # 改图模板知道这张图的来历。
-        image_source = ""
-        slot_note = ""
-        if not data_urls and not borrowed:
-            if self.target == "private":
-                _u = qq_recent.get_user_image(self.session_key)
-                if _u:
-                    _got, _ = self._prepare_images([_u["url"]])
-                    if _got:
-                        data_urls = _got
-                        image_urls = [_u["url"]]
-                        image_owners = [""]
-                        own_images = list(image_urls)
-                        image_source = "user_slot"
-                        slot_note = ("对方上一条消息发来的这张图（%s）"
-                                     % _ago(_u.get("ts")))
-            if not image_source:
-                _b = qq_recent.get_bot_image(self.session_key)
-                if _b:
-                    # 2026-12-04 用户拍板：**不从本机磁盘拿图**，从 QQ 聊天记录
-                    # 取自己刚发那张的直链（`last_image_message` 实测给的是
-                    # multimedia.nt.qq.com.cn/download?…）。本地副本那条路既多
-                    # 读一次盘，又会把 C:\Users\…\AppData\… 带进垫图链路，
-                    # 12-04 的 `No connection adapters were found` 就是它。
-                    _url, _mid, _ = qq_api.last_image_message(
-                        self.target, self.target_id, from_self=True)
-                    if _url:
-                        _got, _ = self._prepare_images([_url])
-                        if _got:
-                            data_urls = _got
-                            image_urls = [_url]
-                            image_owners = [""]
-                            own_images = list(image_urls)
-                            image_source = "bot"
-                            slot_note = ("你上一次出的那张图（%s，渠道 %s，seed %s）"
-                                         % (_ago(_b.get("ts")),
-                                            _b.get("skill") or "默认",
-                                            _b.get("seed") if _b.get("seed") is not None
-                                            else "随机"))
-
+        # 「本轮没图就去槽里捞上一张」已于 2026-12-04 晚整套下线（今天第二次
+        # 撤同一件事，上一次是 2026-10-05，见上面 voluntary 那段的老注释）：
+        # 捞出来的图会被模型当成「他说的就是这张」，明明是「画一个胡桃」也会
+        # 走成图生图。现在的口径只有一句——**本轮真收到或真引用的图才给 AI**，
+        # 别的来源一概不传，模型看不到也就垫不了。
 
         # 借用的会话线由被借的 agent **整轮接管**：跑它的身份、它的工具
         # 白名单、它的上下文预算；历史也落它自己的 sessions 目录（切回
@@ -1549,12 +1494,6 @@ class SessionRunner:
             extra_context = recent.format_recent(
                 QQ_AGENT_ID, self.target_id,
                 QQ_CONTEXT_MESSAGES, QQ_CONTEXT_MAX_CHARS)
-        # 补上来的那张图要说清来历（2026-12-04）：模型看得见图，但不知道是
-        # 「对方上一条消息里的」还是「自己上一张出的」，两种判断完全不同。
-        if slot_note:
-            _line = "【本轮这张图】" + slot_note
-            extra_context = (extra_context + "\n\n" + _line
-                             if extra_context else _line)
         # 长期记忆 / 表情包清单原先注入在这里，2026-09-29 搬到了系统头
         # （见 _stable_blocks）——内容一字不变，但从「每轮必 miss 的尾巴」
         # 挪进了前缀缓存，等于从每轮全价重付变成只付一次。别再挪回来。
@@ -1614,8 +1553,7 @@ class SessionRunner:
                             # 点单那条消息的 id 与点单人的号（2026-10-30）：
                             # 出图后要「引用他这句 + @ 他一下」，见 qq_api.send_image。
                             message_id=batch[0].get("reply_to") or "",
-                            sender_uin=batch[0].get("sender_uin"),
-                            image_source=image_source)
+                            sender_uin=batch[0].get("sender_uin"))
         # moss 小漫画的「回头续集」确认（2026-10-31）：私聊里从中间某页重开
         # 会把后面几页踢出主线，所以先弹一句问。**排在生图确认闸前面**——
         # 两个 pending 可能同时挂着，截断比白画一张严重得多，先让它吃。

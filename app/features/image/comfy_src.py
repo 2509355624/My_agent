@@ -111,8 +111,8 @@ def resolve(spec):
             single, many = "他自己刚发的那张图", "他自己发的第 %d 张图"
         if not imgs:
             raise RuntimeError(
-                "没看到能垫的图，垫不了图。让对方**把图发出来**（或者引用一条"
-                "带图的消息）再 @ 你一次，把想要的效果说清楚。")
+                "没看到能垫的图，垫不了图。让对方**引用那张图**（群里也可以把图"
+                "重新发一遍）再 @ 你一次，把想要的效果说清楚。")
         idx = _pick(spec, len(imgs))
         note = single if len(imgs) == 1 else many % (idx + 1)
         return fetch_image(imgs[idx]), note
