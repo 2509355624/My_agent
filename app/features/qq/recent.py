@@ -5,14 +5,18 @@ QQ 里对方几乎不引用图：要么先把图发上来、下一句才说要�
 
 - `user`：私聊里对方最近一条**带图消息**的图（原始直链）。群聊不记——群友一般
   自己引用（用户口径：这一条只对私聊做）。
-- `bot`：本会话最近一次**真发出去**的出图（本地副本 + 那次的 prompt / skill /
-  seed），用来接「指出画面哪里错」的那一轮。
+- `bot`：本会话最近一次**真发出去**的出图（那次的 prompt / skill / seed /
+  tag），用来接「指出画面哪里错」的那一轮。**不存图的本地副本**——图从
+  聊天记录里按会话现取（`qq_api.last_image_message`），拿到的是腾讯 CDN
+  直链。2026-12-04 用户拍板：「不需要从我们本机里面拿这个图片，我们拿 QQ
+  那边真实的那张图片就行了」；本地副本正是那天 InvalidSchema 的来源
+  （%TEMP% 下 wb_qq_img 目录里的裸盘路径被喂给 requests，报「No connection
+  adapters were found」）。
 
-进程内、不落盘、一槽只留一张。重启后为空，等于「没有可指代的图」，退回让用户
-发一张的老路。每条会话最多两张图的内存占用，超过 _MAX_SESSIONS 就按时间淘汰最旧的。
+进程内、不落盘、一槽只留一条记录。重启后为空，等于「没有可指代的图」，退回
+让用户发一张的老路。超过 _MAX_SESSIONS 就按时间淘汰最旧的。
 """
 
-import os
 import threading
 import time
 
@@ -47,33 +51,20 @@ def get_user_image(session_key):
         return dict(slot) if slot else None
 
 
-def note_bot_image(session_key, filename, prompt="", skill="", seed=None,
-                   tag=""):
-    """记下刚发出去的那张图。filename 是 ComfyUI 输出的相对路径。
+def note_bot_image(session_key, prompt="", skill="", seed=None, tag=""):
+    """记下刚发出去的那张图的**元信息**（不碰磁盘、不留副本）。
 
-    图在这里就压缩成 data URL 存着：下一轮「脚不对」要模型真的看见它，而
-    output 目录里的原图动辄十几 MB，每轮现读现压不值得。
+    图本身下一轮现从聊天记录取（`qq_api.last_image_message`）。
+    2026-12-04 之前这里会 `image_out.prepare_for_send` + `to_data_url`，
+    把 %TEMP% 下 wb_qq_img 目录里的本地路径记进槽，结果被当成「图片地址」喂给
+    requests（No connection adapters were found）。
     """
-    if not session_key or not filename:
+    if not session_key:
         return
-    path, data_url = "", ""
-    try:
-        from app.features.image import out as image_out
-        path = image_out.prepare_for_send(filename)
-    except Exception:                              # noqa: BLE001
-        path = ""
-    try:
-        if path and os.path.isfile(path):
-            from app.integrations.vision import to_data_url
-            with open(path, "rb") as f:
-                data_url = to_data_url(f.read())
-    except Exception:                              # noqa: BLE001
-        data_url = ""
     with _lock:
         _slots["bot"][session_key] = {
-            "path": path, "data_url": data_url, "prompt": prompt or "",
-            "skill": skill or "", "seed": seed, "tag": tag or "",
-            "ts": time.time(),
+            "prompt": prompt or "", "skill": skill or "", "seed": seed,
+            "tag": tag or "", "ts": time.time(),
         }
         _trim("bot")
 
@@ -88,3 +79,5 @@ def forget(session_key):
     with _lock:
         _slots["user"].pop(session_key, None)
         _slots["bot"].pop(session_key, None)
+
+

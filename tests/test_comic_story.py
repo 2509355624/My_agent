@@ -361,6 +361,8 @@ class LandscapeSnapshotTest(unittest.TestCase):
              mock.patch.object(gc.gi, "_qq_gate", return_value=None), \
              mock.patch("app.features.qq.api.current_context",
                         return_value=("private", "123")), \
+             mock.patch("app.features.qq.api.current_turn_text",
+                        return_value="画个漫画：少女在河边散步"), \
              mock.patch.object(comic_story, "write_story",
                                return_value=("fixed_tag", ["d1", "d2"])), \
              mock.patch.object(comic_story, "start") as m_start, \
@@ -381,6 +383,8 @@ class LandscapeSnapshotTest(unittest.TestCase):
              mock.patch.object(gc.gi, "_qq_gate", return_value=None), \
              mock.patch("app.features.qq.api.current_context",
                         return_value=("private", "123")), \
+             mock.patch("app.features.qq.api.current_turn_text",
+                        return_value="画个漫画：少女在河边散步"), \
              mock.patch.object(comic_story, "write_story",
                                return_value=("fixed_tag", ["d1"])), \
              mock.patch.object(comic_story, "start") as m_start, \
@@ -403,18 +407,31 @@ class GroupComicBlockTest(unittest.TestCase):
     私聊不受影响（silver 默认 10 / anima 默认 3 照旧）。
     """
 
-    def _run(self, target, style):
+    def _run(self, target, style, text="画个漫画：少女在河边散步"):
         from app.tools.normal import generate_comic as gc
 
         with mock.patch.object(gc.gi, "_qq_gate", return_value=None), \
              mock.patch("app.features.qq.api.current_context",
                         return_value=(target, "123")), \
+             mock.patch("app.features.qq.api.current_turn_text",
+                        return_value=text), \
              mock.patch.object(comic_story, "write_story",
                                return_value=("fixed_tag", ["d1", "d2"])) as m_write, \
              mock.patch.object(comic_story, "start") as m_start, \
              mock.patch.object(gc.gi, "_send_receipt", return_value=True):
             out = gc._generate_comic("少女在河边散步", panels=3, style=style)
         return out, m_write, m_start
+
+    def test_turn_without_the_word_comic_draws_nothing(self):
+        """2026-12-04 用户拍板：原话没点漫画就一张都不画。
+
+        原话「如果用户没有指明 silver 漫画或者是 anima 多图，那么就不要给它调用
+        漫画渠道，写死限定死」。模型自己觉得「这像漫画」不算。
+        """
+        out, m_write, m_start = self._run("private", "silver", text="少女在河边散步")
+        self.assertIn("一张都没画", out)
+        m_write.assert_not_called()
+        m_start.assert_not_called()
 
     def test_group_downgrades_the_silver_comic_to_one_panel(self):
         """2026-10-30 用户拍板：群聊**不再拒绝**，就地降成一格。

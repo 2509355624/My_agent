@@ -2907,18 +2907,42 @@ loadPromptSuffix();
 // ── 水印编辑器（2026-11-21）──
 // 一套 marks 套到所有已加气泡的格；位置用 0~1 相对坐标，换不同尺寸图也不跑偏。
 let WM_MARKS = [];       // [{text, x, y}] —— x/y 相对比例
-let WM_PANELS = [];      // 本任务里有成品图的格 [{no, url}]
-let WM_CUR = null;       // 当前预览的格
-let _panels = [];        // 最近一次 status 的全量面板（水印取成品图用）
+let WM_PREVIEWS = [];    // 能当预览画的图：[{key,no,url,rev,src}]
+let WM_CUR = null;       // 当前预览的那张
+let WM_SOURCE = 'final'; // 目标批次：final 成品（带气泡）/ raw 底图
+let WM_OPACITY = 0.55;   // 水印透明度（0~1）
+let WM_SIZE = 0.045;     // 字号占图宽的比例
+let WM_TEXT = '';        // 统一水印文字：点一下就用这段字，不用每个点都重打
+let _panels = [];        // 最近一次 status 的全量面板（水印取图用）
+
+// 某一批里「有图」的格：成品要求 state=done 且有 final_url，底图只要有场景图
+function wmAvail(src) {
+  return _panels.filter(p => src === 'raw' ? !!p.scene_url
+                                         : (p.state === 'done' && !!p.final_url));
+}
 
 function openWatermark() {
-  WM_PANELS = _panels.filter(p => p.state === 'done' && p.final_url)
-    .map(p => ({no: p.no, url: p.final_url, rev: p.rev}));
-  if (!WM_PANELS.length) { toast('还没有加了气泡的成品图——先加气泡', true); return; }
-  WM_CUR = WM_PANELS[0];
+  const finals = wmAvail('final'), raws = wmAvail('raw');
+  WM_PREVIEWS = finals.map(p => ({key: 'final:' + p.no, no: p.no,
+                                  url: p.final_url, rev: p.rev, src: 'final'}))
+    .concat(raws.map(p => ({key: 'raw:' + p.no, no: p.no,
+                            url: p.scene_url, rev: p.rev, src: 'raw'})));
+  if (!WM_PREVIEWS.length) {
+    toast('这个任务还没有图——先出底图，或先给格子加气泡', true); return;
+  }
+  WM_CUR = WM_PREVIEWS[0];
   const sel = document.getElementById('wmPick');
-  sel.innerHTML = WM_PANELS.map(p =>
-    '<option value="' + p.no + '">第 ' + p.no + ' 格（成品）</option>').join('');
+  sel.innerHTML = WM_PREVIEWS.map(v =>
+    '<option value="' + v.key + '">第 ' + v.no + ' 格 · '
+    + (v.src === 'final' ? '成品（带气泡）' : '底图') + '</option>').join('');
+  sel.value = WM_CUR.key;
+  // 默认给成品图加水印（有成品才谈得上"最后一步"）；没成品就落回底图
+  WM_SOURCE = finals.length ? 'final' : 'raw';
+  document.getElementById('wmSrc').value = WM_SOURCE;
+  document.getElementById('wmOpacity').value = String(Math.round(WM_OPACITY * 100));
+  document.getElementById('wmSize').value = String(Math.round(WM_SIZE * 100));
+  document.getElementById('wmText').value = WM_TEXT;
+  wmRenderPages();
   wmRenderCanvas();
   wmRenderList();
   document.getElementById('wmMsg').textContent = '';
@@ -2926,7 +2950,52 @@ function openWatermark() {
 }
 function wmClose() { document.getElementById('wmDlg').close(); }
 function wmSwitch() {
-  WM_CUR = WM_PANELS.find(p => p.no === document.getElementById('wmPick').value) || WM_PANELS[0];
+  WM_CUR = WM_PREVIEWS.find(v => v.key === document.getElementById('wmPick').value)
+           || WM_PREVIEWS[0];
+  wmRenderCanvas();
+}
+function wmSrcSwitch() {
+  WM_SOURCE = document.getElementById('wmSrc').value === 'raw' ? 'raw' : 'final';
+  wmRenderPages();
+}
+// 页码勾选清单：默认全选，切批次就重建
+// 统一文字：写一次，后面每次点击都用它；改了就把还没单独改过的位置一起换掉
+function wmTextInput() {
+  const v = document.getElementById('wmText').value;
+  const old = WM_TEXT;
+  WM_TEXT = v;
+  WM_MARKS.forEach(m => {
+    if (!(m.text || '').trim() || (m.text || '') === old) m.text = v;
+  });
+  wmRenderCanvas();
+  wmRenderList();
+}
+function wmRenderPages() {
+  const rows = wmAvail(WM_SOURCE);
+  document.getElementById('wmPageHint').textContent = rows.length
+    ? '共 ' + rows.length + ' 页' : '这一批还没有图';
+  document.getElementById('wmPages').innerHTML = rows.map(p =>
+    '<label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;'
+    + 'margin:0 12px 8px 0;cursor:pointer"><input type="checkbox" class="wmPage" value="'
+    + p.no + '" checked>第 ' + p.no + ' 格</label>').join('');
+}
+function wmSelPages() {
+  // 原样回传任务里的格号字符串（"01"），后端也能吃数字，但这样最不容易错位
+  return Array.from(document.querySelectorAll('#wmPages input.wmPage:checked'))
+    .map(x => x.value);
+}
+function wmAll(on) {
+  document.querySelectorAll('#wmPages input.wmPage')
+    .forEach(x => { x.checked = !!on; });
+}
+// 透明度/字号滑块：改的是全局参数，所有水印一起变
+function wmStyle() {
+  WM_OPACITY = Math.max(0.05, Math.min(1,
+    (+document.getElementById('wmOpacity').value || 55) / 100));
+  WM_SIZE = Math.max(0.02, Math.min(0.10,
+    (+document.getElementById('wmSize').value || 4.5) / 100));
+  document.getElementById('wmOpVal').textContent = Math.round(WM_OPACITY * 100) + '%';
+  document.getElementById('wmSizeVal').textContent = (WM_SIZE * 100).toFixed(1) + '%';
   wmRenderCanvas();
 }
 function wmRenderCanvas() {
@@ -2934,27 +3003,35 @@ function wmRenderCanvas() {
   box.innerHTML = '';
   if (!WM_CUR) return;
   const img = document.createElement('img');
-  img.src = imgUrl(WM_CUR.url, String(WM_CUR.rev || '0/0').split('/')[1]);
+  // rev 是 "底图rev/成品rev" 两段：预览哪一批就取哪一段，否则会吃浏览器缓存旧图
+  img.src = imgUrl(WM_CUR.url, String(WM_CUR.rev || '0/0').split('/')[WM_CUR.src === 'raw' ? 0 : 1]);
   img.style.cssText = 'width:100%;display:block';
   box.appendChild(img);
+  // 画布宽 320px，预览字号 = 320 × 比例，和服务端算的是同一个比例
+  const prevSize = Math.max(10, Math.round(320 * WM_SIZE));
   WM_MARKS.forEach((m, i) => {
     const d = document.createElement('div');
     d.textContent = m.text || '水印';
     d.title = '拖动调整位置';
     d.style.cssText = 'position:absolute;left:' + (m.x * 100) + '%;top:' + (m.y * 100)
-      + '%;transform:translate(-50%,-50%);color:#fff;-webkit-text-stroke:2px #000;'
-      + 'font-size:14px;font-weight:600;white-space:nowrap;cursor:move;padding:2px 4px';
+      + '%;transform:translate(-50%,-50%);'
+      + 'color:rgba(255,255,255,' + WM_OPACITY + ');'
+      + 'text-shadow:1px 2px 2px rgba(0,0,0,' + (WM_OPACITY * 0.55).toFixed(2) + ');'
+      + 'font-size:' + prevSize + 'px;font-weight:600;white-space:nowrap;cursor:move;padding:2px 4px';
     d.addEventListener('pointerdown', e => wmDragStart(e, i));
     box.appendChild(d);
   });
   box.onclick = e => {
     if (e.target !== img) return;                  // 点在已有水印上不算新增
     const r = box.getBoundingClientRect();
-    WM_MARKS.push({text: '', x: (e.clientX - r.left) / r.width,
+    // 用右上角那段「统一文字」：写一次就能连着点好几下
+    WM_MARKS.push({text: WM_TEXT, x: (e.clientX - r.left) / r.width,
                    y: (e.clientY - r.top) / r.height});
     wmRenderCanvas(); wmRenderList();
-    const ins = document.querySelectorAll('#wmList input.wmText');
-    if (ins.length) ins[ins.length - 1].focus();
+    if (!WM_TEXT) {                                // 还没写统一文字才需要去列表里补
+      const ins = document.querySelectorAll('#wmList input.wmText');
+      if (ins.length) ins[ins.length - 1].focus();
+    }
   };
 }
 function wmDragStart(e, i) {
@@ -2993,15 +3070,30 @@ function wmClear() { WM_MARKS = []; wmRenderCanvas(); wmRenderList(); }
 async function wmSubmit() {
   const marks = WM_MARKS.filter(m => (m.text || '').trim());
   if (!marks.length) { toast('至少填一个水印文字', true); return; }
+  const pages = wmSelPages();
+  if (!pages.length) { toast('至少勾一页要加水印的图', true); return; }
   const name = (marks[0].text || 'wm').replace(/[：:\s/\\]/g, '').slice(0, 24);
   const btn = document.getElementById('wmSave');
   btn.disabled = true;
-  document.getElementById('wmMsg').textContent = '正在生成…';
+  document.getElementById('wmMsg').textContent = '正在加水印…';
   try {
-    const d = await api('/api/comic/watermark', {task: TASK, marks, name});
-    document.getElementById('wmMsg').textContent = '';
-    toast('已生成 ' + d.count + ' 张水印图 → watermark/');
-    wmClose();
+    const d = await api('/api/comic/watermark', {
+      task: TASK, marks, name, pages,
+      source: WM_SOURCE, opacity: WM_OPACITY, size: WM_SIZE});
+    // 不关窗：把刚生成的水印图链接列出来，点一下就能在浏览器里看
+    const links = (d.urls || []).map(u =>
+      '<a href="' + u.url + '" target="_blank" '
+      + 'style="color:var(--info);margin-right:10px">第 ' + u.no + ' 格 ↗</a>').join('');
+    document.getElementById('wmMsg').innerHTML =
+      '<span style="color:var(--text)">已加水印 ' + d.count + ' 张（'
+      + (d.source === 'raw' ? '底图' : '成品图') + '）→ watermark/</span>'
+      + (d.skipped && d.skipped.length
+         ? ' <span style="color:var(--text-dim)">· 跳过 ' + d.skipped.length + ' 格</span>' : '')
+      + '<div style="margin-top:8px">' + links + '</div>'
+      + (d.mirror_dir
+         ? '<div style="margin-top:6px;color:var(--text-dim);font-size:12px">已同步到作品目录：'
+           + d.mirror_dir + '</div>' : '');
+    toast('已加水印 ' + d.count + ' 张，点击预览');
   } catch (e) {
     document.getElementById('wmMsg').textContent = '';
     toast('水印失败：' + e.message, true);
@@ -3325,34 +3417,68 @@ loadProviders();
 restoreSession();
 </script>
 
-<!-- 水印编辑器（2026-11-21）：在成品图上点一下放水印，可多个、可拖动、可改文字。
-     一套水印套到所有已加气泡的格，产出到独立 watermark/ 目录，原图只读。 -->
+<!-- 加水印（2026-12-02 重做）：左边拿一张真图当预览，点几下放半透明白字；
+     右边选这一批是底图还是带气泡的成品图、勾哪几页，一键全拷上去。
+     位置用 0~1 相对坐标，套到整批图都落在同一个相对位置。原图只读。 -->
 <dialog id="wmDlg" class="hidden-by-friend"
         style="background:var(--bg-elev);color:var(--text);border:1px solid var(--border);
-               border-radius:var(--radius);padding:18px;width:900px;max-width:96vw;">
-  <h3 style="font-size:15px;font-weight:500;margin-bottom:6px">一键加水印</h3>
+               border-radius:var(--radius);padding:18px;width:980px;max-width:96vw;">
+  <h3 style="font-size:15px;font-weight:500;margin-bottom:6px">加水印</h3>
   <div style="color:var(--text-dim);font-size:12px;line-height:1.6;margin-bottom:12px">
-    在图上点一下放一个水印，填文字（如 <code style="color:var(--info)">dy：233</code>）；可放多个、拖动位置、随时修改或删除。
-    这套水印会套到本任务<b>所有已加气泡的成品图</b>，输出到独立的 <code style="color:var(--info)">watermark/</code> 目录，原图不会动。
+    左图点一下放一个水印（<code style="color:var(--info)">dy：233</code> 这种），可放多个、可拖；
+    右边选给<b>底图</b>还是<b>成品图</b>加、勾哪几页，点按钮就整批拷上去。
+    产出写到 <code style="color:var(--info)">watermark/</code> 独立目录，原图一个字节都不动。
   </div>
-  <div style="display:flex;gap:14px;align-items:flex-start">
-    <div style="flex:0 0 300px;min-width:0">
+  <div style="display:flex;gap:16px;align-items:flex-start">
+    <div style="flex:0 0 320px;min-width:0;text-align:center">
       <select id="wmPick" style="width:100%;margin-bottom:8px" onchange="wmSwitch()"></select>
-      <div id="wmCanvas" style="position:relative;width:300px;border:1px solid var(--border);
+      <div id="wmCanvas" style="position:relative;width:320px;margin:0 auto;border:1px solid var(--border);
                                 background:var(--bg);cursor:crosshair;user-select:none;overflow:hidden"></div>
-      <div style="font-size:11px;color:var(--text-dim);margin-top:6px">点图放水印 · 拖动圆点移位置</div>
+      <div style="font-size:11px;color:var(--text-dim);margin:6px 0 10px">点图放水印 · 拖动调整位置</div>
+      <div style="display:grid;grid-template-columns:52px 1fr 40px;gap:6px;align-items:center;text-align:left">
+        <span style="font-size:12px;color:var(--text-dim)">透明度</span>
+        <input type="range" id="wmOpacity" min="5" max="100" step="5" value="55"
+               oninput="wmStyle()" style="width:100%">
+        <span id="wmOpVal" style="font-size:11px;color:var(--text-dim)">55%</span>
+        <span style="font-size:12px;color:var(--text-dim)">字号</span>
+        <input type="range" id="wmSize" min="2" max="10" step="0.5" value="4.5"
+               oninput="wmStyle()" style="width:100%">
+        <span id="wmSizeVal" style="font-size:11px;color:var(--text-dim)">4.5%</span>
+      </div>
     </div>
     <div style="flex:1;min-width:0">
+      <div class="row" style="gap:8px;align-items:center;margin-bottom:10px">
+        <span style="font-size:13px;font-weight:500;white-space:nowrap">统一水印文字</span>
+        <input id="wmText" placeholder="dy：233 —— 写一次，后面点几下都用它"
+               oninput="wmTextInput()" style="flex:1">
+      </div>
+      <div class="row" style="gap:10px;align-items:center;margin-bottom:10px">
+        <span style="font-size:13px;font-weight:500">给这一批加：</span>
+        <select id="wmSrc" onchange="wmSrcSwitch()" style="min-width:210px">
+          <option value="final">成品图（已加气泡）</option>
+          <option value="raw">底图（未加气泡）</option>
+        </select>
+        <span id="wmPageHint" style="font-size:11px;color:var(--text-dim)"></span>
+      </div>
+      <div style="border:1px solid var(--border);border-radius:6px;padding:10px;margin-bottom:12px">
+        <div class="row" style="gap:8px;align-items:center;margin-bottom:8px">
+          <span style="font-size:12px;color:var(--text-dim)">页码（默认全勾）</span>
+          <span style="flex:1"></span>
+          <button class="btn small" onclick="wmAll(true)">全选</button>
+          <button class="btn small" onclick="wmAll(false)">全不选</button>
+        </div>
+        <div id="wmPages" style="max-height:110px;overflow:auto"></div>
+      </div>
       <div style="font-size:13px;font-weight:500;margin-bottom:8px">水印文字 <span id="wmCount" style="color:var(--text-dim);font-weight:400"></span></div>
-      <div id="wmList" style="max-height:360px;overflow:auto"></div>
+      <div id="wmList" style="max-height:220px;overflow:auto"></div>
       <div id="wmMsg" style="font-size:12px;min-height:18px;margin:10px 0 4px;color:var(--text-dim)"></div>
     </div>
   </div>
   <div class="row" style="justify-content:flex-end;margin-top:12px">
-    <button class="btn small" onclick="wmClear()">清空</button>
+    <button class="btn small" onclick="wmClear()">清空水印</button>
     <span style="flex:1"></span>
     <button class="btn small" onclick="wmClose()">取消</button>
-    <button class="btn primary small" id="wmSave" onclick="wmSubmit()">确定加水印</button>
+    <button class="btn primary small" id="wmSave" onclick="wmSubmit()">批量加水印</button>
   </div>
 </dialog>
 

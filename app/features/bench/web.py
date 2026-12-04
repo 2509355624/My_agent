@@ -187,24 +187,83 @@ _POOL_LOCK = threading.Lock()
 def _gacha_pool():
     with _POOL_LOCK:
         if _POOL["data"] is None:
-            try:
-                with open(state_path("gacha_pool.json"), encoding="utf-8") as f:
-                    _POOL["data"] = json.load(f)
-            except Exception:
-                log.warning("抽卡池读不出来", exc_info=True)
+            # v2 = 清洗后（每角色取本体卡 + 剥服饰 + 姿势分档）；没有就退回原始池
+            for fn in ("gacha_pool_v2.json", "gacha_pool.json"):
+                try:
+                    with open(state_path(fn), encoding="utf-8") as f:
+                        _POOL["data"] = json.load(f)
+                    break
+                except Exception:
+                    log.warning("抽卡池读不出来: %s", fn, exc_info=True)
+            if _POOL["data"] is None:
                 _POOL["data"] = {}
         return _POOL["data"]
 
 
-def _zh(table, key):
-    return (table or {}).get(key) or key
+# 同义组：同一组只留一个（服饰写法优先），治「白衬衫 + 白衬衣」这种重复
+_SYN_GROUPS = (
+    ("serafuku", "sailor collar", "sailor dress", "school uniform", "sailor uniform"),
+    ("skirt", "pleated skirt", "miniskirt", "long skirt", "pencil skirt"),
+    ("shirt", "white shirt", "collared shirt", "blouse", "dress shirt"),
+    ("thighhighs", "black thighhighs", "white thighhighs", "striped thighhighs",
+     "kneehighs", "socks", "loose socks", "pantyhose", "tights"),
+    ("cat ears", "animal ears", "fake animal ears", "animal ear fluff"),
+    ("hairclip", "hair ornament", "hair ribbon", "hair bow", "hairband"),
+    ("gloves", "paw gloves", "fingerless gloves", "gauntlets"),
+    ("detached sleeves", "long sleeves", "short sleeves"),
+    ("swimsuit", "bikini", "one-piece swimsuit", "school swimsuit"),
+    ("belt", "sash", "obi"),
+    ("choker", "necklace", "collar"),
+    ("standing", "sitting", "lying", "squatting", "kneeling", "on back",
+     "on stomach", "all fours"),
+)
+_SYN_OF = {w: i for i, grp in enumerate(_SYN_GROUPS) for w in grp}
 
 
-def _draw_card(pool, nsfw_on):
-    """抽一张。nsfw_on 只切姿势池；角色两边都抽（私有场景，用户拍板）。"""
-    want = bool(nsfw_on)
-    cand = [p for p in pool["poses"] if bool(p[2]) == want] or pool["poses"]
-    pose = random.choice(cand)
+def _syn_dedupe(parts, outfit_tags):
+    cloth = {}
+    for t in outfit_tags:
+        g = _SYN_OF.get(str(t).lower())
+        if g is not None:
+            cloth[g] = t
+    seen, out = set(), []
+    for t in parts:
+        g = _SYN_OF.get(str(t).lower())
+        if g is not None:
+            if g in seen:
+                continue
+            seen.add(g)
+            if g in cloth:
+                out.append(cloth[g])
+                continue
+        out.append(t)
+    return out
+
+
+def _pose_level(p):
+    """v2 的姿势第 4 位是 0 安全 / 1 轻度 / 2 全开；老池只有 is_nsfw。"""
+    if len(p) > 3:
+        try:
+            return int(p[3])
+        except (TypeError, ValueError):
+            pass
+    return 2 if p[2] else 0
+
+
+def _level_pool(pool, level):
+    cand = [p for p in pool["poses"] if _pose_level(p) == level]
+    if cand:
+        return cand
+    # 该档没有姿势就退一步：安全档退回所有非 R18，其余退回全池
+    if level == 0:
+        return [p for p in pool["poses"] if not p[2]] or pool["poses"]
+    return pool["poses"]
+
+
+def _draw_card(pool, level):
+    """抽一张。level 只切姿势池（0 安全 / 1 轻度 / 2 全开），角色三档共用。"""
+    level = max(0, min(int(level or 0), 2))
+    pose = random.choice(_level_pool(pool, level))
 
     role = random.choice(pool["roles"])
     tags = list(role[1])
@@ -217,11 +276,13 @@ def _draw_card(pool, nsfw_on):
     shot = random.choice(pool["shots"])
     artist = random.choice(pool["artists"]) if random.random() < .2 else ""
 
+    level = _pose_level(pose)
     head = ["masterpiece", "best quality",
-            "explicit" if pose[2] else "safe", "1girl"]
+            "explicit" if level == 2 else "safe", "1girl"]
     parts = (head + tags + ([("@" + artist)] if artist else [])
              + [scene, tm] + ([weather] if weather else [])
-             + pose[1] + (outfit[1] if outfit else []) + shot[1])
+             + list(pose[1]) + (list(outfit[1]) if outfit else []) + list(shot[1]))
+    parts = _syn_dedupe(parts, list(outfit[1]) if outfit else [])
     seen, pos = set(), []
     for t in parts:
         t = str(t).replace("_", " ").strip()
@@ -236,9 +297,15 @@ def _draw_card(pool, nsfw_on):
                      + ([_zh(zh.get("weather"), weather)] if weather else []))
     desc += "。" + pose[0] + ("，穿" + outfit[0] if outfit else "") + "。"
 
-    return {"title": role[0], "nsfw": bool(pose[2]), "desc": desc,
+    return {"title": role[0], "level": level,
+            "level_name": ("安全", "轻度", "全开")[level],
+            "nsfw": level == 2, "desc": desc,
             "scene": _zh(zh.get("scene"), scene),
             "positive": ", ".join(pos), "negative": _NEG}
+
+
+def _zh(table, key):
+    return (table or {}).get(key) or key
 
 
 # ─── 路由 ────────────────────────────────────────────────
@@ -260,8 +327,9 @@ def api_check():
 def api_cards():
     """随机抽卡：一次给 n 张成品卡（默认 3）。
 
-    数据在服务端，前端只拿几条 —— 页面不用背 7.7MB。
-    `nsfw=1` 只从 R18 姿势池抽，角色照抽。
+    数据在服务端，前端只拿几条 —— 页面不用背整个池子。
+    `level=0|1|2` 切姿势档（安全 / 轻度 / 全开），角色三档共用；
+    老参数 `nsfw=1` 等价于 level=2，不传默认 level=0（安全）。
     """
     k, parsed = _check_token()
     if k is None:
@@ -270,13 +338,19 @@ def api_cards():
     if not pool.get("roles"):
         return jsonify({"ok": False,
                         "error": "抽卡池没建好，先跑 build_gacha_pool.py"}), 503
-    nsfw_on = str(request.args.get("nsfw") or "").lower() in ("1", "true", "yes")
+    raw_lv = str(request.args.get("level") or "").strip()
+    if raw_lv in ("0", "1", "2"):
+        level = int(raw_lv)
+    elif str(request.args.get("nsfw") or "").lower() in ("1", "true", "yes"):
+        level = 2          # 老参数兼容
+    else:
+        level = 0          # 默认安全
     try:
         n = max(1, min(int(request.args.get("n") or 3), 5))
     except ValueError:
         n = 3
-    return jsonify({"ok": True, "nsfw": nsfw_on,
-                    "cards": [_draw_card(pool, nsfw_on) for _ in range(n)]})
+    return jsonify({"ok": True, "level": level,
+                    "cards": [_draw_card(pool, level) for _ in range(n)]})
 
 
 @bp.route("/api/runbench/list", methods=["GET"])

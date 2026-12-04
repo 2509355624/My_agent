@@ -398,11 +398,94 @@ def get_message(message_id, timeout=10):
 
 def get_forward_msg(forward_id, timeout=10):
     """按 id 取一张「转发的聊天记录」卡片的全部节点。
-
     多数情况下 forward 段自带 content 数组，用不上这个接口；这里是兜底，
     以及万一 SnowLuma 某个版本不下发 content 时的退路。
     """
     return _call("get_forward_msg", {"id": forward_id}, timeout=timeout)
+
+
+# ─── 从聊天记录里找「上一张图」（2026-12-04）────────────────────
+# 用户原话：「我们不需要从我们本机里面拿这个图片，我们拿 QQ 那边真实的那张
+# 图片就行了，从聊天记录那边拿」。实测（当天 13:41 群 1041079621 历史）：
+# 亲手发的出图在 `get_group_msg_history` 里同样是 image 段 + 腾讯 CDN 的
+# https 直链（`multimedia.nt.qq.com.cn/download?…`），file 字段只是文件名。
+# 所以「上一张图」根本不必留本地副本——留副本既多读一次盘，又把
+# C:\Users\<用户>\AppData\… 这种本机路径带进垫图链路（12-04 那次 InvalidSchema 就是
+# 它：裸盘路径喂给 requests，报 No connection adapters）。
+# 这里只按会话翻最近 N 条，取「谁发的最后一张图」，拿到的是直链。
+
+_self_id_cache = ""
+
+
+def self_uin(timeout=5):
+    """机器人自己的 QQ 号（判「这张是不是我发的」）。拿不到返回空串。"""
+    global _self_id_cache
+    if _self_id_cache:
+        return _self_id_cache
+    try:
+        info = _call("get_login_info", timeout=timeout) or {}
+    except Exception:                              # noqa: BLE001
+        return ""
+    _self_id_cache = str(info.get("user_id") or "")
+    return _self_id_cache
+
+
+_HISTORY_ACTIONS = {
+    "group": ("get_group_msg_history", "group_id"),
+    "private": ("get_friend_msg_history", "user_id"),
+}
+_HISTORY_FALLBACK = {"private": ("get_private_msg_history", "user_id")}
+
+
+def last_image_message(target, target_id, from_self=True, count=20, timeout=15):
+    """翻最近 `count` 条聊天记录，取最后一张图，返回 (url, message_id, ts)。
+
+    `from_self=True` 只认机器人自己发的（「你上一次出的那张图」）；
+    False 只认对方发的。没有图 / 协议端不支持该接口 → ("", "", 0)，不抛。
+    count 默认 20：活跃群十来条里经常一张图都没有（实测群 1041079621 的
+    最近 10 条全在聊天，机器人那张图要到第 30 条才出现），窗口太小朋友一句
+    「脚不对」就对不上图了。
+    """
+    action, key = _HISTORY_ACTIONS.get(target, ("", ""))
+    if not action:
+        return "", "", 0
+    payload = {key: int(target_id), "count": int(count)}
+    data = None
+    try:
+        data = _call(action, payload, timeout=timeout)
+    except Exception:                              # noqa: BLE001
+        fb = _HISTORY_FALLBACK.get(target)
+        if fb:
+            try:
+                data = _call(fb[0], {fb[1]: int(target_id), "count": int(count)},
+                             timeout=timeout)
+            except Exception:                      # noqa: BLE001
+                data = None
+    if not isinstance(data, dict):
+        return "", "", 0
+    msgs = data.get("messages") or data.get("message") or []
+    if not isinstance(msgs, list):
+        return "", "", 0
+    # 两个方向都要认得出「谁是我」，所以这里恒查一次自己的 QQ 号。
+    me = self_uin()
+    found = ("", "", 0)
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        sender = str(((m.get("sender") or {}).get("user_id"))
+                     or m.get("user_id") or "")
+        if from_self and me and sender and sender != me:
+            continue
+        if (not from_self) and me and sender == me:
+            continue
+        for seg in (m.get("message") or []):
+            if not isinstance(seg, dict) or seg.get("type") != "image":
+                continue
+            url = str((seg.get("data") or {}).get("url") or "").strip()
+            if url.startswith(("http://", "https://")):
+                found = (url, str(m.get("message_id") or ""),
+                         int(m.get("time") or 0))
+    return found
 
 
 # 取名字用的两个接口超时给得很短：它们是纯锦上添花（把 group_123 显示成

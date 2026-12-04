@@ -913,16 +913,18 @@ def candidates(provider=None, model=None, require_vision=False, strict=False):
         except Exception:                # 账本挂了不能拦住聊天
             log.warning("[persona] 计费闸门读取失败，跳过付费段", exc_info=True)
         tail = customs + paid if getattr(_custom_ctx, "paid_after", False) else paid + customs
-        # 2026-12-02 用户拍板：链尾固定补一条**站主付费官方**兜底。
+        # 2026-12-04 用户拍板：**撤销 12-02 那条站主付费官方兜底**。
         #
-        # 原先「防站主掏钱」把 tail 只留成「玩家自定义 + 代充付费」，两者都空时
-        # 链里就只剩玩家点的那一家。公用中转站 401/502（今天 12:09 实况）时，
-        # 网页角色扮演直接整轮断掉，没有任何可退的地方——这就是「没法降级到
-        # 我自己付费的 DeepSeek」。
-        # 现在玩家选中转站模型时，中转站挂了会自动退到官方；中转站正常时仍然
-        # 先走中转站（省钱不变）。玩家的自定义模型 / 代充段仍排在官方前面。
-        if not any(c[0] == "deepseek" for c in tail):
-            tail = list(tail) + [("deepseek", "deepseek-flash")]
+        # 12-02 加它的理由是「中转站 401 时整轮断掉、没法降级到我自己付费的
+        # DeepSeek」。代价是：中转站一闭站，每一轮都静默落到站主的 key 上，
+        # 前端那个「接一个你自己的模型」的引导永远弹不出来。用户实测「跑图
+        # 70 张才一毛，角色扮演 10 轮就一毛」——扮演每轮带设定、记忆、长
+        # 上下文，单轮比一张图贵两个数量级，这笔钱他明确说不承担。
+        #
+        # 现在的口径：中转站坏了就**不可玩**，回 503 `relay_down`，前端弹窗
+        # 引导玩家接自己的 DeepSeek（UI 早就做好了，一键预填）。已充值玩家
+        # 的 `paid` 段保留——那是他自己的余额，不是站主的钱。
+        # ⚠️ 不要再把全局链 / 官方兜底加回来，除非用户当轮明确要求。
     else:
         tail = parse_chain(_settings()["fallback_chain"])
     chain = ([head] if head else []) + tail

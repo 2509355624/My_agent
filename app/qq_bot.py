@@ -1486,18 +1486,27 @@ class SessionRunner:
                                      % _ago(_u.get("ts")))
             if not image_source:
                 _b = qq_recent.get_bot_image(self.session_key)
-                if _b and _b.get("data_url"):
-                    data_urls = [_b["data_url"]]
-                    image_owners = [""]
-                    if _b.get("path"):
-                        image_urls = [_b["path"]]
-                        own_images = list(image_urls)
-                    image_source = "bot"
-                    slot_note = ("你上一次出的那张图（%s，渠道 %s，seed %s）"
-                                 % (_ago(_b.get("ts")),
-                                    _b.get("skill") or "默认",
-                                    _b.get("seed") if _b.get("seed") is not None
-                                    else "随机"))
+                if _b:
+                    # 2026-12-04 用户拍板：**不从本机磁盘拿图**，从 QQ 聊天记录
+                    # 取自己刚发那张的直链（`last_image_message` 实测给的是
+                    # multimedia.nt.qq.com.cn/download?…）。本地副本那条路既多
+                    # 读一次盘，又会把 C:\Users\…\AppData\… 带进垫图链路，
+                    # 12-04 的 `No connection adapters were found` 就是它。
+                    _url, _mid, _ = qq_api.last_image_message(
+                        self.target, self.target_id, from_self=True)
+                    if _url:
+                        _got, _ = self._prepare_images([_url])
+                        if _got:
+                            data_urls = _got
+                            image_urls = [_url]
+                            image_owners = [""]
+                            own_images = list(image_urls)
+                            image_source = "bot"
+                            slot_note = ("你上一次出的那张图（%s，渠道 %s，seed %s）"
+                                         % (_ago(_b.get("ts")),
+                                            _b.get("skill") or "默认",
+                                            _b.get("seed") if _b.get("seed") is not None
+                                            else "随机"))
 
 
         # 借用的会话线由被借的 agent **整轮接管**：跑它的身份、它的工具

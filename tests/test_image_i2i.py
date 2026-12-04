@@ -388,10 +388,14 @@ class I2IWorkflowShapeTest(unittest.TestCase):
         return wf
 
     def test_the_whitelist_is_redraw_plus_lllite_plus_qwen(self):
-        """白名单 = 12 个重绘档 + 6 个锁构图档 + qwen 三个编辑/修复档 + 极光 i2i。
+        """白名单 = 12 个重绘档 + 7 个锁构图档 + qwen 两个编辑/修复档 + 极光 + anima-real。
 
         2026-11-18 用户拍板：qwen-hd / qwen30 已下架，不再进白名单；
-        krea2 系只给 `krea2-jiguang` 做同渠道图生图试点，所以是 22 条。
+        krea2 系只给 `krea2-jiguang` 做同渠道图生图试点。
+        2026-12-04 P1：`rs29` / `anima-real` / `anima-line` / `anima-2s` 都走真垫图
+        （VAEEncode + d0.6）——rs29 套 Canny+LLLite 实测锁不住姿势（2.9B 上 LLLite
+        不生效），所以锁构图组仍是 6 个；白名单 = 12 + 6 + qwen 两个 + 极光 + 这 4 个
+        = 25 条。
         """
         self.assertEqual(len(gi._I2I_ANIMA_SKILLS), 12)
         self.assertEqual(len(gi._I2I_LLLITE_SKILLS), 6)
@@ -399,8 +403,8 @@ class I2IWorkflowShapeTest(unittest.TestCase):
             gi._I2I_SKILLS,
             gi._I2I_ANIMA_SKILLS + gi._I2I_LLLITE_SKILLS
             + ("qwen_image_v1", "qwen-restore",
-               "krea2-jiguang"))
-        self.assertEqual(len(gi._I2I_SKILLS), 21)
+               "krea2-jiguang", "anima-real", "anima-line", "anima-2s", "rs29"))
+        self.assertEqual(len(gi._I2I_SKILLS), 25)
         # 两组机制不许重叠：同一份骨架不可能既删 EmptyLatentImage 又留着它
         self.assertEqual(
             set(gi._I2I_ANIMA_SKILLS) & set(gi._I2I_LLLITE_SKILLS), set())
@@ -631,7 +635,7 @@ class LLLiteI2IShapeTest(unittest.TestCase):
         return stage1[0], lat
 
     def test_the_six_are_all_visible_and_have_a_skeleton(self):
-        """6 个都在售（`list_skills` 里看得到）——不然模型点不到这个名字。"""
+        """6 个锁构图档都在售（`list_skills` 里看得到）——不然模型点不到这个名字。"""
         from app.core.skills import list_skills
         visible = set(list_skills())
         self.assertEqual(len(gi._I2I_LLLITE_SKILLS), 6)

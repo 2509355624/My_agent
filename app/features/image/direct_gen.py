@@ -196,6 +196,68 @@ def _allowed_skills():
     return allowed
 
 
+# ─── sty 风格渠道族（2026-12-04 补回 AI 提示词）─────────────────────────
+# 病根：这 36 条渠道批量落进 skills/ 与 `_allowed_skills()` 白名单后，**只走了
+# 代码层**，没回填到给模型看的《渠道对照表》（`_MASTER_TEMPLATE` 的「三、
+# 渠道对照表」里 `sty-` 一个字都没有）。12-02 拆闸后模型自己填 skill，它翻不到
+# 这些 id，于是「来一张外国小萝莉的图片sty-caramel」被画成 `hd_3_curvy`
+# （2026-12-04 群 1103174141 实录）。
+#
+# 为什么不把 36 条常驻进模板：实测最坏渲染 10325 字，预算 10500，余量只有
+# 175 字；36 条光 id 就要 430+ 字。硬塞会当场撑破
+# `test_prompt_budget_with_a_named_channel`，而且 36 条挤在本来就长的表里
+# 只会稀释注意力。所以：模板里常驻**一句族说明**（让模型知道有这一族），
+# 命中时才**精确补出那一条**（id + 中文名当事实，填不填仍由模型判）。
+#
+# ⚠️ 命中提示只是**事实**，不是硬路由（用户铁律：代码不替模型拍板渠道）。
+# 措辞写的是「若他在点名渠道就照抄，只是形容颜色就忽略」。
+_STYLE_CHANNEL_CACHE = []
+
+
+def _style_channels():
+    """`_allowed_skills()` 里的 sty-* 渠道：[(id, 中文名)]，按 id 排序。
+
+    取一次就缓存：目录只在重启后才会变（新渠道不重启本来就认不到，
+    见 `_FIXED_CHAN_RE` 那段注释），不必每条消息重读 36 个 skill 文件。
+    """
+    if _STYLE_CHANNEL_CACHE:
+        return _STYLE_CHANNEL_CACHE
+    out = []
+    try:
+        for sk in sorted(s for s in _allowed_skills() if s.startswith("sty-")):
+            sd = load_skill(sk) or {}
+            out.append((sk, (sd.get("label") or "").strip()))
+    except Exception:
+        log.exception("sty 渠道清单构建失败，按空处理")
+        return out
+    if out:
+        _STYLE_CHANNEL_CACHE.extend(out)
+    return out
+
+
+def _style_channel_hint(text):
+    """原话里点了 sty 渠道（英文 id 或中文名）→ 给模型一段事实提示。
+
+    返回 "" 表示没点名，模板保持原样（不吃预算）。
+    贴句尾、没空格也算（实录就是「图片sty-caramel」这么打的）。
+    """
+    raw = str(text or "")
+    if not raw.strip():
+        return ""
+    norm = re.sub(r"\s+", "", raw).lower()
+    hits = []
+    for cid, label in _style_channels():
+        if cid in norm or (label and label in raw):
+            hits.append((cid, label))
+        if len(hits) >= 4:
+            break
+    if not hits:
+        return ""
+    lines = "、".join("%s（%s）" % (c, l) if l else c for c, l in hits)
+    return ("\n原话点了风格渠道：%s。是点名就原样填进 `skill`，别留空也别换别的渠道"
+            "（只是形容颜色 / 质感才忽略）。\n" % lines)
+
+
 _MENU_RE = re.compile(r"^\s*[\/／!！]?\s*(菜单|帮助|帮助菜单|help|指令)\s*$",
                       re.I)
 # 详细使用指南：带斜杠的「/菜单」或「使用指南」。裸「菜单」仍是短菜单——
@@ -600,7 +662,11 @@ _FIXED_CHAN_MAP = {"sd": "image_gen_v1",
 _FIXED_CHAN_RE = re.compile(
     r"(?<![0-9A-Za-z_])"
     r"(anima\s*线条|anima\s*写实|anima\s*鬼针草|anima\s*肉感"
-    r"|anima-line|anima-real|anima-guizhencao|anima-flesh"
+    # 2026-12-04 群友实录「写了 Anima 线条，结果跑了 clear」：中文写法本来就能
+    # 认，但很多人写英文 `anima line`（中间带空格/下划线）——原正则只有
+    # `anima-line` 连字符版，空格版落不到这儿，剩下的裸 `anima` 被 `_TIER_RE`
+    # 吃成三档 → hd_3_clear。这里把分隔符放开成 `[\s\-_]*`。
+    r"|anima[\s\-_]*line|anima[\s\-_]*real|anima[\s\-_]*guizhencao|anima[\s\-_]*flesh"
     # 2026-11-09 新增 `anima 2s`（29B 一段 × silver 二段，见 `skills/anima-2s/`）。
     # ⚠️ 两种写法都要登记：`anima\s*2s` 管「anima 2s / anima2s」，
     #    `anima-2s` 管 id 原名——`anima\s*2s` 匹配不到中间的连字符。
@@ -739,6 +805,35 @@ _KREA2_PLAIN_RE = re.compile(r"(写实|通用|奶油|柔光|日系)(?=[\s,，、
 _SKILL_ID_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*[-_][A-Za-z0-9_-]*")
 
 
+def _norm_chan_key(s):
+    """渠道名归一化：去空格 / 连字符 / 下划线 / 斜杠，转小写。
+
+    2026-12-04：用来让「anima line」「ANIMA_LINE」「/anima-line」「animaline」
+    这些写法都落到同一个键上——用户不是背 id，他在群里手打，分隔符和大小写
+    永远对不齐。
+    """
+    return re.sub(r"[\s\-_/]+", "", str(s or "")).lower()
+
+
+_CHAN_NORM_MAP = None
+
+
+def _chan_norm_map():
+    """归一化键 → 渠道 id。`_FIXED_CHAN_MAP` 的键值 + `_allowed_skills()` 全量。
+
+    lazy 构建：`_allowed_skills()` 要读 skills/ 目录，不能在模块导入期跑。
+    """
+    global _CHAN_NORM_MAP
+    if _CHAN_NORM_MAP is None:
+        m = {}
+        for k, v in _FIXED_CHAN_MAP.items():
+            m.setdefault(_norm_chan_key(k), v)
+        for s in _allowed_skills() or ():
+            m.setdefault(_norm_chan_key(s), s)
+        _CHAN_NORM_MAP = m
+    return _CHAN_NORM_MAP
+
+
 def _fixed_chan(token, text):
     """固定渠道词 → 渠道 id（与「qwen」→ qwen_image_v1 同一类「认渠道名」逻辑）。
 
@@ -749,7 +844,54 @@ def _fixed_chan(token, text):
     token = re.sub(r"\s+", "", token).lower()
     if token == "qwen" and "超清" in text:
         return "qwen_image_v1"
+    hit = _chan_norm_map().get(_norm_chan_key(token))
+    if hit:
+        return hit
     return _FIXED_CHAN_MAP.get(token, token)
+
+
+# ─── 渠道名软修（2026-12-04）────────────────────────────────────
+# 群友实录：写了「Anima 线条」却被画成 clear。中文写法本来就认，出问题的是
+# 英文手打——`anima line` / `anima_lien` / `anima ln` 这类。这里只修
+# **「anima + 一个英文后缀词」** 这一种结构：后缀认得出来就换成标准词，
+# 认不出来原样放行（交给模型判，别乱猜）。
+_ANIMA_WORD_RE = re.compile(
+    r"(?<![0-9A-Za-z_])anima[\s\-_]+([A-Za-z]{3,14})(?![0-9A-Za-z_])", re.I)
+_ANIMA_SUFFIX_MAP = {
+    "line": "anima-line", "real": "anima-real", "flesh": "anima-flesh",
+    "guizhencao": "anima-guizhencao",
+    "clear": "anima-clear", "soft": "anima-soft", "gloss": "anima-gloss",
+}
+# 中文后缀（「Anima 真人」「anima 线」）：`_ANIMA_WORD_RE` 只吃英文，中文另走一张表。
+# 按 key 长度倒序套用，「线条」要排在「线」前面，否则先命中单字把「条」剩下来。
+_ANIMA_CN_MAP = {
+    "线条": "line", "线稿": "line", "线": "line",
+    "真人": "real", "写实": "real",
+    "鬼针草": "guizhencao",
+    "肉感": "flesh", "肉": "flesh",
+    "通透感": "clear", "通透": "clear",
+    "柔和": "soft", "油光": "gloss",
+}
+
+
+def _fix_chan_typo(text):
+    """把「anima <打错/带分隔符的后缀>」修成标准渠道词。其余一个字不动。"""
+    def _rep(m):
+        w = m.group(1).lower()
+        if w in _ANIMA_SUFFIX_MAP:
+            return " " + _ANIMA_SUFFIX_MAP[w] + " "
+        hit = difflib.get_close_matches(
+            w, sorted(_ANIMA_SUFFIX_MAP), n=1, cutoff=0.72)
+        if hit:
+            return " " + _ANIMA_SUFFIX_MAP[hit[0]] + " "
+        return m.group(0)
+    out = _ANIMA_WORD_RE.sub(_rep, text or "")
+    # 中文后缀（「Anima 真人」→ anima-real）。长 key 先套，别让单字抢走。
+    for cn in sorted(_ANIMA_CN_MAP, key=len, reverse=True):
+        out = re.sub(
+            r"(?<![0-9A-Za-z_])anima[\s\-_]*" + re.escape(cn),
+            " anima-" + _ANIMA_CN_MAP[cn] + " ", out, flags=re.I)
+    return out
 # 中文正则在画风判定里当「命令区边界」用，见 _parse_channel。
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 # 开头点名的渠道词前面可能残留的前导噪音（@ 剥完的空格、打错的「：，/」）。
@@ -804,9 +946,17 @@ _VISION_SPEC = (
 
 _TAGS_PROMPT = (
     _VISION_SPEC
-    + "\n\n输出：只输出一行英文正向提示词，danbooru 标签串，逗号分隔，"
-      "逗号后一个空格。不写中文、不解释、不分点、不换行，"
-      "不写质量词（工作流已内置）。"
+    # 2026-12-04 用户拍板：**不要再强制短标签串**。原话「tags 算是有问题的，
+    # 我要求 AI 识别到什么就输出一段，输出它看到的东西就行，它本身就吃自然
+    # 语言」。强制「一行 danbooru 标签」会把左右位置、谁扶哪、光从哪来这些
+    # **关系**整条压掉（tag 库里没有方位标签），反推出的词拿去重画必然对不上。
+    # 现在只要求：一段连贯英文描述 + 名词可以带 danbooru 写法。
+    + "\n\n输出：**只输出一段英文描述**（不分行、不分点、不写中文、不解释）。"
+      "像跟人讲这张图一样连着写：谁在画面哪里、朝哪看、手在哪、和什么接触、"
+      "光从哪来、背景是什么。**位置和关系必须写成句子**"
+      "（standing on the left / leaning against the desk / holding a cup in her right hand），"
+      "不要为了凑标签把它们丢掉。可以保留 danbooru 名词（1girl / twintails / "
+      "school uniform），但整段要读得通。不写质量词（工作流已内置）。"
 )
 
 # 反推回复的头（2026-10-07 用户拍板改成**一行短头**）：
@@ -961,6 +1111,8 @@ def _parse_channel(text):
     - 没有任何渠道词         → (None, 原文)
     """
     text = text.strip()
+    # 2026-12-04：先把「anima <打错的后缀>」修成标准渠道词（见 `_fix_chan_typo`）。
+    text = _fix_chan_typo(text)
     # 「anima多图」**不是档位词**：`anima` 在 `_TIER_RE` 里 ≡ 三档，不加这道闸
     # 就会被吃成 `hd_3_clear`、把「多图」整条渠道顶掉（2026-10-16 群 1104825153
     # 实录：原话「anima 多图」→ 直达入队 hd_3_clear）。点名它时**不锁渠道**，
@@ -1126,13 +1278,20 @@ def _lead_typo_channel(text):
     # 候选池只放 ASCII 词：krea2 那 8 个中文长名也是渠道词，但输入 token 是
     # `_LEAD_TOKEN_RE` 抠出来的 ASCII 词，拿它去跟中文串比编辑距离只会得到
     # 「krea → krea2米山舞」这种看似命中、实则随机的候选，回问文案也没法看。
-    cands = difflib.get_close_matches(
-        token.lower(), sorted(k for k in _FIXED_CHAN_MAP if k.isascii()),
-        n=3, cutoff=0.6)
+    #
+    # 2026-12-04：再加**复合 id**（带 `-` / `_`、长度 ≥5）——群友手打
+    # 「anima-lien」「krea2-miyanzu」这种才有得贴。**不收回 `silver` / `jank`
+    # 这类单词 id**：短词容易劫持「s 一张图」，那是既有教训（见上方注释）。
+    pool = set(k for k in _FIXED_CHAN_MAP if k.isascii())
+    pool.update(s for s in _allowed_skills()
+                if ("-" in s or "_" in s) and len(s) >= 5)
+    cands = difflib.get_close_matches(token.lower(), sorted(pool),
+                                      n=3, cutoff=0.6)
     body = re.sub(r"^[\s,，、:：]+", "", _LEAD_SEP_RE.sub("", rest, count=1))
     body = _DESC_TAIL_RE.sub("", body).strip()
     if len(cands) == 1:
-        return _FIXED_CHAN_MAP[cands[0]], body, ()
+        skill = _chan_norm_map().get(_norm_chan_key(cands[0]))
+        return (skill or _FIXED_CHAN_MAP.get(cands[0], cands[0])), body, ()
     return None, body, tuple(cands)
 
 
@@ -1644,23 +1803,36 @@ def _runbench_text():
 # 唯一不翻译的：**要出现在画面里的文字**（招牌、台词、LOGO）——照原样用引号写。
 _PROMPT_LANG_TAGS = (
     "prompt 写法：**英文 danbooru 标签串**（逗号分隔短语）。"
+    "**位置和关系不许省**：标签之间允许夹短语（on the left / leaning on the desk / "
+    "holding a cup in her right hand），谁在谁左边、手放在哪必须写出来。"
     "**用户给的是中文需求就先翻译成英文再写，prompt 字段里不许出现中文**。")
 _PROMPT_LANG_QWEN = (
     "prompt 写法：**完整主谓宾的英文自然语言句子**（不是标签堆、不写负面词）。"
+    "把「谁在画面哪里、朝哪看、手扶在哪、和什么接触、光从哪来」用句子写清楚；"
     "用户给的是中文需求就翻成英文句子；"
     "**要出现在画面里的文字**（招牌、台词、LOGO）用引号原样写、别翻译。")
 _PROMPT_LANG_ANY = (
     "prompt 写法：**一律英文**。用户给的是中文需求就先翻译成英文再写，"
-    "prompt 字段里不许出现中文。默认渠道用 danbooru 标签串（逗号分隔短语）；"
-    "qwen_image_v1 例外——它写完整主谓宾的自然语言句子，"
+    "prompt 字段里不许出现中文。默认渠道用 danbooru 标签串（逗号分隔短语，"
+    "允许夹位置/关系短语）；"
+    "qwen_image_v1 与 krea2 系（Qwen-VL 文本编码器）写完整主谓宾的自然语言句子，"
     "**要出现在画面里的文字**（招牌、台词、LOGO）用引号原样写、别翻译。")
 
 
 def _prompt_lang(skill):
-    """按渠道给「写法 + 语言」那一句。skill 为空（渠道还没定）给通用版。"""
+    """按渠道给「写法 + 语言」那一句。skill 为空（渠道还没定）给通用版。
+
+    2026-12-04 用户拍板：**按编码器分家**，不按「除 qwen 全是标签」一刀切。
+    krea2 系挂的是 Qwen3-VL-4B、qwen 系是 Qwen3-VL-8B，都是语言模型编码，
+    句子比标签串更能把空间关系带过去；CLIP 系（hd_* / sd / nffa / nai /
+    silver）还是标签串为主，但允许夹关系短语。
+    """
     if not skill:
         return _PROMPT_LANG_ANY
-    return _PROMPT_LANG_QWEN if skill.startswith("qwen") else _PROMPT_LANG_TAGS
+    s = str(skill).lower()
+    if s.startswith("qwen") or s.startswith("krea2"):
+        return _PROMPT_LANG_QWEN
+    return _PROMPT_LANG_TAGS
 
 
 
@@ -1721,7 +1893,27 @@ _QWEN_RULES = (
     "一次全塞进去，Qwen 会平均化，三处都只改一半。\n"
     "- cfg = 1.0，负面提示不生效，所有约束都写进正向句；"
     "`photo-realistic` / `realistic` / `8k` / `masterpiece` 是写实人像的负面词，"
-    "别写。\n"
+    "别写（**要「真人版 / 动漫转真人」时除外**，见下面那条）。\n"
+    # 2026-12-04 用户报「Qwen 明明能把图变真人版，为什么现在不行」。查证：
+    # Qwen-Image-Edit 官方能力清单里就有「风格转换 · 动漫转真人」（2509 起，
+    # 社区另有 qwen-anime-to-realistic LoRA）；本机渠道是 qwen-image-2.1 +
+    # asianMix LoRA，同为编辑模型，同样能转。之前不行是**提示词侧没写这条能力**
+    # ——模型只看到 krea2 / anima 的选项，就把它当「更精致」导去了 krea2-jiguang
+    # （image_log 实证：真人类请求全落 krea2-jiguang / anima-line，无一走 qwen）。
+    # 补一段能力表，约 500 字；用户同日把预算从 10500 抬到 12000。
+    "- **Qwen 能做的编辑（全部靠参考图，不是凭空画）**：\n"
+    "  ① **动漫转真人**（本机最强、别的渠道做不了）：二次元 / 插画 / 赛璐璐 → "
+    "真实照片。保持脸型、五官位置、发型、服装、姿势、构图、背景不变，只把皮肤、"
+    "发丝、布料换成真实材质和摄影级光影。写法：`turn this anime character into "
+    "a real photograph，keep the same face shape, hairstyle, outfit, pose and "
+    "composition, replace the skin with realistic skin texture with visible pores "
+    "and subsurface scattering, individual hair strands, fabric with real weave and "
+    "folds, natural photographic lighting`。\n"
+    "  ② 风格迁移（水彩 / 厚涂 / 赛璐璐 / 写实 / 复古胶片），画面结构不动、只换画法。\n"
+    "  ③ 老照片修复上色、去划痕降噪、增强细节。\n"
+    "  ④ 去杂物 / 换背景 / 换装换材质 / 改手改姿势 / 换视角（人物一致性保留得好）。\n"
+    "  ⑤ 多图融合：人物+人物、人物+商品、人物+场景（1~3 张最佳）。\n"
+    "  ⑥ 中英文字体 / 字号 / 颜色 / 材质级文字编辑。\n"
     "- 默认参数（代码已写死，不用你填）：文生图 25 步 / 1024×1536 / 真人 LoRA；"
     "图生图 25 步 / 1248 面积档（≈1024×1536）/ **denoise 1.0**，直出 1024×1536、"
     "不做末尾放大。Qwen 2.1 的参考图不进 latent（走 reference_latents），"
@@ -1786,15 +1978,16 @@ _CHANNEL_RULES = _QWEN_RULES + _KREA2_RULES
 # 角色 LoRA 这条路上**不挂**（用户原话：「网页端挂不挂 LoRA 意义不大」），
 # 模板只要求把角色名写成 booru 的写法，靠底模自己认。
 _WEB_TEMPLATE = (
-    "你是生图提示词写手。用户给一句画面需求，你把它写成一段英文 "
-    "danbooru 标签串。\n"
+    "你是生图提示词写手。用户给一句画面需求，你把它写成一段英文提示词"
+    "（标签串为主，位置和关系可以写成短语）。\n"
     "渠道已经由界面定死（{skill}），你**不用判渠道、不用管渠道规则**。\n"
     "\n"
     "{image_note}"
     "## 写法\n"
     "\n"
-    "1. 只要成品：英文、小写、逗号分隔，逗号后一个空格；不要整句叙述、"
-    "不要解释。\n"
+    "1. 只要成品：英文、小写、逗号分隔，逗号后一个空格；不要解释。"
+    "标签之间**允许夹位置/关系短语**（on the left / leaning on the desk / "
+    "holding a cup），谁在谁左边、手放在哪要写出来。\n"
     "2. 开头三个质量词：`masterpiece, best quality, score_7`"
     "（明显写实 / 摄影向的渠道可省）。\n"
     "3. 顺序：质量词 → 人数 → 角色（写 booru 的写法，如 `nahida`）→ "
@@ -1901,9 +2094,12 @@ _MASTER_TEMPLATE = (
     "\"skill\": \"渠道，可省\", \"character\": \"角色库 key，可省\", "
     "\"source_image\": 1, \"seed\": 123}}\n"
     "\n"
-    "- `prompt` 必填，danbooru 格式的英文标签串，逗号分隔的短标签"
-    "（如 `1girl, silver hair, school uniform, looking_at_viewer`）。"
-    "整句叙述会被标签渠道当乱码、画面错位；走 qwen 才写完整英文句子。\n"
+    "- `prompt` 必填，英文。**写法按渠道分家（2026-12-04 用户拍板）**：\n"
+    "  · CLIP 系（silver / sd / nffa / nai / hd_* / jank）→ danbooru 标签串为主"
+    "（逗号分隔），但**允许夹位置/关系短语**（on the left / leaning on the desk / "
+    "holding a cup in her right hand）——关系别为了凑标签丢掉；\n"
+    "  · qwen_image_v1 与 krea2 系（Qwen-VL 文本编码器）→ **完整主谓宾的英文句子**，"
+    "谁在画面哪里、手扶在哪、光从哪来都用句子写清楚。\n"
     "- `skill`：用户**点名渠道**就照抄，对照表在最后；用户**只报了角色名、\n"
     "  没点渠道** → 填「角色库」候选块里那行的**第一个「渠道」**（照抄，别自己换），\n"
     "  同时把它的 key 填进 `character`。其余情况（纯画面描述、聊天、要提示词）\n"
@@ -1915,20 +2111,21 @@ _MASTER_TEMPLATE = (
     "- `source_image` 填 1 表示垫图，判据见下面「带图轮怎么走」。\n"
     "- `seed` 只在用户点名种子时填。用不上的字段省略。\n"
     "\n"
-    "### 画一组图或连续漫画（仅私聊）\n"
+    "### 画连续漫画（仅私聊，且用户必须明说）\n"
     "\n"
     "{{\"tool\": \"generate_comic\", \"brief\": \"中文剧情\", \"panels\": 10}}\n"
     "\n"
     "- `brief` 写中文剧情和角色，名字照抄用户原词。\n"
     "- `panels` 填用户报的张数，没报就省略，上限 50。\n"
     "\n"
-    # 2026-11-29 用户报「AI 有时候会自动调 silver 漫画」：原来这里是「用在三种
-    # 情况：…用户要『N 张』…」，等于把「带数字 / 看着像多张」当成了充分条件，
-    # 模型见到复数画面就往漫画走。用户拍板的判据只有两条：**要看连续剧情**，
-    # 或**明说要多个图**；其余一律单张（多出一张能补，多画十格是白等）。
-    "- **只有两种意图走这条路**：① 用户要看**连续剧情**——明说「漫画 / 连环画 / "
-    "多格 / 条漫 / 分镜」；② 用户明确要**多个图**——明说「N 张」（生成10张 / 来5张 / "
-    "出4张）或「一组 / 一套 / 多张」。用户点名「anima多图」也走这条，`panels` 省略。\n"
+    # 2026-11-29 用户报「AI 有时候会自动调 silver 漫画」；2026-12-04 再加严：
+    # 用户拍板「没指明 silver 漫画 / anima 多图 就别调漫画渠道，写死限定死」。
+    # 所以准入从「两种意图」收成**一条硬白名单**：原话里必须有显式的漫画词。
+    # 「N 张 / 一组 / 多张」不再准入——那是要几张图，先出一张。
+    "- **唯一准入**：用户原话明说「漫画 / 连环画 / 四格 / 多格 / 条漫 / 分镜」，"
+    "或点名「anima多图 / silver漫画」。**没有这两个信号就绝不许调本工具**。\n"
+    "- 说「N 张 / 一组 / 一套 / 多张」**不算**准入：照他的需求出一张，"
+    "多的让他再要。\n"
     "- **其余一律 generate_image 出一张**：只描述一个画面（哪怕写了很长一段场景细节，"
     "也是在细化同一张，不是要多格）；人多 / 多只 / 多元素"
     "（还是一张）；说「漫画风 / 动漫感」（那是画风）；说「再画一张 / 换个姿势 / "
@@ -1939,7 +2136,11 @@ _MASTER_TEMPLATE = (
     "别调 generate_comic、别承诺张数，回话时顺口说一句「群里一次只能一张，"
     "要一组图私聊我」。要几张照画几张会被系统挡下，你白承诺一次。\n"
     "\n"
-    "走哪条渠道由代码从原话判定，你省略渠道字段。只要 1 张时用 `generate_image`。\n"
+    # 2026-12-04 删：「走哪条渠道由代码从原话判定，你省略渠道字段」。这句话是
+    # 12-02 拆闸**之前**的旧口径——现在代码不判渠道了，由模型自己填 skill；
+    # 留着它既和上面「点名渠道照抄对照表」互相矛盾，也是「焦糖被画成 curvy」
+    # 的帮凶（模型照着它把 skill 留空）。只要 1 张时用 `generate_image`。
+    "只要 1 张时用 `generate_image`。\n"
     "\n"
     "### 查历史图\n"
     "\n"
@@ -1973,6 +2174,15 @@ _MASTER_TEMPLATE = (
     "\n"
     "先判这是**改这一张的某一处**、还是**要一张新的**，再定垫不垫图。\n"
     "\n"
+    "0. **默认垫图（2026-12-04 用户拍板）**：带了图又确实要出图，就先按「垫图」想，"
+    "**别不垫图凭空重画**。能垫图的：`qwen_image_v1`、`krea2-jiguang`、`silver`、"
+    "`silver-hd`、`hd_3_*` 四档、`rs29`、`anima-real / anima-line / anima-2s`"
+    "（后四个真垫图：姿势保住、脸和配色被自家 LoRA 重画）；其余没骨架，填了退回文生图。\n"
+    "\n"
+    "0.5 **垫图轮的 prompt**：只写长相 + 衣服 + 这轮要改的那处，"
+    "**不写动作 / 机位 / 景别 / 画风**（姿势构图和画风都已定，写了打架）；"
+    "外观要写全，**留空会跑出废图**。\n"
+    "\n"
     "1. 只改这一张的一处、画面大体不变——衣服颜色 / 增减衣物 / 去衣 / 加删物件 / "
     "表情 / 姿势 / 朝向（例「让这个角色蹲下来」「把衣服换成红色」）→ "
     "`source_image` 填 1 + `skill=qwen_image_v1`。prompt 只写改动那一句，"
@@ -1980,6 +2190,14 @@ _MASTER_TEMPLATE = (
     "\n"
     "2. 嫌它不够精致——「细化 / 更细 / 更放得开 / 再修一遍 / 质感差」→ "
     "`source_image` 填 1 + `skill=krea2-jiguang`（保构图、重画细节）。\n"
+    "\n"
+    # 2026-12-04 用户报的「Qwen 明明能变真人版却不行」：这条以前根本没有，
+    # 模型只能套「更精致 = krea2-jiguang」，于是一路出二次元图（image_log 实证）。
+    "2.5 **动漫转真人 / 要真人版**（「变真人版 / 转真人 / 2D 转真人 / 二次元转真人 / "
+    "做成真人照片」）→ `source_image` 填 1 + `skill=qwen_image_v1`。"
+    "prompt 写「把二次元形象转成真实照片，保持脸型、五官、发型、服装、姿势、"
+    "构图不变，换成真实皮肤质感、单根发丝、真实布料与摄影级光影」。"
+    "这是 Qwen 的强项，别的渠道做不了，别导去 krea2。\n"
     "\n"
     "3. 指出**哪里画错了**——几只手指、手脚崩、某物件位置不对、脸不像 → "
     "`source_image` 留空，**不垫图**。照原提示词改掉对不上的那几个词，"
@@ -1996,8 +2214,12 @@ _MASTER_TEMPLATE = (
     "6. 「修复」（说「qwen修复 / 修清楚 / 去糊」）是修这张图本身、不是重画："
     "`skill=qwen-restore` + `source_image` 填 1。\n"
     "\n"
-    "7. 只是评价这张图 / 只要反推提示词 → `source_image` 留空，本轮不画。"
-    "用户自己给了提示词（英文串 / tag）→ 原样放进 prompt，不改写、不删词。\n"
+    "7. 只是评价这张图 / **只要提示词**（反推提示词、反馈提示词、提取提示词、"
+    "给我提示词、这图提示词是什么、词条发我）→ **这轮只回文字，不返回 `prompt` "
+    "字段**，一个字都不许入队：把反推出的英文串写在 `reply` 里发回去。"
+    "「只要词」和「要我画」的分界是**有没有出图动作**——带「画 / 生成 / 出图 / "
+    "重绘」才是下单。用户自己给了提示词（英文串 / tag）并明确要画 → 原样放进 "
+    "prompt，不改写、不删词。\n"
     "\n"
     "8. 一张图都没有、对方却明说「图生图 / 垫图」→ 回「把要改的那张图引用一下"
     "或发上来，我再动手」，本轮不画。\n"
@@ -2064,7 +2286,8 @@ _MASTER_TEMPLATE = (
     "这类词和它们的否定式一个都不写。\n"
     "- 每一轮都是新请求：角色、服装、动作、场景按这轮重新写。\n"
     "- 同一个意思写一个词就够，重复写不加强效果，反而稀释别的词。\n"
-    "- 走 qwen 时写完整英文句子，其余渠道按上面那张表写标签串。\n"
+    "- 走 qwen / krea2 系时写完整英文句子，其余渠道按上面那张表写标签串"
+    "（允许夹位置/关系短语）。\n"
     "\n"
     "### 抽象气质要落成可见线索\n"
     "\n"
@@ -2172,6 +2395,10 @@ _MASTER_TEMPLATE = (
     "光说「krea2」本身不算点名。\n"
     "\n"
     "两点容易混：银发、silver hair 是发色，属于画面内容；画面要出中文时走 moss。\n"
+    # 2026-12-04：sty 风格渠道族（36 条）此前完全没写进这张表，模型翻不到
+    # id 就只能落默认档。36 条全列要 430+ 字、预算只剩 175（见 `_style_channels`
+    # 那段注释），所以这里只留一句族说明，点名时由 `_style_channel_hint` 精确补。
+    "另有 `sty-*` 风格渠道族（焦糖 / 糖果…），点名时照抄 id。\n"
     # 2026-11-18：Qwen / Krea2 写法常驻固定块，吃前缀缓存；不是按当轮渠道
     # 临时拼的，所以它必须放在所有动态槽之前。
     + _CHANNEL_RULES +
@@ -2234,8 +2461,9 @@ _REVISE_TEMPLATE = (
     # panels 三个字段**。原措辞没把「别再给 prompt」说死，模型就把识图反推的英文
     # tag 填成 brief，编剧拿到一段没剧情的 tag 就去照抄规范示例里的角色名
     # （实录：引用小猪图 +「anima 多图」→ 和泉纱雾 + 和泉正宗 + 猪）。
-    "- **只有用户明确说了要「漫画 / 连环画 / 多格 / 条漫 / 多图」，或明确要「N 张」"
-    "同一个角色的连贯图时**才走这条："
+    "- **漫画准入（2026-12-04 用户拍板，写死）**：**只有用户原话明说「漫画 / "
+    "连环画 / 四格 / 多格 / 条漫 / 分镜」或点名「anima多图 / silver漫画」时**"
+    "才走这条："
     "只输出 {{\"tool\": \"generate_comic\", \"brief\": \"<中文剧情>\", "
     "\"panels\": <张数>}} 这三个字段**——这是**另一条路**，画一批、不是改这一张；"
     "**走上这条路就不要再输出 prompt / source_image / reverse / skill**。"
@@ -2244,9 +2472,10 @@ _REVISE_TEMPLATE = (
     "写什么（猪就写猪、人就写人），把它的外观照实写出来；用户另外提了角色名／"
     "剧情／要求就一并并进去（角色名照抄用户的写法）。"
     "panels 填用户报的张数、没报就不填；**只要 1 张就别用这条路**，照上面改图的路走。\n"
+    "  ⚠️ **只说「N 张 / 一组 / 一套 / 多张」不算准入**——那是要几张图，不是要漫画。\n"
     "  ⚠️ **「继续出图 / 再出一张 / 接着画 / 换成白色毛衣 / 改个衣服」都不是漫画指令**——"
     "这些是**沿用原渠道改这一张**、只出一张；别因为看到「出图」「画」就判成漫画。"
-    "**没明说多图漫画就绝不走 generate_comic**（走漫画默认落 silver 漫画，不是用户要的）。\n"
+    "**没明说漫画就绝不走 generate_comic**（走漫画默认落 silver 漫画，不是用户要的）。\n"
     # 2026-11-29 同一次口径收紧：这两类也常被误判成漫画——「换个漫画风」说的是画风，
     # 「多画几个人」说的是这张图里的人数，都不是要一格一格的连续剧情。判据与
     # generate_comic 的工具描述、_MASTER_TEMPLATE 的漫画段保持一致。
@@ -2258,12 +2487,30 @@ _REVISE_TEMPLATE = (
     # 2026-12-04 用户拍板：渠道不再一律「沿用原渠道」，改按「改哪一层」定——
     # 只改局部是 qwen 垫图、指出错误是原渠道改词重跑、要更精致是极光垫图。
     "- **渠道和垫不垫图，按「要改哪一层」定（2026-12-04 用户拍板）：**\n"
+    "  ⓿ **默认垫图（2026-12-04 用户追加）**：这轮带了图、又确实要出图，"
+    "就先按「垫图」想——用户发图基本都是拿这张改，**别不垫图凭空重画**。"
+    "能垫图的只有这几个：`qwen_image_v1`（保人最好，改一处用这个）、"
+    "`krea2-jiguang`（真垫图 0.6，保构图重画细节）、"
+    "`silver` / `silver-hd` / `hd_3_clear|soft|gloss|curvy`"
+    "（Canny 锁轮廓：姿势照搬、脸和画风重画，适合「这张换个画风」）、"
+    "`rs29` / `anima-real` / `anima-line` / `anima-2s`（真垫图 0.6：姿势构图照搬，"
+    "脸、瞳色、配饰会被渠道自己的 LoRA 重画）；"
+    "其余渠道没有垫图骨架，填了会被静默退回文生图。\n"
+    "　　**垫图轮的 prompt 怎么写（实测口径，务必照做）**：只写「角色长什么样 + "
+    "穿什么 + 这轮要改的那一处」，**不写动作 / 姿势 / 机位 / 景别 / 画风词**——"
+    "姿势和构图由底图锁着，写了反而跟底图打架；画风由渠道自带，写了会盖掉它。"
+    "Canny 那几档（silver / silver-hd / hd_3_*）脸和画风会被整体重画，"
+    "所以外观必须写全：发色、瞳色、发型、服装逐件写清；"
+    "**prompt 留空会跑出废图**（实测过：空词 → 金发无脸、站姿乱跑、画面跑偏）。\n"
     "  ① 只改这一张的某一处、画面大体不变——衣服颜色 / 增减衣物 / 去衣 / 加删物件 / "
     "表情 / 姿势 / 朝向（例「让这个角色蹲下来」「去掉内裤」）→ `source_image` 填 1 + "
     "`skill=qwen_image_v1`，prompt 只写改动那一句，末尾补 "
     "`keep everything else exactly the same`；\n"
     "  ② 要更精致——细化 / 更细 / 更放得开 / 质感差 / 再修一遍 → `source_image` 填 1 + "
     "`skill=krea2-jiguang`（保构图重画细节）；\n"
+    "  ②.5 整张**换画风**（「换成厚涂 / 水彩 / 赛璐璐」「用 silver 的质感把这张重画」"
+    "「换个画风但人别动」）→ `source_image` 填 1 + 画风渠道（`silver` 或 "
+    "`hd_3_<画风>`），prompt 写清要的画风与质感差别、并写「保留姿势、构图、服装」；\n"
     "  ③ 指出哪里画错了——几只手指、手脚崩、物件位置不对、脸不像 → `source_image` 留空，"
     "照原提示词改掉对不上的那几个词，`skill` 沿用原渠道，`seed` 留空换种子重跑；\n"
     "  ④ 要另一张画面——换角度 / 换景别 / 要全身照 / 重排构图 → `source_image` 留空，"
@@ -2279,7 +2526,8 @@ _REVISE_TEMPLATE = (
     "- 渠道 id 只有这些（用户点名换渠道时照左边说的话填右边那个）：\n"
     "  **用户没点名渠道时按上一段的 ①～④ 定；确实判不出改的是哪一层，才沿用原渠道**；"
     "只有没引用图、确实无从判断时才留空走默认；\n"
-    "  anima（= 三档）= hd_3_<画风>（末尾带 2x 像素放大 → 3072×4608；"
+    "  anima（= 三档）= hd_3_<画风>（文生图末尾带 2x 像素放大 → 3072×4608；"
+    "**图生图另走 1.2× latent、不带末尾放大 ≈1232×1840**；"
     "画风只有 clear/soft/gloss/curvy 四种，例「anima gloss」= hd_3_gloss，"
     "没说画风 = hd_3_clear）；\n"
     "  anima-line / anima-2s / anima-real / anima-guizhencao / anima-flesh = "
@@ -2289,7 +2537,8 @@ _REVISE_TEMPLATE = (
     # 2026-11-29 晚放回 silver-hd（当天早上归档时这行被删过）。它有 LLLite
     # 锁构图骨架（`workflow_i2i.json`），所以引用 silver-hd 自己的图时也能沿用。
     "  silver / silver-hd = 说「silver」/「silver 超清」（silver-hd 是 3x 超清，"
-    "慢、单张 ≈18 MB；末尾放大被全局旁路时两者同尺寸，这不是错误）；\n"
+    "慢、单张 ≈18 MB；**图生图两个都不带末尾放大，直出 1.2× latent ≈1232×1840**；"
+    "文生图末尾放大被全局旁路时两者同尺寸，这不是错误）；\n"
     "  qwen_image_v1 = 说「qwen / 千问 / 通义」（统一 25 步 / 1024×1536 / 真人 LoRA；"
     "图生图 1248 面积档 / denoise 1.0，直出 1024×1536 不放大；"
     "qwen-hd / qwen30 / qwen真人 已下架，旧说法一律落到这里）；"
@@ -2345,6 +2594,13 @@ _REVISE_TEMPLATE = (
     "换装换材质。罕见字 / 书法字一次改不对就再改一次，别退回重画。\n"
     "   用户点名 **Krea2 极光**要垫图重画（保构图换细节）→ `source_image` 填 1、"
     "`skill` 填 `krea2-jiguang`（denoise 0.6）。\n"
+    # 2026-12-04：动漫转真人必须走 qwen + 垫图。以前这条没写，模型把它当
+    # 「更精致」丢给 krea2-jiguang，结果永远出二次元（用户报的正是这个）。
+    " ②-2 **动漫转真人 / 要真人版**（「变真人版 / 转真人 / 2D 转真人 / "
+    "二次元转真人 / 做成真人照片」）→ `source_image` 填 1、`skill=qwen_image_v1`。"
+    "prompt 写「把二次元形象转成真实照片，保持脸型、五官、发型、服装、姿势、"
+    "构图不变，换成真实皮肤质感、单根发丝、真实布料与摄影级光影」。"
+    "这是 Qwen 独有的强项，**别导去 krea2 / anima**。\n"
     " ③ **修复**（引用图 + 「修复 / 修清楚 / 去糊 / 去噪」）= 把这张图本身修清楚，"
     "不是重画 → `skill` 填 `qwen-restore`、`source_image` 填 1，"
     "prompt 只写用户额外提的要求（没提就空着）。"
@@ -2378,8 +2634,9 @@ _REVISE_TEMPLATE = (
     "prompt 直接用上面「原提示词」（它是空的就用「本会话最近一次生图」那行），"
     "skill 沿用当时的渠道（用户点名换才换），**不反问、不留空**。\n"
     "- **用户的话不是修改/生图请求**（夸奖、闲聊、问别的事）→ 只输出一个 "
-    "reverse 字段，值 = 这张图真实的英文 danbooru tag 反推"
-    "（reverse 的值要填真实 tag，别照抄这句话）\n"
+    "reverse 字段，值 = 这张图的英文描述（一段读得通的句子，把谁在画面哪里、"
+    "朝哪看、手在哪、和什么接触都写出来；名词可以带 danbooru 写法，"
+    "但别只罗列标签、别照抄这句话）\n"
     "{search}"
     "原提示词（渠道 {last_skill}）：\n{last_prompt}\n"
     "{recent}"
@@ -2647,6 +2904,12 @@ def _humanize_error(result):
     return first if first.endswith("。") else first + "。"
 
 
+# 取图类失败的原文特征（2026-12-04）。`generate_image` 的垫图分支只
+# `return str(e)`，不走「错误：」，requests 抛的原文就会一路流到群回执。
+_FETCH_FAIL_RE = re.compile(
+    r"图片下载失败|No connection adapters|Invalid URL|图片读不出来", re.I)
+
+
 def _random_resample(kind):
     """随机口令被审核拦下时，worker 用来换一条新提示词的可调用体。
 
@@ -2748,10 +3011,16 @@ def _enqueue(skill, prompt, text, source_image=False, seed=None,
         return "生图请求没发出去，稍后再试。"
     # 先判错误再记「已入队」：从前这两行在错误路径上也会打，日志写着
     # 「直达入队成功」而实际什么都没排上（2026-10-30 查 `zdy-233` 时踩到）。
-    if result.startswith("错误："):
+    # 2026-12-04 补：`generate_image` 的垫图分支取图失败时 return 的是
+    # `str(e)`（**没有** `错误：` 前缀），所以这条判据一直漏——当天 13:23 /
+    # 13:40 两次把 requests 的 `No connection adapters were found for
+    # 'C:\Users\…'` 当成回执原文发进了群。这里按「取图类失败」再兜一道。
+    if result.startswith("错误：") or _FETCH_FAIL_RE.search(result or ""):
         log.warning("[direct] 未入队：%s %r → %s", _shown, prompt[:50],
                     result[:120])
-        return _humanize_error(result)
+        if result.startswith("错误："):
+            return _humanize_error(result)
+        return "这张图我没取到，让对方把图再发一次就好。"
     log.info("[direct] 直达入队：%s %r（原话 %r）", _shown, prompt[:50],
              text[:50])
     _note_desc("[直达生图] %s：%s" % (_shown, prompt[:200]))
@@ -2775,6 +3044,31 @@ def _comic_style(text):
     「要 10 张漫画、模型填 skill=sd 被回落 silver」那次事故的性质。
     """
     return "anima" if _ANIMA_MULTI_RE.search(text or "") else ""
+
+
+# ─── 漫画准入白名单（2026-12-04 用户拍板，写死）──────────────────────
+# 用户原话：「如果用户没有指明 silver 漫画或者是 anima 多图，那么就不要给它
+# 调用漫画渠道，写死限定死」。
+# 背景：11-29 那版把「N 张 / 一组 / 一套 / 多张」也当准入，模型见到复数元素
+# （人多、多只、多元素）就往漫画泛化，群里时不时蹦一条 10 格漫画白等一分多钟。
+# 现在准入只剩**显式的漫画词**：说「N 张」不算——那是要几张图，先给一张。
+_COMIC_ASK_RE = re.compile(
+    r"漫画(?![风感脸眼])|连环画|条漫|四格|多格|分镜|格子图", re.I)
+# 点名渠道的两种说法单独认（「silver 漫画」「anima 多图」）。
+_COMIC_ASK_CHAN_RE = _ANIMA_MULTI_RE
+# 否定句不算准入：「不要漫画」「别画多格」「不用分镜」。
+_COMIC_DENY_RE = re.compile(
+    r"(?:不|别|不要|不用|无需|没必要|甭)[^，,。；;！!\n]{0,6}"
+    r"(?:漫画|多图|多格|条漫|分镜|连环画)")
+
+
+def _comic_requested(text):
+    """本轮原话是否**明确**要漫画/多图。代码判定，不让模型复议。
+
+    只看原话，不看模型给的 brief / style——那是模型自己的判断，不能当准入证据。
+    """
+    t = _COMIC_DENY_RE.sub(" ", text or "")
+    return bool(_COMIC_ASK_RE.search(t) or _COMIC_ASK_CHAN_RE.search(t))
 
 
 def _quote_as_brief(tags):
@@ -2908,6 +3202,27 @@ def _retry_without_comic(content, named):
     return data
 
 
+# 用户没点名漫画、模型却吐了漫画契约 → 同一份内容末尾补一句重问一次
+# （前缀相同，prompt cache 全命中，实测 0.1~0.3 秒）。
+# 2026-12-04 用户拍板：「没指明 silver 漫画 / anima 多图 就别调漫画渠道」。
+_COMIC_NOT_ASKED_NOTE = (
+    "\n\n【更正，以本条为准】本轮用户**没有**要求漫画，也没说要好几张，"
+    "不要用 generate_comic。就按他描述的那个画面出一张："
+    "只输出 {{\"tool\": \"generate_image\", \"prompt\": \"英文提示词\"}}。\n")
+
+
+def _retry_comic_not_asked(content):
+    """原话没要漫画却吐了 comic → 重问一次只要单图。仍要漫画 / 没 JSON → None。"""
+    try:
+        data = _ask(content + _COMIC_NOT_ASKED_NOTE)
+    except Exception:
+        log.exception("[direct] 重问（原话没要漫画）失败")
+        return None
+    if not data or (data.get("tool") or "").strip() == "generate_comic":
+        return None
+    return data
+
+
 # 点名渠道却只回了话 → 重问一次用。2026-10-17 现场：私聊「moss渠道 + 一大段
 # JSON 提示词」，模型判成「贴资料给我看」，回了一句「收到，按你给的分镜描述
 # 直接出图——不过画面裁切到喉部…」，**图一张没出**。同一句话在群里 21:05 /
@@ -3021,10 +3336,14 @@ def _translate_body(text, history, skill=None, weighted=False, no_default=False,
         hint = ("\n本轮开头点名了渠道：%s，就用它，优先级最高——按它画一张，"
                 "不用 generate_comic（嘴上说要好几张也一样）。\n"
                 "打了渠道名就等于下单：正文哪怕只是一段 JSON / 元数据 / 英文串 / "
-                "分镜表，那也是他给的提示词素材，照它转译成 prompt 直接出图。"
-                "（除非他确实在问这个渠道本身的事。）\n" % named)
+                "分镜表，那也是他给的提示词素材，照它转译成 prompt 直接出图"
+                "（他在问渠道本身则除外）。\n" % named)
     else:
         hint = ""
+    # sty 族点名提示（2026-12-04）：只在原话真的出现某个 sty id / 中文名时拼，
+    # 没点名就一个字不加（预算余量只有 175 字，见 `_style_channels` 注释）。
+    # 放在 named 分支之后：`named` 是代码还没拆的那条老路，两边同时有也不冲突。
+    hint += _style_channel_hint(text)
     # 群聊只出单图（2026-10-30 用户拍板）：模板那条 generate_comic 的路在群里
     # 其实走不通——`generate_comic` 自己开头就有一道「群聊禁 silver 漫画」的硬
     # 闸（2026-10-20 用户要求，防刷屏）。但模板正文还在教模型「要好几张只有这
@@ -3093,6 +3412,19 @@ def _translate_body(text, history, skill=None, weighted=False, no_default=False,
     # 渠道由 `_comic_style` 从原话判定（silver / anima），格数由
     # `comic_story.clamp_panels` 按渠道取默认，都不需要在这儿再判一遍。
     # 模型若多吐一个 `skill`（模板里已经没有它了，但习惯难改）**直接丢掉**。
+    if (data.get("tool") or "").strip() == "generate_comic" and not _comic_requested(text):
+        # ── 漫画硬白名单（2026-12-04 用户拍板）──────────────────────────
+        # 原话里没有显式的漫画词（也没有点名 anima多图 / silver漫画）→ 一律
+        # 不出漫画。先补一句重问（便宜）；重问还坚持漫画，就拿它的 brief 当
+        # 提示词出**一张**——宁可提示词差点，也别白跑十格让人等一分多钟。
+        again = _retry_comic_not_asked(content)
+        if again:
+            log.info("[direct] 模型原判漫画，原话没要漫画 → 改出一张")
+            data = again
+        else:
+            brief = (data.get("brief") or data.get("prompt") or "").strip()
+            log.warning("[direct] 重问后仍要漫画，原话没要 → 按单张出（brief 当提示词）")
+            return {"skill": named, "prompt": brief} if brief else None
     if (data.get("tool") or "").strip() == "generate_comic":
         if named:
             # ── 点名渠道最高优先级（2026-10-16 用户拍板）──────────────────
@@ -3318,6 +3650,54 @@ def _reverse_text(tags):
 _PROMPT_BARE_RE = re.compile(
     r"^\s*提取提示词\s*[。.!！~～？?]*\s*$")
 
+# ── 「只要提示词、不要出图」总闸（2026-12-04 用户报的 bug）────────────
+#
+# 现网实录：用户连着说「反推提示词 / 反馈提示词 / 给我提示词 / 提示词是什么」，
+# 大大怪**直接下了一单图**。根因有三条：
+#   ① 老闸门 `_PROMPT_BARE_RE` 只认**裸的**那 5 个字，带前后缀就不中；
+#   ② `_REVERSE_RE` 要求 `data_urls` 非空才生效，没带图/图没解析出来就漏；
+#   ③ 模板第 7 条只写了「`source_image` 留空」，没说「别返回 prompt 字段」，
+#      模型理解成「不垫图，但照样出这一张」。
+# 用户原话：「他现在很倾向于去出图，但有时候用户其实只是要提示词而已」。
+#
+# 判据取**保守**的一侧：整句必须提到「提示词/词条」，且**不含任何出图动作**，
+# 才认定「要词不要画」。带了「画 / 生成 / 出图 / 重绘」的一律交 AI（那是真下单，
+# 拦错了代价比漏拦大）。「改提示词 / 优化提示词 / 评价」也不拦，那不是要词。
+_PROMPT_NOUN_RE = re.compile(r"(提示词|提示語|提示语|词条|詞條)")
+_PROMPT_ASK_VERB_RE = re.compile(
+    r"(反推|反导|反導|反馈|反饋|提取|给我|发我|我要|要一下|要下|来一份|"
+    r"是什么|是多少|怎么写的|用的什么|用的啥|哪来的|看一下|看下|瞧瞧)")
+# 只要出现这些，就是**真要画**：整句交回 AI，不做硬拦。
+_DRAW_ACTION_RE = re.compile(
+    r"(生成|出图|出一张|来一张|做一张|画一张|画个|画一个|跑一张|"
+    r"重画|重绘|改图|改画|垫图|修图|直接画|直接出|照着画)")
+# 「改词 / 评词」不是「要词」，也交 AI。
+_PROMPT_EDIT_RE = re.compile(
+    r"(改|优化|润色|翻译|扩写|缩短|精简|评价|怎么样|好不好|能用|能用来|对不对)")
+_PROMPT_BARE_ONLY_RE = re.compile(
+    r"^\s*(?:这[张幅]?图?的?\s*)?(?:提示词|提示語|提示语|词条|詞條)"
+    r"\s*[。.!！~～？?]*\s*$")
+
+
+def _asks_prompt_only(text):
+    """这句是不是「只要提示词、别出图」。（2026-12-04）
+
+    命中后由 `decide` 走「账本 → 识图反推 → 要图」三段，**任何一段都不入队**。
+    """
+    t = (text or "").strip()
+    if not t or len(t) > 30:
+        return False
+    if not _PROMPT_NOUN_RE.search(t):
+        return False
+    if _DRAW_ACTION_RE.search(t) or _PROMPT_EDIT_RE.search(t):
+        return False
+    return bool(_PROMPT_ASK_VERB_RE.search(t) or _PROMPT_BARE_ONLY_RE.match(t))
+
+
+# 要词但一张图都没有时的回话（2026-12-04）：说清「没画」，别让对方以为跑过了。
+_NEED_IMAGE_FOR_PROMPT = ("把那张图引用一下或者发上来，我给你反推提示词。"
+                          "（这轮没有出图）")
+
 # 「反推提示词」硬触发（2026-10-07 用户拍板，**零 AI 调用**）：原话
 # 「我们可以设置指令，反推提示词，然后触发后调用反推提示词的模型」。
 #
@@ -3345,6 +3725,20 @@ _REVERSE_RE = re.compile(
     r"(?:[，,。.!！~～]?\s*(?:然后|再|接着)?\s*(?:生成|出图|画|看看))?"
     r"\s*[。.!！~～？?]*\s*$",
     re.I)
+
+# 「反推 / 反导」闸门（2026-12-04 恢复，用户拍板）。
+# 12-02 拆闸把 `_REVERSE_RE` 的调用点删了，常量留成死代码，反推全靠模型在
+# JSON 里吐 `reverse`；结果同一天里「反推提示词」时好时坏——13:40 正常回了
+# 合并转发，13:34「反导提示词」和 13:36「大大怪，反推提示词」都**直接下了
+# 一单图**（image_log 有案）。用户原话：「我要的是反推提示词，结果他给我跑
+# 图」「把之前那个闸门加回来吧」。
+# 口径沿用 2026-10-07 那份（`_REVERSE_RE` 管整句），另补一条只认
+# 「反导/反推 + 提示词」的说法，因为群里真实出现过「阿梦：反导提示词」这种
+# 带昵称前缀的句式，整句锚定按不住。两条都窄到必须有「反推/反导」这个词；
+# 「反推的不对」「这画的是什么」不拦（交给 AI）。
+_REVERSE_ALIAS_RE = re.compile(
+    r"反\s*(?:推|导|導)\s*(?:一?下\s*)?(?:这[些张张]\s*图?的?\s*)?(?:的\s*)?"
+    r"(?:提示词|提示語|词条|詞條|tag|tags)", re.I)
 
 
 def _ledger_hit(source):
@@ -3449,6 +3843,11 @@ def _revise(text, data_urls, history, channel=None, at_me=False, doc=None,
                     "他说的就是这张。\n")
     else:
         src_note = ""
+    # sty 族点名提示（2026-12-04）：引用图 +「换成焦糖」这种也走改图管道，
+    # 不接这一句，模型同样翻不到 sty id、只会沿用原渠道。
+    # 拼进 `anchor_note` 而不是新开 format 槽：`.format` 的参数字面在测试里
+    # 写死了（test_template_still_formats），多一个槽会直接 KeyError。
+    anchor_note += _style_channel_hint(text)
     ask = _REVISE_TEMPLATE.format(
         search=(_SEARCH_HEADER.format(doc=doc) if doc else ""),
         src_note=src_note,
@@ -3517,6 +3916,23 @@ def _revise(text, data_urls, history, channel=None, at_me=False, doc=None,
     # 漫画——用户「silver 10张 漫画」+ 引用一张图 → 落成 silver-hd 单图
     # （19:44 私聊 455242826 实录）。模板已补这条路，这里接住它。
     # 渠道不进 JSON：`_enqueue_comic` → `_comic_style` 从原话判（silver / anima）。
+    if (data.get("tool") or "").strip() == "generate_comic" and not _comic_requested(text):
+        # 漫画硬白名单（2026-12-04）：带图轮同样只认原话里的显式漫画词。
+        # 原话没要漫画 → 重问一次；还坚持漫画就拿 brief 当提示词改一张。
+        try:
+            again = _extract_json(_ask_image(ask + _COMIC_NOT_ASKED_NOTE))
+        except Exception:
+            log.exception("[direct] 改图重问（原话没要漫画）失败")
+            again = None
+        if again and (again.get("tool") or "").strip() != "generate_comic":
+            log.info("[direct] 模型原判漫画，原话没要漫画 → 改出一张")
+            data = again
+        else:
+            brief = (data.get("brief") or data.get("prompt") or "").strip()
+            if not brief:
+                return "改图请求没解析出来，换个说法再试（如「手改成插兜」）。"
+            log.warning("[direct] 重问后仍要漫画，原话没要 → 按单张改（brief 当提示词）")
+            data = {"prompt": brief}
     if (data.get("tool") or "").strip() == "generate_comic" and channel:
         # 点名渠道最高优先级（2026-10-16 用户拍板，口径与 `_translate` 完全一致，
         # 只是这里的调用可能带图、得按同一形态重放一次识图）。重问后它就落到
@@ -3756,13 +4172,19 @@ def decide(own_text, history, voluntary, data_urls=None, at_me=True,
         return ("游客会话查看（只读）：\n%s/guest-view\n"
                 "打开后输入管理员 QQ，验证码会私聊发给你。" % base)
 
-    # 「提取提示词」直通（2026-10-07 用户拍板收窄到**就这 5 个字**）：命中 →
-    # 把这张图当初真实用的提示词发回去，零 LLM、比让 AI 现推准。
-    # 引用的图带 HT 编号 → 账本直通（这是唯一保留的硬编码，因为它足够确定）。
-    # **其余一切说法**（「我要这个提示词」「这图提示词是什么」「给我词条」…）
-    # 一律交给下面的 AI 判——用户原话：「你永远无法揣测用户意图…你交给大模型，
-    # 至少能覆盖 99%」。模板/工具（`recall_image`）已覆盖这类请求。
-    if _PROMPT_BARE_RE.search(text):
+    # 「只要提示词」统一闸（2026-12-04 用户报的 bug，见 `_asks_prompt_only`）：
+    # 「提取提示词 / 反推提示词 / 反馈提示词 / 给我提示词 / 这图提示词是什么」
+    # 全部走这里，**三段都不入队**——
+    #   ① 账本命中（引用的是自家图，带 HT 编号）→ 发当时真实用掉的那串，零调用；
+    #   ② 本轮有图但账本没中 → 识图模型按 `_TAGS_PROMPT` 反推一段英文；
+    #   ③ 一张图都没有 → 回「把图发我」，明确说这轮没画。
+    # 老版本只有 ①（裸「提取提示词」）和 ②（且要求 `data_urls` 非空），其余说法
+    # 一律掉给 AI，AI 见「提示词」就返回 {"prompt": …} 入队 → 白跑一张。
+    # `_REVERSE_RE` 仍保留在同一个分支里：它管「反推」「反推一下这张图」这种
+    # 没提「提示词」三个字的说法，判据同样是不出图。
+    if (_asks_prompt_only(text)
+            or _REVERSE_RE.search(text)
+            or _REVERSE_ALIAS_RE.search(text)):
         prompt, skill, seed = _ledger_hit(quoted + " " + text)
         if prompt:
             extra = ""
@@ -3772,6 +4194,12 @@ def decide(own_text, history, voluntary, data_urls=None, at_me=True,
                 extra += "种子：" + seed + "\n"
             return ("这张图当初用的提示词：\n" + prompt
                     + ("\n" + extra if extra else ""))
+        if data_urls:
+            tags = _recall_tags(data_urls)
+            if tags:
+                return _reverse_text(tags)
+        # 账本没中、手上也没图：**绝不往下走让模型下单**（这正是用户报的 bug）。
+        return _NEED_IMAGE_FOR_PROMPT
 
     # 渠道识别全部交回模型（2026-12-02 拆闸）：代码不再从原话里抠渠道词、
     # 不做别名匹配 / 拼写猜测，也不按点名渠道提前入队。原话整句交给 AI，

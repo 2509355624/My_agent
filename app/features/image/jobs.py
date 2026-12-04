@@ -2871,7 +2871,7 @@ def process(job):
             try:
                 from app.features.qq import recent as qq_recent
                 qq_recent.note_bot_image(
-                    "%s_%s" % (job.target, job.target_id), names[0],
+                    "%s_%s" % (job.target, job.target_id),
                     prompt=job.prompt or "", skill=job.skill or "",
                     seed=job.seed, tag=job.tag)
             except Exception:                       # noqa: BLE001

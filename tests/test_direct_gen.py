@@ -1810,7 +1810,8 @@ class MasterPromptTest(unittest.TestCase):
         # 同批把【图生图】段从「默认不做、只认点名」翻成「引用图就填」。
         # 2026-11-18：用户拍板把 Qwen/Krea2 渠道规则常驻公共块，8.1k → 9.4k；
         # 前缀每轮全命中，增量几乎免费，所以上限放到 10500。
-        self.assertLess(len(t), 10500, "模板超长了，工具列表应该一句话一个")
+        # 2026-12-04：再抬到 12000（用户明确「允许最大 12000 字」），补 Qwen 能力表。
+        self.assertLess(len(t), 12000, "模板超长了，工具列表应该一句话一个")
 
     def test_comic_tool_is_offered_to_the_ai(self):
         """第三个工具 `generate_comic` 必须在模板里——QQ 的 @ 轮**不跑主
@@ -1972,7 +1973,11 @@ class MasterPromptTest(unittest.TestCase):
         # 常驻公共固定块（约 +1.3k 字），换前缀缓存全量命中、单轮增量几乎为零；
         # 固定块 8.1k → 9.4k。最坏渲染（5 条 300 字用户消息）实测 10080，
         # 仍在「单次请求 1 万 token 以内」的口径里。
-        self.assertLess(len(t), 10500, "整条提示词越过 10500 字预算了")
+        # 2026-12-04：10500 → 12000（**用户拍板**：「我现在允许你最大字数为 12000
+        # 字」）。补的是 Qwen 能力表（动漫转真人 / 风格迁移 / 多图 / 文字，约
+        # 500 字）+ 两条管道的「转真人」路由。用户判断：字数大头本来就在工具
+        # 列表，模板再涨一点换「模型知道渠道能干什么」是值的。
+        self.assertLess(len(t), 12000, "整条提示词越过 12000 字预算了")
 
     def test_prompt_budget_with_a_named_channel(self):
         """点名渠道会额外拼一段「本轮用这个渠道」的话，这一支以前从没测过。
@@ -1991,7 +1996,8 @@ class MasterPromptTest(unittest.TestCase):
 
         with mock.patch.object(direct_gen, "_ask", side_effect=fake_ask):
             direct_gen._translate("moss 画个招牌", hist, skill="moss")
-        self.assertLess(len(seen["c"]), 10500, "点名渠道后越过预算")
+        # 2026-12-04 同上：预算抬到 12000（用户授权），改动原因见上一个用例。
+        self.assertLess(len(seen["c"]), 12000, "点名渠道后越过预算")
     def test_ai_may_reply_instead_of_drawing(self):
         self.assertIn('{"reply"', self._rendered())
 
@@ -2379,6 +2385,8 @@ class ComicRoutingTest(unittest.TestCase):
                                return_value=llm_reply), \
              mock.patch.object(direct_gen.qq_api, "current_quoted_text",
                                return_value=""), \
+             mock.patch.object(direct_gen.qq_api, "current_turn_text",
+                               side_effect=lambda: text or self.TEXT), \
              mock.patch.object(direct_gen.qq_api, "current_session_key",
                                return_value="group_1"), \
              mock.patch.object(gi, "_generate_image",
@@ -2734,6 +2742,37 @@ class DescribeImageTest(unittest.TestCase):
         m_gen.assert_not_called()
 
 
+class FetchFailureReceiptTest(unittest.TestCase):
+    r"""取图失败不许冒充「已入队」（2026-12-04）。
+
+    现场：`generate_image` 的垫图分支取图失败时 `return str(e)`，**不带**
+    `错误：` 前缀，于是 `_enqueue` 判成成功、日志打「直达入队」，再把
+    requests 的原文发进群：
+    `图片下载失败：No connection adapters were found for 'C:\Users\…'`。
+    现在按「取图类失败」兜一道，回一句人话。
+    """
+
+    def _enqueue(self, result):
+        with mock.patch.object(gi, "_generate_image", return_value=result), \
+             mock.patch.object(direct_gen, "_note_desc"):
+            return direct_gen._enqueue("qwen_image_v1", "1girl, solo", "原话",
+                                       source_image=True)
+
+    def test_schema_error_is_not_a_receipt(self):
+        out = self._enqueue(
+            "图片下载失败：No connection adapters were found for "
+            "'C:\\Users\\gjl\\AppData\\Local\\Temp\\wb_qq_img\\x.png'")
+        self.assertEqual(out, "这张图我没取到，让对方把图再发一次就好。")
+
+    def test_regular_error_still_humanized(self):
+        out = self._enqueue("错误：这个渠道没装好。后面还有一堆给模型看的话")
+        self.assertEqual(out, "错误：这个渠道没装好。")
+
+    def test_success_is_untouched(self):
+        out = self._enqueue(RECEIPT)
+        self.assertEqual(out, "")
+
+
 class ReverseTriggerTest(unittest.TestCase):
     """「反推提示词」硬触发（2026-10-07 用户拍板，零 AI 调用）。
 
@@ -2781,17 +2820,18 @@ class ReverseTriggerTest(unittest.TestCase):
         self.assertNotIn("reverse 字段", sent)
 
     def test_tags_prompt_uses_the_unified_vision_spec(self):
-        """反推提示词 = 全站统一那份看图规范 + 一行英文输出。
+        """反推提示词 = 全站统一那份看图规范 + 一段英文描述。
 
-        2026-12-03 用户拍板：他实测有效的那份识图模板当唯一标准，正文照用，
-        只把末尾输出改成英文正向词（中文段落进工作流是污染）。原先那套
-        「服装层叠 / 颜色精确」的附加要求随旧稿一起退掉。
+        2026-12-03 用户拍板：他实测有效的那份识图模板当唯一标准，正文照用。
+        2026-12-04 改口径：**不再强制短 tag 串**——用户原话「tags 算是有问题的，
+        我要求 AI 识别到什么就输出一段」；强制一行标签会把左右位置、谁扶哪、
+        光从哪来这些**关系**整条压掉，反推回去必然对不上原图。
         """
         t = direct_gen._TAGS_PROMPT
         self.assertTrue(t.startswith(direct_gen._VISION_SPEC))
         for word in ("最有辨识度的 3 个特征", "主体与外观", "构图与镜头",
-                     "画面左侧／右侧", "只输出一行英文正向提示词",
-                     "不写中文"):
+                     "画面左侧／右侧", "只输出一段英文描述",
+                     "位置和关系必须写成句子", "不写中文"):
             with self.subTest(word=word):
                 self.assertIn(word, t)
 
@@ -2837,17 +2877,69 @@ class ReverseTriggerTest(unittest.TestCase):
         self.assertIn("logged, miku", out)
         m_describe.assert_not_called()
 
-    def test_no_image_falls_through_to_ai(self):
-        # 只打了「反推提示词」没带图 → 不劫这轮，交回 AI（它会问哪张图）。
-        out, m_describe, _, m_llm = self._decide("反推提示词", urls=())
+    def test_no_image_asks_for_the_source_image(self):
+        """没带图 + 要反推 → 回一句「把图发我」，零 AI、零出图（2026-12-04）。
+
+        老口径是「不劫这轮，交回 AI（它会问哪张图）」。实测这条不可靠：AI 见到
+        「提示词」三个字经常直接返回 `{"prompt": …}` 入队，用户收到的是一张没
+        要的图。用户原话：「他现在很倾向于去出图，但有时候用户其实只是要提示词
+        而已」。所以这里钉死：没图也要拦下，只回话。
+        """
+        out, m_describe, m_gen, m_llm = self._decide("反推提示词", urls=())
+        self.assertEqual(out, direct_gen._NEED_IMAGE_FOR_PROMPT)
         m_describe.assert_not_called()
-        # 关键断言：没被反推分支劫走 —— 走的是 AI 转译（llm 被调用）。
-        m_llm.call_llm.assert_called()
+        m_llm.assert_not_called()
+        m_gen.assert_not_called()
 
     def test_plain_chatter_is_not_hijacked(self):
         for text in ("识别图片", "这画的是什么", "反推的不对", "提取提示词"):
             with self.subTest(text=text):
                 self.assertIsNone(direct_gen._REVERSE_RE.match(text), text)
+
+    def test_fandao_phrasing_hits(self):
+        """「反导」= 反推（2026-12-04 用户口径）。
+
+        群里真实出现过「阿梦：反导提示词」（12-04 13:34 日志），带昵称前缀，
+        整句锚定的 `_REVERSE_RE` 按不住，所以单补一条只认「反导/反推 + 提示词」
+        的窄匹配。同时确认「反推的不对」这类闲聊不被它劫走。
+        """
+        for text in ("反导提示词", "阿梦：反导提示词", "大大怪，反导提示词"):
+            with self.subTest(text=text):
+                out, _, m_gen, _ = self._decide(text)
+                self.assertIn(direct_gen._REVERSE_HEADER, out)
+                m_gen.assert_not_called()
+        for text in ("反推的不对", "反导的不对", "这画的是什么"):
+            with self.subTest(text=text):
+                self.assertIsNone(direct_gen._REVERSE_ALIAS_RE.search(text), text)
+
+
+class PromptOnlyGateTest(unittest.TestCase):
+    """「只要提示词」的判据（2026-12-04 用户报的 bug）。
+
+    真事：用户连着说「反推提示词 / 反馈提示词 / 给我提示词 / 提示词是什么」，
+    大大怪直接下了一单图。判据取保守侧——**整句提到提示词、且不带任何出图
+    动作**才算要词；带「画 / 生成 / 出图 / 重绘」的一律交 AI，因为那才是真下单，
+    拦错的代价比漏拦大。
+    """
+
+    def test_asks_for_prompt_only(self):
+        hits = ("反推提示词", "反馈提示词", "反导提示词", "提取提示词",
+                "提取一下提示词", "给我提示词", "发我提示词", "我要提示词",
+                "提示词给我", "词条发我一份", "提示词是什么",
+                "这张图的提示词", "这图提示词是什么", "提示词。",
+                "大大怪，反推提示词")
+        for t in hits:
+            with self.subTest(text=t):
+                self.assertTrue(direct_gen._asks_prompt_only(t), t)
+
+    def test_drawing_or_editing_words_are_not_caught(self):
+        misses = ("用这段提示词画一张", "反推提示词然后生成", "按这个提示词出图",
+                  "把提示词重绘一版", "帮我改提示词", "优化一下提示词",
+                  "这个提示词好用吗", "提示词翻译成中文",
+                  "反推的不对", "这画的是什么", "")
+        for t in misses:
+            with self.subTest(text=t):
+                self.assertFalse(direct_gen._asks_prompt_only(t), t)
 
 
 class MultiImageReverseTest(unittest.TestCase):
@@ -3374,19 +3466,20 @@ class PromptAskNarrowTest(unittest.TestCase):
         m_gen.assert_called_once()                       # 走 AI 判 → 生图
         self.assertNotIn("这张图当初用的提示词", out)   # 没被直通劫走
 
-    def test_ledger_prompt_still_reaches_the_model(self):
-        """账本提示词没被丢——它作为「最可信旁证」进改图/反推那次调用。
+    def test_ledger_prompt_is_returned_without_llm(self):
+        """「这个提示词是什么」+ 自家图 → 直接回账本那串，AI 一次都不调。
 
-        自家图 → 纯文本调用（`call_llm`），账本原文进 prompt。
+        2026-10-07 版是「账本原文作为旁证送进 AI 调用」；2026-12-04 收回闸门：
+        这类问法交给 AI 会真的下一单图。账本原文照样到用户手上，还更省。
         """
-        _out, _d, m_llm, _gen = self._decide(
+        out, _d, m_llm, _gen = self._decide(
             "这个提示词是什么",
             quoted="HT-20261004-155628-040 · hd_3_clear · seed 1",
             data_urls=["data:image/jpeg;base64,A"],
             lookup_row={"prompt": "1girl, purple twin drills",
                         "skill": "hd_3_clear"})
-        sent = m_llm.call_args[0][0][0]["content"]
-        self.assertIn("1girl, purple twin drills", sent)
+        self.assertIn("1girl, purple twin drills", out)
+        m_llm.assert_not_called()
 
     def test_without_quote_not_hijacked(self):
         # 没引用 +「帮我写提示词 画一只猫」→ 照旧走转译生图，不被劫走
@@ -3444,11 +3537,11 @@ class ViewPromptKeywordTest(unittest.TestCase):
             lookup_row={"prompt": "1girl, test", "skill": "hd_3_clear"})
         self.assertIn("1girl, test", out)
 
-    def test_plain_prompt_question_goes_to_ai(self):
-        """只有「提示词」不含「提取提示词」→ 不触发直通，落进引用图轮（走 AI）。
+    def test_plain_prompt_question_returns_ledger_prompt(self):
+        """「这个提示词是什么」+ 自家图 → 直接回账本那串，不出图。
 
-        账本命中的是**自家图** → 走纯文本改图（`_revise` 不预先识图），所以
-        describe 不调、账本原文当旁证进 AI 调用。
+        2026-10-07 这批是「交回 AI」；2026-12-04 用户改口径：AI 交回去常直接
+        下单，所以收回到代码闸门——账本命中就发原词，一个调用都不烧。
         """
         out, m_describe, m_llm, m_gen = self._decide(
             "这个提示词是什么",
@@ -3456,7 +3549,10 @@ class ViewPromptKeywordTest(unittest.TestCase):
             data_urls=["data:image/jpeg;base64,A"],
             lookup_row={"prompt": "1girl, purple twin drills",
                         "skill": "hd_3_clear"})
-        m_describe.assert_not_called()   # 自家图 → 不预先识图
+        self.assertIn("1girl, purple twin drills", out)
+        m_describe.assert_not_called()
+        m_llm.assert_not_called()
+        m_gen.assert_not_called()
 
     def test_bare_keyword_without_ledger_hit_is_not_hijacked(self):
         """「提取提示词」但引用的不是自家图（账本没中）→ 不劫这轮，照常看图反推。"""
@@ -3479,21 +3575,25 @@ class ViewPromptKeywordTest(unittest.TestCase):
         m_gen.assert_not_called()
         m_llm.assert_not_called()
 
-    def test_other_wordings_go_to_ai(self):
-        """2026-10-07 用户拍板：只有「提取提示词」直通，其余说法全部走 AI。
+    def test_other_wordings_also_return_the_prompt(self):
+        """「给我提示词 / 我要提示词 / 词条发我一份」→ 同样只回词、不出图。
 
-        「给我提示词 / 我要提示词 / 词条发我一份」这类不再零调用直通——它们
-        会落进引用图轮的改图管道（自家图走纯文本修正、别人的图识图），由 AI
-        判是不是在要词条。这里钉住「不被直通劫走」。
+        2026-10-07 用户拍板这批「全部交 AI」；2026-12-04 改口径（原话：
+        「他现在很倾向于去出图，但有时候用户其实只是要提示词而已」）：交回去
+        会真的下一单图，所以收回到代码闸门——账本命中发原词，没图就要图，
+        **两条都不入队**。
         """
         for text in ("给我提示词", "提取一下提示词", "我要提示词",
                      "发我提示词", "提示词给我", "词条发我一份", "提示词。"):
-            out, m_describe, _l, m_gen = self._decide(
-                text,
-                quoted="HT-20261006-191917-458 · jank · seed 1",
-                data_urls=["data:image/jpeg;base64,A"],
-                lookup_row={"prompt": "1girl, kept", "skill": "jank"})
-            self.assertNotIn("1girl, kept", out, text)   # 不再零调用直通
+            with self.subTest(text=text):
+                out, m_describe, m_llm, m_gen = self._decide(
+                    text,
+                    quoted="HT-20261006-191917-458 · jank · seed 1",
+                    data_urls=["data:image/jpeg;base64,A"],
+                    lookup_row={"prompt": "1girl, kept", "skill": "jank"})
+                self.assertIn("1girl, kept", out)
+                m_gen.assert_not_called()
+                m_llm.assert_not_called()
 
     def test_bare_keyword_without_ledger_hit_is_not_hijacked(self):
         """「提取提示词」但引用的不是自家图（账本没中）→ 不劫这轮，照常看图反推。"""
@@ -3593,9 +3693,9 @@ class ReviseChannelListTest(unittest.TestCase):
         就往那条路上跑，`_comic_style` 没点名 anima多图就落 silver 漫画。
         """
         t = direct_gen._REVISE_TEMPLATE
-        for word in ("只有用户明确说了要「漫画 / 连环画 / 多格 / 条漫 / 多图」",
+        for word in ("只有用户原话明说「漫画 / 连环画 / 四格 / 多格 / 条漫 / 分镜」",
                      "「继续出图 / 再出一张 / 接着画 / 换成白色毛衣 / 改个衣服」都不是漫画指令",
-                     "没明说多图漫画就绝不走 generate_comic"):
+                     "没明说漫画就绝不走 generate_comic"):
             with self.subTest(word=word):
                 self.assertIn(word, t)
 
@@ -4803,3 +4903,80 @@ class PrivateKeywordEntryTest(unittest.TestCase):
         """斜杠没废：老用户和群聊照旧。"""
         for t in ("/画廊", "／画廊", "/ 画廊"):
             self.assertIn(self.URL + "/gallery?from=qq", self._decide(t))
+
+
+class StyleChannelExposureTest(unittest.TestCase):
+    """sty 风格渠道族必须对模型可见（2026-12-04）。
+
+    病根：36 条 `sty-*` 渠道落进 skills/ 与白名单后**只走了代码层**，
+    `_MASTER_TEMPLATE` 的《渠道对照表》里 `sty-` 一个字都没有。拆闸后由模型
+    自己填 skill，它翻不到 id，于是「来一张外国小萝莉的图片sty-caramel」被画成
+    `hd_3_curvy`（群 1103174141 实录）。
+
+    两条锁：
+    - 模板常驻一句族说明（模型知道有这一族）；
+    - 原话点名时（英文 id 贴句尾没空格也算）把确切 id 当事实补进提示。
+    """
+
+    def test_template_mentions_the_sty_family(self):
+        self.assertIn("sty-*", direct_gen._MASTER_TEMPLATE)
+
+    def test_hint_gives_the_exact_id_when_the_id_is_typed(self):
+        hint = direct_gen._style_channel_hint("来一张外国小萝莉的图片sty-caramel")
+        self.assertIn("sty-caramel", hint)
+        self.assertIn("焦糖", hint)
+
+    def test_hint_understands_the_chinese_name(self):
+        self.assertIn("sty-caramel", direct_gen._style_channel_hint("焦糖来一张"))
+
+    def test_hint_is_silent_when_no_channel_is_named(self):
+        self.assertEqual(direct_gen._style_channel_hint("画一个女孩"), "")
+
+    def test_hint_reaches_the_prompt(self):
+        seen = {}
+
+        def fake_ask(content):
+            seen["c"] = content
+            return {"tool": "generate_image", "prompt": "x",
+                    "skill": "sty-caramel"}
+
+        with mock.patch.object(direct_gen, "_ask", side_effect=fake_ask):
+            out = direct_gen._translate("来一张外国小萝莉的图片sty-caramel", [])
+        self.assertEqual(out["skill"], "sty-caramel")   # 模型填的值原样放行
+        self.assertIn("原话点了风格渠道：sty-caramel", seen["c"])
+
+
+class AnimeToRealRoutingTest(unittest.TestCase):
+    """「动漫转真人」必须走 qwen 垫图（2026-12-04）。
+
+    病根：Qwen 规则里写着「`realistic` / `photo-realistic` 别写」，路由表里
+    又只有「更精致 → krea2-jiguang」，于是「引用图 + 变真人版」被当成精修，
+    一路出二次元（image_log 实录：真人类请求全落 krea2-jiguang / anima-line，
+    无一走 qwen）。Qwen-Image-Edit 官方能力清单里本来就有「动漫转真人」。
+    """
+
+    def test_qwen_rules_carry_the_capability(self):
+        t = direct_gen._QWEN_RULES
+        self.assertIn("动漫转真人", t)
+        self.assertIn("真实照片", t)
+        # 负面词禁令必须留出口子，否则模型不敢写 real photograph
+        self.assertIn("除外", t)
+
+    def test_both_pipelines_route_it_to_qwen(self):
+        for tpl in (direct_gen._MASTER_TEMPLATE, direct_gen._REVISE_TEMPLATE):
+            self.assertIn("动漫转真人", tpl)
+            self.assertIn("source_image` 填 1 + `skill=qwen_image_v1", tpl)
+
+    def test_translate_returns_qwen_for_a_real_version_request(self):
+        seen = {}
+
+        def fake_ask(content):
+            seen["c"] = content
+            return {"tool": "generate_image", "prompt": "x",
+                    "skill": "qwen_image_v1", "source_image": 1}
+
+        with mock.patch.object(direct_gen, "_ask", side_effect=fake_ask):
+            out = direct_gen._translate("Qwen 变成真人版", [])
+        self.assertEqual(out["skill"], "qwen_image_v1")
+        self.assertIn("动漫转真人", seen["c"])
+
