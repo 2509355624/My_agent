@@ -1477,8 +1477,9 @@ def _skill_param_desc():
             "anima-gloss-2"} <= set(_CHANNELS):
         parts.append("anima线条 / anima 2s / 写实 / 鬼针草 / 肉感 / Clear 二 / "
                      "Soft 二 / Gloss 二 是八个独立渠道，别拆成 anima 加画风。")
-    parts.append("只在用户点名画风、尺寸、渠道时才传；"
-                 "分不清就照 Available Skills 摘要选。")
+    parts.append("平时只在用户点名画风、尺寸、渠道时才传；分不清就照 Available Skills 摘要选。"
+                 "改图那三种例外按 `source_image` 的判据填：改动局部 → `qwen_image_v1`、"
+                 "要更精致 → `krea2-jiguang`、修图 → `qwen-restore`。")
     return "".join(parts)
 
 
@@ -1511,7 +1512,10 @@ tool = {
                   "换不换渠道只看他话里有没有档位名或具体像素：报了档位或像素就传 `hd_3_<画风>`，"
                   "没说画风用 `hd_3_clear`；只说了画质形容词就不换，走默认。\n"
                   "三个备选渠道点名才用，别主动推荐、别当默认。\n"
-                  "- `qwen_image_v1`：要写实照片感、或提示词是一整段自然语言时用。"
+                  "- `qwen_image_v1`：改图的主力渠道——只改这张的某一处（衣服颜色 / 增减衣物 / "
+                  "去衣 / 加删物件 / 表情 / 姿势 / 朝向）就传它 + `source_image=1`，prompt 只写改动那句；"
+                  "改画面里的字也用它。\n"
+                  "另两处用途：要写实照片感、或提示词是一整段自然语言时也用它。"
                   "prompt 写完整主谓宾的句子，不写标签堆、不写负面词、不传 lora；只出单张，要多变体分多次调用。\n"
                   "- `qwen-restore`：只在明说 qwen 修复时传，必须配 `source_image=1`，prompt 可留空。\n"
                   "- moss 系：`moss-qunyou` / `moss-light` / `moss-warm`。说 moss 就传 `moss-qunyou`。\n"
@@ -1549,7 +1553,7 @@ tool = {
             "skill": {"type": "string", "description": _skill_param_desc()},
             "lora": {"type": "string", "description": "可选，用户点名换 lora 时才传。文件名:强度，逗号分隔，如 `x.safetensors:0.8,y.safetensors:0.5`，文件名要完整（.safetensors 结尾），每个渠道 2 个槽"},
             "preset": {"type": "string", "description": "群友自己存的 LoRA 组合，`zdy-` 开头的令牌（如 `zdy-光影`）。原话里出现 `zdy-xxx` 就把整个词原样填进来，不改写、不拆开、不要往 `lora` 里抄——它是一整套槽位，工具会按说话人查库并套用。查不到会返回可用的名字，照转告用户即可。传了 preset 就不用传 lora（预设优先）。"},
-            "source_image": {"type": "string", "description": "参考图，填 1 表示用本轮出现的那张图（优先取对方引用的，其次他自己刚发的；都没有会报错）。\n只管一件事：这张图要不要当底图。以下都不填：\n说哪里不对 / 把 X 改成 Y：先看图，对照原提示词改掉对不上的词，skill 沿用原渠道，prompt 写清改后的物理细节和要保留的部分。\n要另一张画面（换姿势 / 换角度 / 改景别 / 要全身照 / 重画一版）：照这张改词重画，拿原提示词把新需求并进去，沿用原渠道文生图。\n只是点评 / 反推提示词 / 问来头。\n没有引用图、只说换成白裙子，也是文生图，不是图生图。\n填 1 的三种情况：\n改画面里的文字（海报标题、截图数字、招牌、字幕、水印、便签），或点名 qwen / 千问 / 通义：skill=qwen_image_v1，prompt 写清哪里、原文、改成什么、保持原字体字号颜色位置，一次只改一处，末尾补 `keep everything else exactly the same`。\n点名 krea2 极光垫图重画：skill=krea2-jiguang。\n要修图（去糊 / 去噪 / 修清楚，把这张图本身修好、不是重画）：skill=qwen-restore，用户明说 qwen 修复才用，prompt 可留空。\n本机渠道的重绘强度是定死的，传 denoise 也没用。"},
+            "source_image": {"type": "string", "description": "参考图，填 1 表示用本轮那张图当底图。本轮那张图按这个顺序取：对方引用的图 → 他自己刚发的图 → 私聊里他上一条消息发的图 → 你上一次出的图（后两种系统自动接上）；一张都没有会报错。\n判据是「要改哪一层」：\n填 1（留构图）：只改一处——衣服颜色 / 增减衣物 / 去衣 / 加删物件 / 表情 / 姿势 / 朝向 → skill=qwen_image_v1，prompt 只写改动那句，末尾补 `keep everything else exactly the same`；改画面里的文字（海报标题、截图数字、招牌、字幕、水印）也走这条；嫌不够精致（细化 / 更放得开 / 质感差）→ skill=krea2-jiguang，prompt 写要补的细节；修图本身（去糊 / 去噪 / 修清楚，明说 qwen 修复）→ skill=qwen-restore，prompt 可留空。\n不填 1：指出哪里画错了（几只手指 / 手脚崩 / 物件位置不对 / 脸不像）→ 看图改掉对不上的词，skill 沿用原渠道，seed 留空换种子重跑；要另一张画面（换角度 / 换景别 / 要全身照 / 重排构图）→ 照这张的词把新需求并进去，原渠道文生图；只是点评 / 反推提示词 / 问来头。\n用户自己给了提示词就原样用，不改写、不删词。\n本机渠道的重绘强度是定死的，传 denoise 也没用。"},
             "seed": {"type": "integer", "description": "生图种子。平时不传，不传就是随机。范围 0 到 4294967295，格式错或超界会报错，不要猜。\n种子印在图那行 caption 上（编号 · 分辨率 · 渠道 · seed 数字），对方引用那条消息就能带回来。\n用户说同种子重跑、用这个种子再来一张：从 caption 取 seed 原样填回，渠道和提示词都不动。他没说改什么，就一字不改重跑一张。\n他同时说了要改什么（换表情、换衣服），只改那几个词，seed 和渠道照填。\n同一个种子要配同样的提示词、渠道、lora 才画得出同一张图；改提示词重画是构图大体在、细节变。\n只有本机渠道认种子（hd_* / qwen_image_v1 / image_gen_v1 / krea2-* / nffa / moss），skill=nai 传了会被拒。"}
         },
         "required": ["prompt"]

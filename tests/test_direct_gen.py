@@ -1175,11 +1175,11 @@ class QuoteImageIntentTest(unittest.TestCase):
                 m_gen.assert_called_once_with("1girl, solo, blue hair",
                                               skill="cunny", _skip_confirm=True)
 
-    def test_bare_at_with_image_still_returns_reverse_text(self):
-        # 原有行为不回归：引用图 + 裸 @ → 反推文本，不生成。
+    def test_bare_at_with_image_is_not_taken_over(self):
+        # 2026-12-04 口径：纯图 / 只 @ 一个字都不回，接管权交回上层
+        # （拦截在 qq_bot._should_reply，这里只保证管道不擅自反推）。
         out, m_gen = self._decide("", at_me=True)
-        self.assertIn(direct_gen._REVERSE_HEADER, out)
-        self.assertIn("blue hair", out)
+        self.assertIsNone(out)
         m_gen.assert_not_called()
 
 
@@ -1533,13 +1533,12 @@ class RevisionPipelineTest(unittest.TestCase):
         m_gen.assert_not_called()
         m_gen.assert_not_called()
 
-    def test_own_image_bare_at_returns_logged_prompt_zero_calls(self):
-        # 自家图 + 裸 @ → 直接回账本提示词，识图和 LLM 都不调
+    def test_own_image_bare_at_is_not_taken_over(self):
+        # 2026-12-04 口径：只 @ 加个自家图，也算纯图轮，一个字都不回
         out, m_describe, m_llm, m_gen, m_text = self._decide(
             "", quoted="编号 HT-20261005-010329-595", at_me=True,
             lookup_row={"prompt": "logged, miku", "skill": "hd_3_curvy"})
-        self.assertIn(direct_gen._REVERSE_HEADER, out)
-        self.assertIn("logged, miku", out)
+        self.assertIsNone(out)
         m_describe.assert_not_called()
         m_text.assert_not_called()
         m_llm.assert_not_called()
@@ -1610,14 +1609,12 @@ class RevisionPipelineTest(unittest.TestCase):
         self.assertIn("1girl, old", sent)
         m_gen.assert_called_once()
 
-    def test_bare_at_with_image_returns_reverse_text(self):
-        # 2026-10-05 用户口径：引用图 + 只 @（没别的说）→ 反推提示词返回，
-        # 不生成（走 _recall_tags，跟识图配置走）
+    def test_bare_at_with_image_is_not_taken_over(self):
+        # 2026-12-04 口径：引用图 + 只 @（没别的说）也是纯图轮 → 不接管
         out, m_describe, m_llm, m_gen, _ = self._decide(
             "", seen="1girl, solo, blue hair", at_me=True)
-        self.assertIn(direct_gen._REVERSE_HEADER, out)
-        self.assertIn("blue hair", out)
-        self.assertNotIn("provider", m_describe.call_args.kwargs)
+        self.assertIsNone(out)
+        m_describe.assert_not_called()
         m_llm.assert_not_called()
         m_gen.assert_not_called()
 
@@ -2880,11 +2877,11 @@ class MultiImageReverseTest(unittest.TestCase):
                          "1girl, 2girls, 3girls")
         self.assertNotIn("（第", m_gen.call_args.args[0])
 
-    def test_bare_at_reverse_keeps_numbering(self):
-        # 裸 @ + 多图（回给人看的反推文本）保留「（第 N 张）」序号
+    def test_bare_at_with_images_is_not_taken_over(self):
+        # 2026-12-04 口径：多张纯图 + 裸 @ 同样不接管，连反推都不做
         out, m_gen = self._decide(
             "", ["a", "b"], ["tags one", "tags two"])
-        self.assertIn("（第 2 张）tags two", out)
+        self.assertIsNone(out)
         m_gen.assert_not_called()
 
 
@@ -2911,16 +2908,18 @@ class BareImageTest(unittest.TestCase):
                                     at_me=at_me)
         return out, m_describe, m_gen
 
-    def test_placeholder_only_image_reverse_not_generate(self):
+    def test_placeholder_only_image_is_not_taken_over(self):
+        # 2026-12-04 口径：纯图连反推都不做，识图都不调、绝不入队
         out, m_describe, m_gen = self._decide("[图片]")
-        m_gen.assert_not_called()                # 绝不入队
-        m_describe.assert_called_once()          # 反推只花一次识图
-        self.assertIn("反推", out)
-
-    def test_multiple_placeholders_still_reverse(self):
-        out, _m_describe, m_gen = self._decide("[图片] [图片] ")
+        self.assertIsNone(out)
         m_gen.assert_not_called()
-        self.assertIn("反推", out)
+        m_describe.assert_not_called()
+
+    def test_multiple_placeholders_still_not_taken_over(self):
+        out, m_describe, m_gen = self._decide("[图片] [图片] ")
+        self.assertIsNone(out)
+        m_gen.assert_not_called()
+        m_describe.assert_not_called()
 
     def test_image_plus_real_opinion_still_generates(self):
         # 图 + 真实意见（「[图片] 手改成插兜」是带图消息的正文形态）→
@@ -3543,7 +3542,7 @@ class ReviseChannelListTest(unittest.TestCase):
         """加了清单别把 `.format` 的花括号写坏（模板里 JSON 示例是转义过的）。"""
         out = direct_gen._REVISE_TEMPLATE.format(
             escape="", search="", anchor_note="n", last_skill="jank",
-            last_prompt="p", recent="", lang="l",
+            last_prompt="p", recent="", lang="l", src_note="",
             text="silver 生成")
         self.assertIn("silver", out)
 

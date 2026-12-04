@@ -1966,38 +1966,41 @@ _MASTER_TEMPLATE = (
     "用户说「再来一张、换一张、再来一版」时：保持同一主题、同一角色、同一服装、"
     "同一场景和风格，**换姿势、换构图或换镜头**（站姿换坐姿、半身换全身、正面换侧身），"
     "在上一张的词上改写，`seed` 留空让系统换种子。\n"
-    "用户没引用图、直接说「换成白裙子」→ 这是**改提示词重新文生图**，不是图生图："
-    "把上一张词里对应的服装段替换掉，其余保留，渠道沿用上一张。\n"
-    "引用图 + 说「哪里不对 / 把 X 改成 Y」→ **不垫图**：先看图、再改对不上的"
-    "那几个词，`seed` 留空换种子重跑，还是文生图。见下一节。\n"
+    "用户说了「换成白裙子」这类只改一处的：**手上有这张图**就按下一节第 1 条走 "
+    "qwen 垫图；手上没有图（纯文字追述上一张）才在上一张的词上改，渠道沿用上一张。\n"
     "\n"
     "### 带图轮怎么走\n"
     "\n"
-    "1. 引用图（自家带编号 / 对方自己发的）+ 说「哪里不对 / 把 X 改成 Y」→ "
-    "`source_image` 留空，**不垫图**。先看图、再对照原来的提示词，"
-    "改掉对不上的那几个词，`skill` 沿用原渠道，`seed` 留空（自动换种子重跑一张）。\n"
+    "先判这是**改这一张的某一处**、还是**要一张新的**，再定垫不垫图。\n"
     "\n"
-    "2. 要另一张画面（换姿势 / 换角度 / 改景别 / 要全身照 / 重画一版 / "
-    "同样感觉再来一张）→ `source_image` 留空，拿那张图当初的词把新需求并进去，"
-    "用原渠道文生图重画。自家图从账本取原词和原渠道，别人的图看画面反推。\n"
+    "1. 只改这一张的一处、画面大体不变——衣服颜色 / 增减衣物 / 去衣 / 加删物件 / "
+    "表情 / 姿势 / 朝向（例「让这个角色蹲下来」「把衣服换成红色」）→ "
+    "`source_image` 填 1 + `skill=qwen_image_v1`。prompt 只写改动那一句，"
+    "末尾补 `keep everything else exactly the same`。\n"
     "\n"
-    "3. 改**画面里的文字**（海报标题 / 封面字、截图上的粉丝数或数字、招牌、"
-    "字幕、水印、便签），或对方点名 qwen / 千问 / 通义 → `source_image` 填 1 + "
-    "`skill=qwen_image_v1`（1248 面积档 / denoise 1.0 / 直出 1024×1536 不放大）。"
-    "prompt 写「哪里、原文、改成什么、保持原来的字体 / 字号 / 颜色 / 位置不变」，"
-    "一次只改一处，末尾补 `keep everything else exactly the same`。\n"
+    "2. 嫌它不够精致——「细化 / 更细 / 更放得开 / 再修一遍 / 质感差」→ "
+    "`source_image` 填 1 + `skill=krea2-jiguang`（保构图、重画细节）。\n"
     "\n"
-    "4. 对方点名 krea2 极光垫图重画 → `source_image` 填 1 + `skill=krea2-jiguang`"
-    "（denoise 0.6，保构图换细节）。\n"
+    "3. 指出**哪里画错了**——几只手指、手脚崩、某物件位置不对、脸不像 → "
+    "`source_image` 留空，**不垫图**。照原提示词改掉对不上的那几个词，"
+    "`skill` 沿用原渠道，`seed` 留空换种子重跑。\n"
     "\n"
-    "5. 「修复」（引用图 + 说「qwen修复 / 修清楚 / 去糊」）是修这张图本身、"
-    "不是重画：`skill=qwen-restore` + `source_image` 填 1。带引用图且原话里有 "
-    "「qwen修复」时代码已经直接入队、轮不到你填参数。\n"
+    "4. 要**另一张画面**——换角度 / 换景别 / 要全身照 / 重排构图 → "
+    "`source_image` 留空，拿原词把新需求并进去，用原渠道文生图重画。\n"
     "\n"
-    "6. 只是评价这张图 / 只要反推提示词 → `source_image` 留空，本轮不画。"
-    "一张引用图都没有、对方却明说「图生图 / 垫图」→ 回一句「把你要改的那张图"
-    "引用一下（或直接发上来），我再动手」，走 `{{\"reply\": \"…\"}}` 那一态，"
-    "本轮不写 prompt。\n"
+    "5. 改**画面里的文字**（海报标题 / 封面字、截图上的粉丝数或数字、招牌、"
+    "字幕、水印、便签），或对方点名 qwen / 千问 / 通义 → 同第 1 条，"
+    "`source_image` 填 1 + `skill=qwen_image_v1`。"
+    "prompt 写「哪里、原文、改成什么、保持原来的字体 / 字号 / 颜色 / 位置不变」。\n"
+    "\n"
+    "6. 「修复」（说「qwen修复 / 修清楚 / 去糊」）是修这张图本身、不是重画："
+    "`skill=qwen-restore` + `source_image` 填 1。\n"
+    "\n"
+    "7. 只是评价这张图 / 只要反推提示词 → `source_image` 留空，本轮不画。"
+    "用户自己给了提示词（英文串 / tag）→ 原样放进 prompt，不改写、不删词。\n"
+    "\n"
+    "8. 一张图都没有、对方却明说「图生图 / 垫图」→ 回「把要改的那张图引用一下"
+    "或发上来，我再动手」，本轮不画。\n"
     "\n"
     "## 二、怎么设计提示词\n"
     "\n"
@@ -2221,6 +2224,7 @@ _REVISE_TEMPLATE = (
     "你是生图提示词修正器。用户引用一张图并提出要求（也可能只是让你看看、"
     "或问你点别的）。只输出 JSON 本体，格式：{{\"skill\": \"渠道id\", \"prompt\": "
     "\"修正后的完整英文提示词\", \"source_image\": 1}}（用不上的参数一律省略）\n"
+    "{src_note}"
     # ── 漫画（2026-10-16）──────────────────────────────────────────
     # 改图管道原先**根本没有** `generate_comic` 这条路，模型物理上吐不出漫画：
     # 带引用图 +「silver 10张 漫画」→ 落成 silver-hd **单图**（19:44 私聊
@@ -2251,16 +2255,29 @@ _REVISE_TEMPLATE = (
     "- 先看清楚画面（人物、发色发型、瞳色、表情、服装、姿势、场景），"
     "prompt 必须覆盖画面全部要点，用户没提到的细节原样保留\n"
     "- 原提示词{anchor_note}：与画面冲突时，一律以画面为准\n"
-    "- **渠道铁律（2026-11-29 用户拍板）：引用图 = 用那张图自己的渠道。**\n"
-    "  用户没明确点名别的渠道时，skill **必须填原渠道**（就是上面「原提示词（渠道 X）」"
-    "那行的 X；自家图从账本拿），把新需求并进原提示词重跑——不许因为没点名就留空。"
-    "只有用户真的点名了别家（如「krea2极光」「anima线条」）才填点名的那个；"
-    "引用的不是自家图、账本里也查不到原渠道时，skill 才留空。\n"
+    # 2026-12-04 用户拍板：渠道不再一律「沿用原渠道」，改按「改哪一层」定——
+    # 只改局部是 qwen 垫图、指出错误是原渠道改词重跑、要更精致是极光垫图。
+    "- **渠道和垫不垫图，按「要改哪一层」定（2026-12-04 用户拍板）：**\n"
+    "  ① 只改这一张的某一处、画面大体不变——衣服颜色 / 增减衣物 / 去衣 / 加删物件 / "
+    "表情 / 姿势 / 朝向（例「让这个角色蹲下来」「去掉内裤」）→ `source_image` 填 1 + "
+    "`skill=qwen_image_v1`，prompt 只写改动那一句，末尾补 "
+    "`keep everything else exactly the same`；\n"
+    "  ② 要更精致——细化 / 更细 / 更放得开 / 质感差 / 再修一遍 → `source_image` 填 1 + "
+    "`skill=krea2-jiguang`（保构图重画细节）；\n"
+    "  ③ 指出哪里画错了——几只手指、手脚崩、物件位置不对、脸不像 → `source_image` 留空，"
+    "照原提示词改掉对不上的那几个词，`skill` 沿用原渠道，`seed` 留空换种子重跑；\n"
+    "  ④ 要另一张画面——换角度 / 换景别 / 要全身照 / 重排构图 → `source_image` 留空，"
+    "把原词和新需求并起来，原渠道文生图；\n"
+    "  ⑤ 用户**点名**渠道（如「krea2极光」「anima线条」「换成 silver」）→ 照他点的填，"
+    "压过上面全部默认；用户自己给了提示词就原样用，不改写、不删词。\n"
+    "- **引用图 = 用那张图自己的渠道**：用户没点名渠道 + 有引用图 → skill 填原渠道，"
+    "不许因为没点名就留空；只有用户真的点名了别家才换。"
+    "引用的不是自家图、账本里也查不到原渠道、又没有 ①②④ 里明确的一层时，skill 才留空。\n"
     # 渠道清单必须写在这里：改图管道不走 `_MASTER_TEMPLATE`，模板里没有 id
     # 表时模型听不懂「换 silver」，只会沿用原渠道（2026-10-06 19:22 群
     # 580929233 实录：引用图 +「silver 生成」→ 又跑了一次 jank）。
     "- 渠道 id 只有这些（用户点名换渠道时照左边说的话填右边那个）：\n"
-    "  **用户没点名渠道 + 有引用图 → skill 填原渠道（见上面铁律）**；"
+    "  **用户没点名渠道时按上一段的 ①～④ 定；确实判不出改的是哪一层，才沿用原渠道**；"
     "只有没引用图、确实无从判断时才留空走默认；\n"
     "  anima（= 三档）= hd_3_<画风>（末尾带 2x 像素放大 → 3072×4608；"
     "画风只有 clear/soft/gloss/curvy 四种，例「anima gloss」= hd_3_gloss，"
@@ -3395,10 +3412,19 @@ def _revise(text, data_urls, history, channel=None, at_me=False, doc=None,
     #      重启不丢）+ 会话最近一次生图（当**事实**写进模板 `{recent}`），
     #      判「重跑还是改」的活交回模型。代价 = 多 1 次 LLM（+1~2 秒）。
     last = _last_job(session_key)
+    src = qq_api.current_image_source()
     anchor_prompt, anchor_skill, _anchor_seed = _ledger_hit(quoted + " " + text)
     own = bool(anchor_prompt)        # 引用的**是不是自家图**（账本命中）
+    # 图是机器人上一张出的（2026-12-04）：那张的词就是最可信的底稿，比
+    # 「本会话最近一次生图」这条旁证更硬——它就是这一张。
+    if not own and src == "bot" and last:
+        anchor_prompt = last.get("prompt") or ""
+        anchor_skill = last.get("skill") or ""
+        own = bool(anchor_prompt)
     if own:
-        anchor_note = "是这张图当时的真实提示词（账本可查），最可信"
+        anchor_note = ("是这张图当时的真实提示词（就是你自己上一张出的），最可信"
+                       if src == "bot" else
+                       "是这张图当时的真实提示词（账本可查），最可信")
         # 2026-12-01：把「这张当时用的渠道」也当事实说出来，不设闸门。
         # 用户原话：「不要用代码硬闸门，得跟 AI 说一下用户之前用过什么渠道」。
         if anchor_skill:
@@ -3415,8 +3441,17 @@ def _revise(text, data_urls, history, channel=None, at_me=False, doc=None,
             "本会话最近一次生图（**可能**就是引用的这张，也可能无关，自己判）：\n"
             "渠道 %s\n提示词：%s\n" % (last["skill"], last["prompt"])
             if last else "")
+    if src == "user_slot":
+        src_note = ("这张图是对方**上一条消息里发来的**——这一轮他没重新发、也没引用"
+                    "它，说的就是这一张。\n")
+    elif src == "bot":
+        src_note = ("这张图**就是你上一次出的那张**——对方没重新发、也没引用，"
+                    "他说的就是这张。\n")
+    else:
+        src_note = ""
     ask = _REVISE_TEMPLATE.format(
         search=(_SEARCH_HEADER.format(doc=doc) if doc else ""),
+        src_note=src_note,
         anchor_note=anchor_note,
         last_skill=anchor_skill,
         last_prompt=anchor_prompt,
@@ -3671,16 +3706,12 @@ def decide(own_text, history, voluntary, data_urls=None, at_me=True,
     # 这里让它继续走下面的默认 `_translate`，由 AI 拿引用正文判「照着画 / 回话」。
     if not text and not data_urls and not quoted:
         return None
-    # 只发图、没说话（_IMG_ONLY_RE 把正文归一成空）→ 反推这张图的提示词。
-    # 自家图先查账本（零调用最准），别人的图才识图（1 次）。
-    # ⚠️ 2026-10-07：用户明确要求**保留**这条行为（群里单发图 = 想要词条）。
-    # 私聊场景的「裸图不触发」改在 `_should_reply`（私聊只认文本）里拦，
-    # 不走这里——这里照旧反推，别动。
+    # 只发图、没说话 → 不接管（2026-12-04 用户拍板：纯图消息一个字都不回，
+    # 私聊群聊同一口径，拦截点在 qq_bot._should_reply / _run_turn）。2026-10-07
+    # 这条原会把纯图直接反推成提示词；现在要反推得把话说出来（「反推这张」），
+    # 由下面的模型分支判。
     if not text and data_urls and ENABLED and not voluntary:
-        own_prompt, _skill, _own_seed = _ledger_hit(quoted)
-        if own_prompt:
-            return _reverse_text(own_prompt)
-        return _reverse_text(_recall_tags(data_urls))
+        return None
     if not ENABLED:
         return None
     # 主动接话轮（没人 @ 它）不进管道，行为维持原样。
@@ -3773,6 +3804,11 @@ def decide(own_text, history, voluntary, data_urls=None, at_me=True,
         # 抢先反推入队（2026-12-02 拆闸）。
         reply = _revise(text, data_urls, history, channel=None, at_me=at_me,
                         doc=doc, provider=provider, model=model, strict=strict)
+        # 这张图是「补上来的」（对方上一条消息里的 / 机器人上一张出的）时，
+        # 模型判这轮不是改图就交回上层正常回话——对方说的本来就可能是别的
+        # 事，不该被悄悄吞掉（2026-12-04）。
+        if reply is None and qq_api.current_image_source():
+            return None
         return reply if reply is not None else ""
 
     # ── 成品提示词轮（带 NAI 权号 `::`）：过一次 AI，权号语法一个字不许动 ──
