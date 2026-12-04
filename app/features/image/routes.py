@@ -1312,22 +1312,18 @@ def _web_decide(text, skill, hist, ctx):
     # 任何出错提示。宁可让他重点一次，也别给一张错图。
     if not anchor and (ctx.get("refs") or []) and not ctx.get("images"):
         raise RuntimeError("这张图没读到，重发一次")
-    if ctx.get("images") and not anchor:
-        # 上传图 / 画廊「画同款」：**一次**多模态调用（2026-11-27）。
-        # 图跟着 prompt 一起进识图模型，模型边看边按用户要求写词，直接入队。
-        # 不再让前端先识一遍、后端再转一遍——那两次里第二次根本没看到图。
-        tags = dg._tags_with_request(ctx["images"], text)
-        if not tags:
-            raise RuntimeError("这张图没读出来，换个说法再发一次")
-        got = {"skill": use or "", "prompt": tags}
-    else:
-        # 2026-12-01 用户拍板：网页只产出一条提示词、渠道又已由界面定死，
-        # 没必要吃 QQ 那条 9.7k 字符的主模板（渠道表 / 漫画契约 / 群聊规则 /
-        # 角色库 / 搜索全在里面）。改走轻模板：输入约 1k 字符。带引用时只把
-        # 原词当【引用原词】交给它改写，渠道仍由界面（`use`）决定。
-        got = dg._web_translate(text, hist, skill=use or None,
-                                provider=provider, model=model, strict=strict,
-                                anchor=anchor or None)
+    # 2026-12-03 用户拍板：三个场景（只传图 / 只写字 / 图+字）统一到同一份
+    # 轻模板、同一个模型、一次调用。带图时图跟着文本进主模型，模板里挂全站
+    # 统一那份看图规范（`direct_gen._VISION_SPEC`）；没图就不挂那一节。
+    # 不再分流到独立识图模型的 `_tags_with_request`，也不再吃 QQ 那条 9.7k
+    # 主模板（渠道表 / 漫画契约 / 群聊规则 / 角色库 / 搜索都在里面）。
+    # 引用那轮不带图：引用的是那张图当初的提示词，当【引用原词】交给它改写。
+    got = dg._web_translate(text, hist, skill=use or None,
+                            provider=provider, model=model, strict=strict,
+                            anchor=anchor or None,
+                            images=(None if anchor else ctx.get("images")))
+    if not got and ctx.get("images") and not anchor:
+        raise RuntimeError("这张图没读出来，换个说法再发一次")
     if not got:
         # 模型没交作业（空返回 / JSON 没解析出来）。这是可用性问题，不是它
         # 判「不画」——判不画会走下面的 reply。重来一次比出一张错图强。

@@ -786,68 +786,65 @@ def _run_raw(prompt, skill):
 
 
 def _run_channel(prompt, skill, image="", tags=None):
-    """官方渠道出图：走 direct_gen 的「中文需求 → prompt → 入队」闭环。
+    """官方渠道出图：复用网页工作台那份轻模板，**一次调用**出词。
 
-    和 QQ 里发「渠道名 + 需求」完全等价：`_translate` 用 LLM 把中文需求转成
-    英文 tag，`_enqueue` 入队出图、结果推回 QQ。渠道已由卡片定死（skill 非空
-    = 点名渠道最高优先级）。
+    2026-12-03 用户拍板：跑图台跟网页工作台本质相同——渠道由界面定死，
+    模型只负责写那一条提示词。所以不再「先 _recall_tags 反推、再 _translate
+    转译」两次调用：
 
-    image 非空（用户上传了图）= 先 `_recall_tags` 反推出英文提示词，跟用户写的
-    需求拼一起再转译。这是「看图说话」，**不是图生图垫图**（用户拍板）。
+      - 带图：图跟文字一起进主模型，模板里挂统一那份看图规范，一次成词
+      - 不带图：同一份模板走纯文本
 
-    tags 非 None（批量「一图多风」）= 反推**已经做过了**，直接用这段英文，
-    不再对同一个 image 再反推一遍（反推是整条链里最贵的一步，5 个渠道共用
-    一张参考图时重复反推等于白烧 4 次）。
+    模型跟着 QQ agent 选的（管理页「QQ 机器人」那个 provider/model），与
+    工作台对齐；此前裸调 _translate 会落到 .env 全局默认链，管理页切换对它
+    不生效。
+
+    tags 非 None（批量「一图多风」）= 反推已经做过，5 个渠道共用那段英文，
+    不再重复带图；仍走同一条模板。
+
+    渠道由卡片定死：模型自己填的 skill 一律不算数。
     """
     from app.features.image import direct_gen as dg
+    from app.config import QQ_AGENT_ID
     if tags is not None:
-        # 反推结果由调用方给（批量共用一张参考图时只推一次）。
-        _tags = tags
+        _tags, urls = str(tags).strip(), None
     elif image:
-        try:
-            # 反推：图 → 英文混合式提示词（标签打底 + 短语补关系）。失败不
-            # 阻断——图反推不出还能靠用户写的需求文生图，别让一张读不出的图
-            # 把整单掐死。
-            _tags = dg._recall_tags([image], numbered=False)
-        except Exception:
-            log.warning("跑图台反推失败，退回纯文生图", exc_info=True)
-            _tags = ""
+        _tags, urls = "", [image]
     else:
-        _tags = ""
-    # 反推出的英文提示词是「画面事实」，用户需求是「想要的效果」，两句都交给
-    # _translate 一起转译（引用图 + 需求 在 QQ 里也是这么合并的）。
-    text = (prompt or "")
-    if _tags:
-        _tags = str(_tags).strip()
-        text = (_tags + ("。" if not _tags.endswith((".", "，", ",")) else "")
-                + (("\n用户想要：" + prompt) if text else ""))
-    trans = dg._translate(text, history=[], skill=skill)
-    if not trans:
+        _tags, urls = "", None
+    text = (prompt or "").strip()
+    if _tags and text:
+        text = _tags + "。用户想要：" + text
+    elif _tags:
+        text = _tags
+    try:
+        provider, model, strict = dg._llm_target(QQ_AGENT_ID)
+    except Exception:                  # noqa: BLE001
+        provider, model, strict = None, None, False
+    got = dg._web_translate(text, history=[], skill=skill, images=urls,
+                            provider=provider, model=model, strict=strict)
+    if not got:
         return "错误: 提示词转译没成功，再试一次。"
-    if "reply" in trans:
-        # 模型判断这轮不用画（比如问渠道本身的事）。这在批量里是「这一格没
-        # 排上」，必须以「错误」开头，否则 `_run_batch` 会拿它当成功打绿勾、
-        # sent+=1，用户看到「5 张全排上」实际少一张（2026-11-26 查证）。
-        return "错误: 这一格没排上——" + (str(trans["reply"] or "").strip()
+    if "reply" in got and not got.get("prompt"):
+        # 模型判断这轮不用画（比如问渠道本身的事）。批量里这是「这一格没排
+        # 上」，必须以「错误」开头，否则 _run_batch 会当成功打绿勾、sent+=1，
+        # 用户看到「5 张全排上」实际少一张（2026-11-26 查证）。
+        return "错误: 这一格没排上——" + (str(got.get("reply") or "").strip()
                                      or "模型判断不用画")
-    if "skill" in trans:
-        # 出图任务：用转译出的 skill/prompt 入队。skill 可能被模型改成别的
-        # 渠道，但点名渠道是最高优先级，_translate 里已把话说死，这里照单入队。
-        # skip_dup=True：跑图台连排 5 张同渠道同提示词（种子各不同）是抽卡，
-        # 不是模型的重复误提交——查重守卫只管 QQ 对话那条路（2026-11-26）。
-        out = dg._enqueue(trans["skill"], trans["prompt"], text,
-                          skip_dup=True)
-        # enqueue 的拒收（在途满 / 队列满 / 重渠道满）返回的是**不带前缀**的
-        # 人话，direct_gen._enqueue 只在「错误：」开头时才认失败——原样返回
-        # 会被 _run_batch 当成入队成功、打假绿勾、回执报「都排上了」。
-        # 这里翻成带前缀的一句（只截第一句，去掉尾巴那句喂模型的指令），
-        # 让批量回执如实显示「X 张没排上：这个会话已经排着 5 张了」。
-        # 入口 api_gen_many 已前置拦大额超额；这道兜住并发/单张路径的拒收。
-        if (out and not out.startswith("错误")
-                and "已经排着" in out):
-            return "错误：" + out.split("。")[0].strip() + "。"
-        return out
-    return "错误: 提示词转译结果看不懂，再试一次。"
+    out_prompt = str(got.get("prompt") or "").strip()
+    if not out_prompt:
+        return "错误: 提示词转译结果看不懂，再试一次。"
+    # skip_dup=True：跑图台连排 5 张同渠道同提示词（种子各不同）是抽卡，
+    # 不是模型的重复误提交——查重守卫只管 QQ 对话那条路（2026-11-26）。
+    out = dg._enqueue(skill, out_prompt, text, skip_dup=True)
+    # enqueue 的拒收（在途满 / 队列满 / 重渠道满）返回的是不带前缀人话，
+    # _enqueue 只在「错误：」开头时才认失败——原样返回会被 _run_batch 当成
+    # 入队成功、打假绿勾、回执报「都排上了」。这里翻成带前缀的一句，让批量
+    # 回执如实显示「X 张没排上：这个会话已经排着 5 张了」。
+    if (out and not out.startswith("错误")
+            and "已经排着" in out):
+        return "错误：" + out.split("。")[0].strip() + "。"
+    return out
 
 
 def _notify_fail(target, target_id, msg):

@@ -2783,18 +2783,18 @@ class ReverseTriggerTest(unittest.TestCase):
         self.assertEqual(sent, direct_gen._TAGS_PROMPT)
         self.assertNotIn("reverse 字段", sent)
 
-    def test_tags_prompt_asks_for_layering_and_exact_colors(self):
-        """反推提示词必须包含层叠关系与颜色精度两条（2026-11-25 用户拍板）。
+    def test_tags_prompt_uses_the_unified_vision_spec(self):
+        """反推提示词 = 全站统一那份看图规范 + 一行英文输出。
 
-        生图管道走 `_TAGS_PROMPT`（代码内置），读不到 `agents/qq/settings.json`
-        里的 `vision_prompt`。两边口径不同，群友看到的反推就会「怪」：
-        衣层被摊平、深紫黑被判成 dark brown。这里锁住两条口径同步。
+        2026-12-03 用户拍板：他实测有效的那份识图模板当唯一标准，正文照用，
+        只把末尾输出改成英文正向词（中文段落进工作流是污染）。原先那套
+        「服装层叠 / 颜色精确」的附加要求随旧稿一起退掉。
         """
         t = direct_gen._TAGS_PROMPT
-        for word in ("服装**必须写出层叠关系**", "worn over",
-                     "颜色要**精确到能对上原图**", "不要用 brown 代紫",
-                     "dark purple ribbon bow at the collar",
-                     "落不了地的修饰"):
+        self.assertTrue(t.startswith(direct_gen._VISION_SPEC))
+        for word in ("最有辨识度的 3 个特征", "主体与外观", "构图与镜头",
+                     "画面左侧／右侧", "只输出一行英文正向提示词",
+                     "不写中文"):
             with self.subTest(word=word):
                 self.assertIn(word, t)
 
@@ -3734,18 +3734,18 @@ class MossPlainChannelTest(unittest.TestCase):
             with self.subTest(word=word):
                 self.assertIn(word, md)
 
-    def test_tool_prompt_param_says_no_layout_json_on_qq(self):
-        """主 agent 走 `generate_image` 那条路看不到 `chan_hint`，得写在参数说明里。
+    def test_tool_prompt_param_no_longer_carries_moss_rules(self):
+        """2026-12-03 用户拍板：moss 的专属说明从工具描述里整段删除。
 
-        **2026-10-28 晚口径反转**：QQ 侧**不排字**。用户原话「qq侧是不需要 moss
-        叠加很长的规则的，qq侧就是正常跑单个图而已」，`agents/qq/image_guide.md`
-        第七章已经删掉整套 Layout JSON 规则；工具描述原来还在教 AI 排版，两处
-        互相矛盾（同一天查出来的坑）。这里钉住新口径，别再退回去。
+        原话「moss 系列不需要额外强调，多此一举，用户有什么需求会自己说的」。
+        moss 渠道本身仍在 Available Skills 里，AI 知道有这个渠道；排版细则
+        （气泡 / Layout JSON）由漫画台 `moss_comic.py` 自动注入 `SKILL.comic.md`，
+        不靠这份共享模板。这里钉住「别再塞回来」。
         """
         desc = gi.tool["parameters"]["properties"]["prompt"]["description"]
-        for word in ("moss-qunyou", "双引号", "不要写 Layout JSON", "漫画台"):
+        for word in ("Layout JSON", "双引号", "招牌"):
             with self.subTest(word=word):
-                self.assertIn(word, desc)
+                self.assertNotIn(word, desc)
 
 
 class WorkflowParamsTest(unittest.TestCase):

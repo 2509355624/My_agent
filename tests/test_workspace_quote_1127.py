@@ -72,6 +72,7 @@ class TestQuoteSkipsImageToImage(unittest.TestCase):
 
         def fake_translate(text, hist, **kw):
             calls["anchor"] = kw.get("anchor")
+            calls["images"] = kw.get("images")
             return {"skill": skill, "prompt": "1girl, front view, jk uniform"}
 
         def fake_revise(*a, **kw):
@@ -104,13 +105,15 @@ class TestQuoteSkipsImageToImage(unittest.TestCase):
                          "引用不该带图生图源图")
 
     def test_uploaded_image_goes_through_one_shot(self):
-        """相册上传（没有 anchor）：图 + 需求**一次**出词，不进改图管道。
+        """相册上传（没有 anchor）：图 + 需求走同一份轻模板，一次出词。
 
-        2026-11-27 用户拍板：以前这里走 `_web_revise`（识图 + 改词 + 判垫图），
-        现在直接交给多模态模型一次搞定。
+        2026-12-03 用户拍板：三个场景统一模板、统一模型。图作为 images
+        交给 `_web_translate`，不再分流到独立识图模型，也不进改图管道。
         """
         calls = self._decide({"images": ["data:image/png;base64,AAA"]})
-        self.assertTrue(calls.get("tags"))
+        self.assertEqual(calls.get("images"), ["data:image/png;base64,AAA"])
+        self.assertIsNone(calls.get("anchor"))
+        self.assertNotIn("tags", calls)
         self.assertNotIn("revise", calls)
 
 

@@ -398,15 +398,15 @@ class I2IWorkflowShapeTest(unittest.TestCase):
         self.assertEqual(
             gi._I2I_SKILLS,
             gi._I2I_ANIMA_SKILLS + gi._I2I_LLLITE_SKILLS
-            + ("qwen_image_v1", "qwen-charsheet", "qwen-restore",
+            + ("qwen_image_v1", "qwen-restore",
                "krea2-jiguang"))
-        self.assertEqual(len(gi._I2I_SKILLS), 22)
+        self.assertEqual(len(gi._I2I_SKILLS), 21)
         # 两组机制不许重叠：同一份骨架不可能既删 EmptyLatentImage 又留着它
         self.assertEqual(
             set(gi._I2I_ANIMA_SKILLS) & set(gi._I2I_LLLITE_SKILLS), set())
         for skill in ("anima_clear", "anima_curvy", "hd_fast_clear",
                       "hd_2_curvy", "qwen_image_v1", "krea2-jiguang",
-                      "qwen-charsheet", "qwen-restore"):
+                      "qwen-restore"):
             self.assertIn(skill, gi._I2I_SKILLS)
         for skill in ("krea2", "krea2-mingyin", "qwen-hd", "qwen30",
                       "image_gen_v1", "nffa", "miao", "cunny"):

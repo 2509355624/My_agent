@@ -783,34 +783,30 @@ _QA_LAST = {}
 # 结构上就表达不出来。混合式两边都安全：SD 系退化成标签不崩，Qwen 系吃满。
 # 顺序照 `skills/ai-prompts/references/models.md` §Anima（主体→服装→动作→
 # 场景→构图）与 §Qwen-Image（分区游走、方位短语开头）合起来排。
+# 2026-12-03 用户拍板：看图规范全站统一到用户实测有效的那一份（原是他写在
+# 管理页的识图模板），正文一字不动，只把末尾的输出形态改成一行英文正向词——
+# 反推结果要直接进生图队列，中文段落进工作流就是污染。
+_VISION_SPEC = (
+    "请根据附件图片，逆推一份可直接用于生图的提示词。"
+    "目标是尽量复现画面，不是猜测原始提示词。\n\n"
+    "先抓住这张图最有辨识度的 3 个特征，再按「主体与外观 → 姿势和道具 → "
+    "构图与镜头 → 场景和光影 → 画风与材质」写正向提示词。\n\n"
+    "具体要求：\n"
+    "- 用「画面左侧／右侧」标注位置；区分画面左右和人物自身的左右。"
+    "明确人物朝向、视线、手放在哪里、道具与谁接触。\n"
+    "- 写清画幅、取景到哪里、哪些物体被裁切，以及前景、中景和背景的关系。"
+    "别把目测角度写成实测参数。\n"
+    "- 光影要写光从哪里来、照亮哪里、阴影偏什么色。少用「神级光影」这类空泛词。\n"
+    "- 只写能从图里看见或合理判断的内容。看不清就省略，"
+    "不擅自补角色名、动作、镜头焦距或模型参数。\n"
+    "- 容易跑偏的地方在正向里写死，例如手放在箱顶、猫在箱上，不靠反向词兜。"
+)
+
 _TAGS_PROMPT = (
-    "你在帮用户反推这张图的生图提示词。这张图马上要被重画，"
-    "所以图上每一个看得见的细节都是后续唯一的事实来源，漏掉就补不回来。\n\n"
-    "输出**一行英文**，逗号分隔，不换行、不写中文、不解释、不寒暄。"
-    "写法是**标签打底 + 英文短语补关系**：\n"
-    "属性（人数 / 角色 / 发色发型 / 瞳色 / 表情 / 动作 / 服装 / 画风）用 Danbooru 风格标签；"
-    "空间关系、互动、材质、**层叠关系**用英文短语，例如 "
-    "`on the left side of the red wooden desk`、"
-    "`holding a white mug in her right hand`、"
-    "`white ceramic, half filled with tea, steam rising`、"
-    "`white pinafore apron worn over the pink dress`、"
-    "`dark purple ribbon bow at the collar`。\n\n"
-    "按这个顺序写全，一项都不要省：\n"
-    "人数与角色（认得出就写角色名加作品名）→ 外貌（发色发型、瞳色、体型、妆容）→ "
-    "表情与视线（眼睛看哪、嘴角什么状态）→ 动作（身体姿态，加上**左手右手各自在做什么**）→ "
-    "**服装分层**（外衣、内搭、内衣、袜鞋，每层写颜色材质，以及它此刻的状态："
-    "扣着 / 敞开 / 褪到哪 / 拿在手里）→ **道具**（什么物件、在画面哪一侧、离人多人近、"
-    "本身什么材质颜色、里面装了什么）→ 场景（具体地点、家具、墙面地面）→ "
-    "镜头（景别、视角、谁在前谁在后）→ 光照（光从哪来、明暗、色温）→ 画风。\n\n"
-    "服装**必须写出层叠关系**：谁罩在谁外面（worn over / under / layered beneath）、"
-    "是套头还是开襟、腰封或围裙压在裙上还是裙压在下面。只罗列并排的服装标签、"
-    "不写谁罩着谁，重画时衣服必糊成一团。\n"
-    "颜色要**精确到能对上原图**，别挑词表里最近的近似值：深紫黑就是 dark purple-black、"
-    "苔绿就是 olive green，拿不准就写两个词限定（如 very dark navy），"
-    "不要用 brown 代紫、不要用 grey 代银。\n\n"
-    "画面里有文字就用英文双引号括起来原样写出，没有就不写。"
-    "不要写画质词（best quality / masterpiece 这类），工作流已内置。"
-    "不要写「眼神迷离」「氛围慵懒」这类在画面上落不了地的修饰。"
+    _VISION_SPEC
+    + "\n\n输出：只输出一行英文正向提示词，danbooru 标签串，逗号分隔，"
+      "逗号后一个空格。不写中文、不解释、不分点、不换行，"
+      "不写质量词（工作流已内置）。"
 )
 
 # 反推回复的头（2026-10-07 用户拍板改成**一行短头**）：
@@ -1794,6 +1790,7 @@ _WEB_TEMPLATE = (
     "danbooru 标签串。\n"
     "渠道已经由界面定死（{skill}），你**不用判渠道、不用管渠道规则**。\n"
     "\n"
+    "{image_note}"
     "## 写法\n"
     "\n"
     "1. 只要成品：英文、小写、逗号分隔，逗号后一个空格；不要整句叙述、"
@@ -1818,30 +1815,76 @@ _WEB_TEMPLATE = (
     "只输出一行 JSON：`{{\"prompt\": \"英文提示词\"}}` 或 `{{\"reply\": \"…\"}}`。"
 )
 
+# 带图那一轮把看图规范整段挂进来（2026-12-03 用户拍板：工作台三个场景
+# ——只传图 / 只写字 / 图+字——统一走这一份轻模板、一次调用，不再分
+# 「带图走识图模型、纯文字走主模型」两条路）。没图就不挂，省 token。
+_WEB_IMAGE_NOTE = (
+    "## 看图（本轮带了参考图）\n"
+    "\n"
+    + _VISION_SPEC
+    + "\n\n把读到的画面写成下面那串英文标签；用户这句话里提到要改的地方按他"
+      "说的改，没提到的照原图写。\n"
+    "\n"
+)
+
 
 def _web_translate(text, history=None, skill=None, anchor="", anchor_skill="",
-                   provider=None, model=None, strict=False):
+                   provider=None, model=None, strict=False, images=None):
     """网页工作台的一步出词：轻模板 + 一次调用。
 
     返回 `{"prompt": …, "skill": …}` 或 `{"reply": …}`；调用失败返回 None。
     与 `_translate` 的差别：不判渠道、不读角色库、不带渠道规则，输入约 0.5k
     字符（QQ 那条是 9.7k）。渠道为空时落 `_FALLBACK_SKILL`，保持「界面没选
     画风也能画」的老行为。
+
+    `images`（2026-12-03 用户拍板）：本轮带的参考图。有图就把看图规范挂进
+    同一份模板、图跟着文本一起进**主模型**，一次调用出词——三个场景
+    （只传图 / 只写字 / 图+字）走同一条路，不再分流到独立识图模型。
     """
     recent = _recent_lines(history, limit=3) or "（无）"
     anchor_line = anchor or "（无）"
     if anchor and anchor_skill:
         anchor_line = "（这张当时用的渠道是 %s）\n%s" % (anchor_skill, anchor)
+    urls = [u for u in (images or []) if u][:1]
     content = _WEB_TEMPLATE.format(
         skill=(skill or "默认"), recent=recent, anchor=anchor_line,
-        text=text or "")
+        text=text or "", image_note=(_WEB_IMAGE_NOTE if urls else ""))
     with _llm_scope(provider, model, bool(strict)):
-        data = _ask(content)
+        data = (_ask_images(content, urls) if urls else _ask(content))
     if not data:
         return None
     if data.get("prompt"):
         data["skill"] = skill or _FALLBACK_SKILL
     return data
+
+
+def _ask_images(question, images):
+    """图 + 文本一次交给主模型（多模态），返回抠出来的 JSON。
+
+    与 `_revise` 里那份同源：主模型看不了图时才临时换识图那家，并放开降级。
+    provider/model 由外层 `_llm_scope` 提供。
+    """
+    provider, model, strict = (getattr(_LLM_TARGETS, "value", None)
+                               or (None, None, False))
+    pid, mname, use_strict = provider, model, strict
+    try:
+        from app.config import provider_vision as _pv
+        can_see = _pv(provider, model)
+    except Exception:                   # noqa: BLE001
+        can_see = False
+    if not can_see:
+        from app.integrations.vision import active_choice
+        pid, mname = active_choice()
+        use_strict = False
+    content = [{"type": "text", "text": question}]
+    content += [{"type": "image_url", "image_url": {"url": u}} for u in images]
+    try:
+        reply = llm.call_llm([{"role": "user", "content": content}], timeout=60,
+                             provider=pid, model=mname, strict=use_strict)
+    except Exception as e:              # noqa: BLE001
+        log.warning("[direct] 工作台带图调用失败：%s", e)
+        return None
+    return _extract_json(reply)
 
 
 _MASTER_TEMPLATE = (

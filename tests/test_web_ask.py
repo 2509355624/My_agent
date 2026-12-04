@@ -45,7 +45,9 @@ class _Base(unittest.TestCase):
         self.tag_result = "TAGS-OUT"
 
         def _translate(text, hist=None, skill=None, **k):
-            self.trans.append({"text": text, "skill": skill, "hist": hist})
+            self.trans.append({"text": text, "skill": skill, "hist": hist,
+                               "images": k.get("images"),
+                               "anchor": k.get("anchor")})
             return self.tr_result
 
         def _revise(text, channel, hist, images):
@@ -141,20 +143,21 @@ class TextToImageTest(_Base):
 
 
 class ImageToImageTest(_Base):
-    """上传图 / 画同款：图 + 话一起交给多模态模型，**一次**调用出词。
+    """上传图 / 画同款：图 + 话一起交给模型，**一次**调用出词。
 
-    2026-11-27 用户拍板。以前走 `_web_revise`（先识图、再改词、还要模型判
-    要不要垫图），之后又可能有第二次转译；图在第一步之后就只剩一段中文。
-    现在的口径：`_tags_with_request(images, text)` 一次搞定。
+    2026-12-03 用户拍板：三个场景（只传图 / 只写字 / 图+字）统一到同一份
+    轻模板 `_web_translate`、同一个模型。带图时图跟着文本进主模型，模板里
+    挂 `_VISION_SPEC`；不再分流到独立识图模型的 `_tags_with_request`。
     """
 
     def test_upload_goes_through_one_shot(self):
         job = self._run("把这个人换到我旁边", images=["data:image/png;base64,AA"])
-        self.assertEqual(len(self.tags), 1)
-        self.assertEqual(self.tags[0]["request"], "把这个人换到我旁边")
-        self.assertEqual(self.rev, [])          # 不再走 QQ 那条改图管道
-        self.assertEqual(self.trans, [])        # 也不再多转一次
-        self.assertEqual(job["prompt"], "TAGS-OUT")
+        self.assertEqual(len(self.trans), 1)     # 只调一次轻模板
+        self.assertEqual(self.trans[0]["text"], "把这个人换到我旁边")
+        self.assertEqual(self.trans[0]["images"], ["data:image/png;base64,AA"])
+        self.assertEqual(self.tags, [])          # 不再走独立识图模型
+        self.assertEqual(self.rev, [])           # 也不走 QQ 那条改图管道
+        self.assertEqual(job["prompt"], "MASTER-OUT")
 
     def test_no_source_image_attached(self):
         """图只是「看」，产出的是纯文生图——不把图当垫图塞进工作流。"""
@@ -167,8 +170,8 @@ class ImageToImageTest(_Base):
         self.assertEqual(job["skill"], "silver")
 
     def test_read_failure_asks_to_retry(self):
-        """图没读出来（视觉调用失败）要说人话重发，不静默按文字画。"""
-        self.tag_result = ""
+        """图没读出来（模型没交作业）要说人话重发，不静默按文字画。"""
+        self.tr_result = None
         with self.assertRaises(RuntimeError) as ctx:
             self._run("照着画", images=["data:image/png;base64,AA"])
         self.assertIn("没读出来", str(ctx.exception))
