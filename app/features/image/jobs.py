@@ -188,7 +188,7 @@ from app.config import (BASE_DIR, COMFY_MIN_FREE_RAM_GB, COMFY_MIN_FREE_VRAM_GB,
                         COMFY_RESTART_MIN_GAP,
                         COMFY_RESTART_WAIT, COMFY_WAIT_UP, COMFYUI_URL,
                         IMAGE_GEN_TIMEOUT,
-                        QQ_AGENT_ID, QWEN_COOLDOWN)
+                        QQ_AGENT_ID, QWEN_COOLDOWN, state_path)
 from app.core.skills import skill_priority
 
 log = logging.getLogger("image_jobs")
@@ -1895,6 +1895,71 @@ def _release_limit(skill):
     return COMFY_RELEASE_AFTER_SAME
 
 
+# ── 跨进程「ComfyUI 现在装的是谁」记录（2026-12-04）─────────────────────
+#
+# 为什么需要：网页（5174）和 QQ 是两个进程，各持一份 `_COMFY.last_skill`。
+# 2026-12-04 23:19 实录——网页 23:19:22 把 ComfyUI 切成 anima-line，19 秒后
+# QQ 的 qwen 进来，它记忆里上一张还是 11 分钟前的 qwen，于是判「同渠道连画」，
+# 连 /free 都不打就提交了。qwen 带着 anima 的 5.6G 残留起跑：TE 6G + UNet
+# 4.5G 塞不进剩下的 6.4G，每步从内存搬权重，110 秒才出（干净进程 72 秒）。
+#
+# 「ComfyUI 此刻加载着谁的权重」这件事本来只有 ComfyUI 知道，但它没有「渠道」
+# 这个概念——渠道是我们自己的 skill 名。所以只能由提交方把「我刚往 ComfyUI
+# 交了哪个渠道」落到盘上，两个进程共读这一个文件。
+#
+# 判据仍是「谁持锁谁说话」：`process()` 要等 `comfy_gate.hold()` 拿到锁之后
+# 才跑，而锁是排他的，所以读到的必然是对手上一次真正提交的渠道，没有竞态。
+LASTRUN_NAME = "comfy.lastrun.json"
+
+
+def _lastrun_path():
+    return state_path(LASTRUN_NAME)
+
+
+def _lastrun_read():
+    """上次真正提交给 ComfyUI 的渠道；不知道（没记录 / 刚重启）返回 None。
+
+    返回 None 时调用方退回进程内 `_COMFY.last_skill`，行为与 2026-12-04 之前
+    完全一致——老状态、首次启动、测试里手搓的 `_COMFY` 都不受影响。
+    """
+    try:
+        with open(_lastrun_path(), encoding="utf-8") as fp:
+            return (json.load(fp) or {}).get("skill") or None
+    except Exception:                            # noqa: BLE001
+        return None
+
+
+def _lastrun_note(skill):
+    """记下这一张交给 ComfyUI 的渠道（提交成功后调）。
+
+    原子替换：写临时文件再 `os.replace`，另一个进程任何时刻读到的都是完整
+    JSON，不会读到半截。写失败只丢一条排查信息，绝不能因此影响出图。
+    """
+    if not skill:
+        return
+    try:
+        path = _lastrun_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = "%s.%d.tmp" % (path, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as fp:
+            json.dump({"skill": skill, "pid": os.getpid(),
+                       "ts": time.strftime("%Y-%m-%dT%H:%M:%S")}, fp)
+        os.replace(tmp, path)
+    except Exception:                            # noqa: BLE001
+        log.debug("记 ComfyUI 当前渠道失败（不影响出图）", exc_info=True)
+
+
+def _lastrun_clear():
+    """ComfyUI 刚重启完：新进程一个模型都没加载，这条记录作废。
+
+    删掉而不是写 null——`_lastrun_read()` 读不到就返回 None，正好表达「不知道」。
+    """
+    try:
+        os.remove(_lastrun_path())
+    except Exception:                            # noqa: BLE001
+        pass
+
+
 def _maybe_release_for_switch(job):
     """渠道变了就先让 ComfyUI 把上一个渠道的模型卸掉；同渠道连画满 N 张也放一次。
 
@@ -2116,6 +2181,9 @@ def _restart_comfy_unlogged(timeout=COMFY_RESTART_WAIT):
                     _COMFY.last_skill = None
                     _COMFY.same_run = 0
                     _COMFY.total_run = 0
+                # 跨进程那条记录同步作废（2026-12-04）：新进程是干净的，另一个
+                # 进程再读到「上一张跑的是 qwen」就会白白多重启一次。
+                _lastrun_clear()
                 return True
         except Exception:
             pass
@@ -2327,6 +2395,8 @@ def _force_restart_comfy(timeout=COMFY_RESTART_WAIT):
                         _COMFY.last_skill = None
                         _COMFY.same_run = 0
                         _COMFY.total_run = 0
+                    # 跨进程记录同步作废（2026-12-04），理由同上。
+                    _lastrun_clear()
                     return True
             except Exception:
                 pass
@@ -2625,6 +2695,14 @@ def process(job):
     if getattr(job, "stopped", False):
         job.error = Cancelled("用户终止了这个任务")
         return
+    # 跨进程对齐（2026-12-04）：把本进程的记忆换成 ComfyUI 里**真实**装着的
+    # 渠道。网页和 QQ 各记各的，交替提交时谁都看不见对方刚跑过什么——而这里
+    # 已经持着 `comfy_gate` 的锁，读到的就是对手最后提交的那一个渠道。
+    # 读不到（首次 / 刚重启过）就保持进程内原值，行为与从前完全一致。
+    _seen = _lastrun_read()
+    if _seen:
+        with _lock:
+            _COMFY.last_skill = _seen
     # 放在换渠道 /free 之前：两条重启成功后 _COMFY.last_skill 会被清成 None
     # （新进程里一个模型都没加载），换渠道那条就不会再打一次没用的 /free。
     # `clean_start` 是按水位的老机制（当前两表为空，恒不动手）；
@@ -2665,6 +2743,9 @@ def process(job):
             job.error = Cancelled("用户终止了这个任务")
             return
         job.prompt_id = _queue_prompt_retry(wf, quiet=quiet)
+        # 跨进程记录（2026-12-04）：ComfyUI 收下这张，就一定开始加载这个渠道的
+        # 权重了，记下来给另一个进程看——它下一张进来才知道要不要先重启。
+        _lastrun_note(job.skill)
     except Exception as exc:
         job.error = exc
         if not quiet:
@@ -3030,6 +3111,9 @@ def _reset():
             chan.total_run = 0
             chan.last_restart_try = 0.0
         _recent.clear()
+    # 跨进程那条「ComfyUI 现在装的是谁」也要清（2026-12-04）：它落在 state
+    # 目录里不会自己消失，留着会让下一条用例读到上一条写进去的渠道。
+    _lastrun_clear()
     # 跨进程待跑计数也要归零（2026-11-25）：测试之间它落在 state 目录里不会
     # 自己消失，留着会让下一条用例读到上一条的残留。
     # 两个来源各自清（2026-11-29 分栏后同一个进程可能两个文件都有）。
