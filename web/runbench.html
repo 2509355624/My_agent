@@ -1324,7 +1324,11 @@
       '<button type="button" class="cfav" aria-label="收藏" aria-pressed="false">♡</button></div>';
     if(c.feat.length) h += '<div class="cchips">' + c.feat.map(function(p){ return cChip(p[1], "feat", i++, false); }).join("") + "</div>";
     h += '<div class="cchips">' + cChip(c.clothLead, "cloth", i++, true) + c.cloth.map(function(p){ return cChip(p[1], "cloth", i++, false); }).join("") + "</div>";
-    h += '<div class="cchips">' + cChip(c.poseLead, "pose", i++, true) + c.pose.map(function(p){ return cChip(p[1], "pose", i++, false); }).join("") + "</div>";
+    // ⚠️ c.pose 在 cBuild 里已经转成**中文串数组**（`x[1] || x[0]`），这里不能再
+    // 按 `[en, zh]` 取 `p[1]`——那会拿到字符串的第二个字（「膝盖」→「膝」、
+    // 「作者」→「者」），单字词直接变 undefined 被跳过。服饰那组是 `[en, zh]`，
+    // 两边的结构不一样，别照抄。
+    h += '<div class="cchips">' + cChip(c.poseLead, "pose", i++, true) + c.pose.map(function(z){ return cChip(z, "pose", i++, false); }).join("") + "</div>";
     h += '<div class="cchips">' + c.scene.map(function(z, k){ return cChip(z, "scene", i++, k === 0); }).join("") + "</div></div>";
     el.innerHTML = h;
     el.dataset.en = c.en;
