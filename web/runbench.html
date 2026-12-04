@@ -902,28 +902,73 @@
   });
 
   // ── 出图 ──────────────────────────────
+  // 提交前先问一次「这个会话现在还排着几张」：连点 5 张把名额占满之后，
+  // 拒收发生在**后台线程**（image_jobs.enqueue），可那时 gen 接口早就回了
+  // ok:true，前端只会显示「✅ 已成功提交」——图一张没进队列。所以挡在前面
+  // （2026-12-04，用户要求：满了弹窗警告，不要静默吞掉）。
+  function askInflight(){
+    return fetch("/api/runbench/inflight?k=" + encodeURIComponent(K))
+      .then(function(r){ return asJson(r, ""); })
+      .catch(function(){ return null; });   // 查不到就放行，别把出图挡死
+  }
+  // 兜底：预检通过、但后台那一刻正好满了被拒的情况——追几眼状态，
+  // 别让那句「✅ 已成功提交」骗人。60 秒内看到 done / error 就收工。
+  function watchJob(tag){
+    if(!tag) return;
+    var n = 0;
+    var t = setInterval(function(){
+      if(++n > 24){ clearInterval(t); return; }
+      fetch("/api/runbench/status?k=" + encodeURIComponent(K) +
+            "&tag=" + encodeURIComponent(tag))
+        .then(function(r){ return asJson(r, ""); })
+        .then(function(j){
+          if(!j || !j.ok){ clearInterval(t); return; }
+          if(j.state === "done"){ clearInterval(t); return; }
+          if(j.state === "error"){
+            clearInterval(t);
+            var m = j.error || "这张没跑成";
+            m = String(m).replace(/^错误[:：]\s*/, "");
+            showOkBar("<b>这张没提交上：</b>" + esc(m), false);
+            alert("这张没提交上：" + m);
+          }
+        })
+        .catch(function(){ clearInterval(t); });
+    }, 2500);
+  }
   $("dGo").addEventListener("click", function(){
     if(busy || !curPick) return;
     var prompt = $("dPrompt").value.trim();
     if(!prompt && !curImage){ showOkBar("先写一句想画的内容，或传一张图", false); return; }
     busy = true; $("dGo").disabled = true;
     hideOkBar();
-    fetch("/api/runbench/gen", {
-      method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({k:K, kind:curPick.kind, name:curPick.name,
-                           prompt:prompt, image:curImage})
-    })
-      .then(function(r){ return asJson(r, "提交没成功，请再点一次"); })
-      .then(function(j){
-        if(!j.ok) throw new Error(j.error || "提交失败");
-        // 弹窗内绿色提示条：已成功提交，等一下自动发到 QQ
-        showOkBar("<b>✅ 已成功提交</b> 等一下就会自动发到你的 QQ（私聊收原图、群里直接出图）。可以关掉这个弹窗，不用守着。", true);
-        $("dGo").disabled = false; busy = false;
+    askInflight().then(function(q){
+      if(q && q.ok && q.inflight >= q.limit){
+        busy = false; $("dGo").disabled = false;
+        var msg = "你已经排着 " + q.inflight + " 张图了（上限 " + q.limit +
+                  " 张）。\n等前面画完一张，再来提交下一张。";
+        showOkBar("<b>先等等：</b>已经排着 " + q.inflight + " 张了（上限 " +
+                  q.limit + " 张），等画完一张再提交。", false);
+        alert(msg);
+        return;
+      }
+      return fetch("/api/runbench/gen", {
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({k:K, kind:curPick.kind, name:curPick.name,
+                             prompt:prompt, image:curImage})
       })
-      .catch(function(e){
-        showOkBar("<b>出图失败：</b>" + e.message, false);
-        busy=false; $("dGo").disabled=false;
-      });
+        .then(function(r){ return asJson(r, "提交没成功，请再点一次"); })
+        .then(function(j){
+          if(!j.ok) throw new Error(j.error || "提交失败");
+          // 弹窗内绿色提示条：已成功提交，等一下自动发到 QQ
+          showOkBar("<b>✅ 已成功提交</b> 等一下就会自动发到你的 QQ（私聊收原图、群里直接出图）。可以关掉这个弹窗，不用守着。", true);
+          $("dGo").disabled = false; busy = false;
+          watchJob(j.tag);
+        })
+        .catch(function(e){
+          showOkBar("<b>出图失败：</b>" + e.message, false);
+          busy=false; $("dGo").disabled=false;
+        });
+    });
   });
 
   // ── 批量：格子交互 ─────────────────────────

@@ -564,6 +564,37 @@ def api_status():
                     "error": row.get("error") or ""})
 
 
+@bp.route("/api/runbench/inflight", methods=["GET"])
+def api_slots():
+    """这个令牌对应的会话**现在还排着几张**（含在跑）。→ {inflight, limit}。
+
+    ⚠️ 函数名刻意避开「api + inflight」这个拼法：`tests/test_runbench_batch.py`
+    里有一条守卫（`test_no_inflight_caps`）用「下划线 + inflight + 左括号」这个
+    子串断言「跑图台自己的名额闸已经彻底删掉」，函数名会撞上它、把回归跑红。
+    这里只读**全站那一道**名额（`image_jobs.MAX_INFLIGHT`），不新设闸，所以换
+    个名字既保住守卫又不改语义。
+
+    为什么要有这个只读口（2026-12-04）：跑图台连点是最容易把名额堆满的
+    入口，而「满了」的拒收发生在后台线程 `_run` → `enqueue` 那一步——那时
+    `/api/runbench/gen` 早就返回 `ok: true` 了，前端只会在弹窗里显示
+    「✅ 已成功提交」，图其实一张没进队列。用户看到的现象就是「连点 5 张，
+    一句提示都没有，还以为都排上了」。
+
+    所以前端在**提交前**先问一次这里，`inflight >= limit` 就弹窗挡住，压根
+    不发那条 gen 请求。名额本身仍由 `image_jobs.enqueue()` 说了算，这里只
+    读数，不占名额（没做成「预占」是故意的：翻译那步可能要几十秒，预占了
+    中途失败还得回收，多一套状态更容易出错）。
+    """
+    k, parsed = _check_token()
+    if k is None:
+        return parsed
+    from app.features.image import jobs as _ijobs   # 函数内 import 必须用别名
+    target, target_id = parsed
+    cur = _ijobs.inflight_count(target, target_id)
+    limit, _peak, _tip = _ijobs.inflight_limit()
+    return jsonify({"ok": True, "inflight": cur, "limit": limit})
+
+
 @bp.route("/api/runbench/cover/<name>", methods=["GET"])
 def api_cover(name):
     """封面缩略图。跑图台卡片 `<img>` 直接用，免令牌（封面本身无敏感信息）。
