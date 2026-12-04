@@ -1242,34 +1242,19 @@
     return { name: cdname(r[0]), skin: cSkinOf(r[0]), tags: r[1].split(",").map(function(x){ return x.trim(); }).filter(Boolean)
       .map(function(en){ return { en: en, zh: cEn2zh[en.toLowerCase()] || "" }; }) };
   }
-  // 同义组：同组只留一个（服饰写法优先，避免「水手服 + 水手领」这类重复）
-  var SYN_GROUPS = [
-    ["serafuku","sailor collar","sailor dress","school uniform","sailor uniform"],
-    ["skirt","pleated skirt","miniskirt","long skirt","pencil skirt"],
-    ["shirt","white shirt","collared shirt","blouse","dress shirt"],
-    ["thighhighs","black thighhighs","white thighhighs","striped thighhighs","kneehighs","socks","loose socks","pantyhose","tights"],
-    ["cat ears","animal ears","fake animal ears","animal ear fluff"],
-    ["hairclip","hair ornament","hair ribbon","hair bow","hairband"],
-    ["gloves","paw gloves","fingerless gloves","gauntlets"],
-    ["detached sleeves","long sleeves","short sleeves"],
-    ["swimsuit","bikini","one-piece swimsuit","school swimsuit"],
-    ["belt","sash","obi"],
-    ["choker","necklace","collar"],
-    ["standing","sitting","lying","squatting","kneeling","on back","on stomach","all fours"]
-  ];
-  var SYN_OF = {};
-  SYN_GROUPS.forEach(function(g, gi){ g.forEach(function(w){ SYN_OF[w] = gi; }); });
-  function cSynDedupe(parts, outfitTags){
-    var clothG = {}, seenG = {}, out = [];
-    (outfitTags || []).forEach(function(t){ var g = SYN_OF[String(t).toLowerCase()]; if(g !== undefined) clothG[g] = t; });
-    parts.forEach(function(t){
-      var g = SYN_OF[String(t).toLowerCase()];
-      if(g !== undefined){
-        if(seenG[g]) return;
-        seenG[g] = 1;
-        if(clothG[g]){ out.push(clothG[g]); return; }
-      }
-      out.push(t);
+  // 卡面标签按中文名去重（2026-12-04 晚）：同一件衣服 / 同一个镜头会被两个来源
+  // 各拼一遍（服饰池 + 角色卡残留、镜头中文名 + 镜头标签），显示出来就是两个
+  // 一模一样的词——「军装夹克 ×2」「剖面图 ×2」都是这么来的。
+  // 注意：**提示词层不按中文砍**。中文是一对多的粗译（`futanari masturbation`
+  // 和 `masturbation` 都叫「自慰」），按中文删英文会丢更具体的词；那一层只认
+  // 英文完全相同。
+  function cUniqBy(list, key){
+    var seen = {}, out = [];
+    list.forEach(function(x){
+      var k = String(key(x) || "").trim();
+      if(!k || seen[k]) return;
+      seen[k] = 1;
+      out.push(x);
     });
     return out;
   }
@@ -1296,7 +1281,6 @@
     var parts = ["masterpiece", "best quality", cLevel === 2 ? "explicit" : "safe", countTag]
       .concat(tags, [scene[0], tm[0]], weather ? [weather[0]] : [],
         poseTags, outfitTags, shotTags);
-    parts = cSynDedupe(parts, outfitTags);
     var seen = new Set(), en = [];
     parts.forEach(function(t){ var s = cnorm(t), l = s.toLowerCase(); if(!s || seen.has(l)) return; seen.add(l); en.push(s); });
     var feat = [], cloth = [];
@@ -1306,14 +1290,19 @@
       if(CLOTH_RE.test(p.en)) cloth.push([p.en, p.zh]);
       else if(FEAT_RE.test(p.en) || cLocked === "custom") feat.push([p.en, p.zh]);
     });
-    var clothChips = (outfit ? outfit[1] : []).concat(cloth).slice(0, 9);
-    var sceneChips = [scene[1], tm[1]].concat(weather ? [weather[1]] : []).concat([shot[0]])
-      .concat(shot[1].filter(function(p){ return p[1]; }).map(function(p){ return p[1]; }).slice(0, 3));
+    // 卡面三组标签各按中文名去重一次（同一项会被两个来源拼两遍，见 cUniqBy）
+    var clothChips = cUniqBy((outfit ? outfit[1] : []).concat(cloth),
+      function(p){ return p[1] || p[0]; }).slice(0, 9);
+    var sceneChips = cUniqBy([scene[1], tm[1]].concat(weather ? [weather[1]] : []).concat([shot[0]])
+      .concat(shot[1].filter(function(p){ return p[1]; }).map(function(p){ return p[1]; }).slice(0, 3)),
+      function(z){ return z; }).slice(0, 8);
     return { name: src.name, skin: src.skin || "", level: cLevel, levelName: LEVEL_NAME[cLevel],
       n: en.length, en: en.join(", "), feat: feat.slice(0, 10),
       clothLead: outfit ? outfit[0] : (cloth[0] ? cloth[0][1] : ""), cloth: clothChips,
-      poseLead: pose[0], pose: pose[1].slice(0, 6).map(function(x){ return x[1] || x[0]; }),
-      scene: sceneChips.slice(0, 8) };
+      poseLead: pose[0],
+      pose: cUniqBy(pose[1], function(x){ return x[1] || x[0]; }).slice(0, 6)
+        .map(function(x){ return x[1] || x[0]; }),
+      scene: sceneChips };
   }
 
   var cFeed = $("cFeed");

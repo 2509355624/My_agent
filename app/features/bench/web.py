@@ -200,46 +200,6 @@ def _gacha_pool():
         return _POOL["data"]
 
 
-# 同义组：同一组只留一个（服饰写法优先），治「白衬衫 + 白衬衣」这种重复
-_SYN_GROUPS = (
-    ("serafuku", "sailor collar", "sailor dress", "school uniform", "sailor uniform"),
-    ("skirt", "pleated skirt", "miniskirt", "long skirt", "pencil skirt"),
-    ("shirt", "white shirt", "collared shirt", "blouse", "dress shirt"),
-    ("thighhighs", "black thighhighs", "white thighhighs", "striped thighhighs",
-     "kneehighs", "socks", "loose socks", "pantyhose", "tights"),
-    ("cat ears", "animal ears", "fake animal ears", "animal ear fluff"),
-    ("hairclip", "hair ornament", "hair ribbon", "hair bow", "hairband"),
-    ("gloves", "paw gloves", "fingerless gloves", "gauntlets"),
-    ("detached sleeves", "long sleeves", "short sleeves"),
-    ("swimsuit", "bikini", "one-piece swimsuit", "school swimsuit"),
-    ("belt", "sash", "obi"),
-    ("choker", "necklace", "collar"),
-    ("standing", "sitting", "lying", "squatting", "kneeling", "on back",
-     "on stomach", "all fours"),
-)
-_SYN_OF = {w: i for i, grp in enumerate(_SYN_GROUPS) for w in grp}
-
-
-def _syn_dedupe(parts, outfit_tags):
-    cloth = {}
-    for t in outfit_tags:
-        g = _SYN_OF.get(str(t).lower())
-        if g is not None:
-            cloth[g] = t
-    seen, out = set(), []
-    for t in parts:
-        g = _SYN_OF.get(str(t).lower())
-        if g is not None:
-            if g in seen:
-                continue
-            seen.add(g)
-            if g in cloth:
-                out.append(cloth[g])
-                continue
-        out.append(t)
-    return out
-
-
 def _pose_level(p):
     """v2 的姿势第 4 位是 0 安全 / 1 轻度 / 2 全开；老池只有 is_nsfw。"""
     if len(p) > 3:
@@ -282,7 +242,6 @@ def _draw_card(pool, level):
     parts = (head + tags + ([("@" + artist)] if artist else [])
              + [scene, tm] + ([weather] if weather else [])
              + list(pose[1]) + (list(outfit[1]) if outfit else []) + list(shot[1]))
-    parts = _syn_dedupe(parts, list(outfit[1]) if outfit else [])
     seen, pos = set(), []
     for t in parts:
         t = str(t).replace("_", " ").strip()
