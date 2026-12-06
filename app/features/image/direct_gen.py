@@ -2193,7 +2193,9 @@ _MASTER_TEMPLATE = (
     "\n"
     "0. **默认路**：在原词上按新需求改几个词、沿用原渠道，`source_image` 留空、"
     "`seed` 留空换种子重跑。换装、增减衣物、去衣、加删物件、表情、姿势、朝向、换画风、"
-    "要更精致这类改动**全走这条**，不垫图、不默认 Qwen。\n"
+    "要更精致这类改动**全走这条**，不垫图、不默认 Qwen。"
+    "**渠道一律是被引用那张的原渠道**（除非用户原话点名了别家），"
+    "不许自作主张换成 qwen 或别的渠道。\n"
     "\n"
     "0.5 **只有原话明确要在原图上改才垫图**：原话出现图生图 / 垫图 / 在这张上改 / "
     "照着画 / 复刻 / 改这张——没说这类话就不垫。**唯一自动例外**：说「修复 / 修清楚 / "
@@ -2541,16 +2543,17 @@ _REVISE_TEMPLATE = (
     "把原词和新需求并起来，原渠道文生图；\n"
     "  ⑤ 用户**点名**渠道（如「krea2极光」「anima线条」「换成 silver」）→ 照他点的填，"
     "压过上面全部默认；用户自己给了提示词就原样用，不改写、不删词。\n"
-    "- **引用图 = 用那张图自己的渠道**：用户没点名渠道 + 有引用图 → skill 填原渠道，"
-    "不许因为没点名就留空；只有用户真的点名了别家才换。"
-    "引用的不是自家图、账本里也查不到原渠道、又没有上面垫图类或 ②④ 里明确的一层时，"
-    "skill 才留空。\n"
+    "- **引用图 = 用那张图自己的渠道（硬规矩，2026-12-06 用户拍板）**："
+    "用户没点名渠道 + 有引用图 → `skill` **必须填原渠道**，一个字都不许换；"
+    "**尤其不许留空、不许换成 qwen**（qwen 只在用户点名「qwen / 千问 / 通义」"
+    "或上面 ②/②-2/③ 那几类明说要垫图的效果时才用）。"
+    "只有用户原话真的点名了别家渠道才换。\n"
     # 渠道清单必须写在这里：改图管道不走 `_MASTER_TEMPLATE`，模板里没有 id
     # 表时模型听不懂「换 silver」，只会沿用原渠道（2026-10-06 19:22 群
     # 580929233 实录：引用图 +「silver 生成」→ 又跑了一次 jank）。
     "- 渠道 id 只有这些（用户点名换渠道时照左边说的话填右边那个）：\n"
-    "  **用户没点名渠道时按上一段的 ①～④ 定；确实判不出改的是哪一层，才沿用原渠道**；"
-    "只有没引用图、确实无从判断时才留空走默认；\n"
+    "  **用户没点名渠道时，渠道一律是被引用那张的原渠道（只有 ②/②-2/③ 那几类"
+    "明说要垫图的效果例外）；原渠道查不到（不是自家图）才留空走默认**；\n"
     # 2026-12-06 用户报的 bug（私聊 1294417693 原话 `anima-line` + 引用图 →
     # 落成 hd_3_clear）：模型把 `-line` 当后缀漏掉，拿「anima = 三档」那条换算
     # 成 hd_3_clear，白名单放行、画风整个换掉。病根是两张表紧挨着、三档那条
@@ -3424,15 +3427,16 @@ def _translate_body(text, history, skill=None, weighted=False, no_default=False,
         # 里那条更可信，用户明确指的就是这张。模型在它上面改新需求、纯文生图
         # 重跑，整条路不垫图。
         prev = {"skill": (named or anchor_skill or ""), "prompt": anchor}
-        # 2026-12-01 用户拍板：**不设硬闸门，只把事实说给模型**。引用那张当时
-        # 用的渠道照实写出来，并说明「没点名就建议沿用」——换不换由模型判。
-        # 写进 hint 而不是塞进【上一张】那一行，是因为那行原本只是事实底稿，
-        # 加指令会被下一轮的「再来一张」误读成「必须用这个渠道」。
+        # 2026-12-01 用户拍板：把引用那张当时的渠道当**事实**说给模型。
+        # 2026-12-06 改成硬口径：渠道必须还是它，除非用户点名换。用户原话：
+        # 「引用大大怪的生图回执，回执是什么渠道就什么渠道，不要随便给他切渠道，
+        # 除非用户指定要用什么样的渠道」——模型爱默认切 qwen，这里先说死；
+        # 代码侧另有一道同口径兜底（`_translate_body` 末尾）。
         if anchor_skill and not named:
             hint += ("\n用户引用的是他自己之前画的那张，**当时用的渠道是 %s**。"
-                     "他这轮没点名别的渠道——除非新需求明显换了画风（比如要"
-                     "写实、要另一种风格），否则沿用 %s 去画，别自作主张换渠道。"
-                     "\n" % (anchor_skill, anchor_skill))
+                     "他这轮没点名别的渠道——**这轮渠道必须还是 %s**，"
+                     "不许自作主张换成 qwen 或别的渠道；只有他原话点名了"
+                     "别家渠道才换。\n" % (anchor_skill, anchor_skill))
     else:
         try:
             prev = _last_job(qq_api.current_session_key())
@@ -3543,6 +3547,37 @@ def _translate_body(text, history, skill=None, weighted=False, no_default=False,
     # 2026-10-08 实录：用户要 10 张漫画，模型填 skill="sd"，回落 silver。
     if judged:
         judged = _fixed_chan(judged, text)
+    # ── 引用自家图的渠道硬沿用（2026-12-06 用户拍板）────────────────────
+    # 用户原话：「引用大大怪的生图回执，回执是什么渠道就什么渠道，不要随便给他
+    # 切渠道，除非用户指定要用什么样的渠道」。模型爱默认切 qwen，而 qwen 在图
+    # 生图之外的缺点很明显（怀远 1486431795 22:23 / 22:31 两单就是这么被换掉的）。
+    # 所以这里不再采信模型填的 skill：只要账本查得到被引用那张的原渠道、原话里
+    # 也没点名渠道，就一律沿用原渠道。
+    #
+    # 唯一例外：模型判了「要在原图上改」（`source_image=1`）且落到垫图三家里。
+    # 垫图只对 qwen_image_v1 / qwen-restore / krea2-jiguang 开放（改画面文字、
+    # 转真人、修复），那是用户明确要的效果，不算「随便换渠道」。
+    _anchor_ok = bool(anchor_skill) and anchor_skill in _allowed_skills()
+    _user_named = ""
+    if text:
+        try:
+            _user_named = (_parse_channel(text)[0] or "").strip()
+        except Exception:                          # noqa: BLE001
+            _user_named = ""
+    _si = data.get("source_image")
+    _asks_i2i = _si is True or str(_si or "").strip() == "1"
+    if _anchor_ok and not named and not _user_named:
+        if _asks_i2i and judged in ("qwen_image_v1", "qwen-restore",
+                                    "krea2-jiguang"):
+            log.info("[direct] 引用图垫图，保留模型渠道 %s（原渠道 %s）",
+                     judged, anchor_skill)
+            return {"skill": judged, "prompt": user_prompt,
+                    "character": _role_key_ok(judged, char_key)}
+        if judged and judged != anchor_skill:
+            log.info("[direct] 引用图渠道硬沿用 %s（模型填的 %r 不采信）",
+                     anchor_skill, judged_raw)
+        return {"skill": anchor_skill, "prompt": user_prompt,
+                "character": _role_key_ok(anchor_skill, char_key)}
     out_skill = named or judged
     if out_skill in _allowed_skills():
         return {"skill": out_skill, "prompt": user_prompt,
@@ -3984,11 +4019,15 @@ def _revise(text, data_urls, history, channel=None, at_me=False, doc=None,
         quoted_from_bot, own_images = False, []
     if own:
         anchor_note = "是这张图当时的真实提示词（账本可查），最可信"
-        # 2026-12-01：把「这张当时用的渠道」也当事实说出来，不设闸门。
-        # 用户原话：「不要用代码硬闸门，得跟 AI 说一下用户之前用过什么渠道」。
+        # 2026-12-01：把「这张当时用的渠道」也当事实说出来。
+        # 2026-12-06 用户拍板改为**硬口径**：引用自家图时渠道必须还是它，
+        # 除非用户原话点名了别的渠道（代码侧还有一道同口径兜底，见末尾）。
+        # 用户原话：「引用大大怪的生图回执，回执是什么渠道就什么渠道，不要随便
+        # 给他切渠道，除非用户指定」——模型爱默认切 qwen，所以这里不许它自选。
         if anchor_skill:
-            anchor_note += ("；这张当时用的渠道是 %s，他这次没点名别的渠道时"
-                            "建议沿用，换不换你自己判" % anchor_skill)
+            anchor_note += ("；这张当时用的渠道是 %s——**这轮渠道必须还是 %s**"
+                            "（除非用户原话点名了别的渠道），不许自作主张换成"
+                            " qwen 或别的渠道" % (anchor_skill, anchor_skill))
         recent = ""
     elif last and quoted_from_bot and not own_images:
         # 引用的确实是**我发的图**（sender 是机器人自己），但编号没抠回来
@@ -4196,6 +4235,7 @@ def _revise(text, data_urls, history, channel=None, at_me=False, doc=None,
     # `krea2-jiguang` 这类带分隔符的整串）。不做别名联想、不猜拼写；
     # 不带分隔符的裸词（silver hair 是发色）和「anima多图」那条专路都不进。
     # `channel` 有值时它是调用方已经定死的点名渠道，优先级更高，不覆盖。
+    named_skill, _named_desc = "", ""
     if not channel and text:
         named_skill, _named_desc = _parse_channel(text)
         if named_skill and named_skill in _allowed_skills() \
@@ -4203,6 +4243,24 @@ def _revise(text, data_urls, history, channel=None, at_me=False, doc=None,
             log.info("[direct] 原话点名渠道 %s 压过模型填的 %r（原话 %r）",
                      named_skill, model_skill, text)
             skill = named_skill
+    # ── 引用自家图的渠道硬沿用（2026-12-06 用户拍板）────────────────────
+    # 同 `_translate_body`：用户拍板「引用大大怪的生图回执，回执是什么渠道就
+    # 什么渠道，不要随便切，除非用户指定」。模型爱默认切 qwen，这里不采信它
+    # 填的 skill——只要这张是自家图（账本命中 / 回执兜底）且原话没点名渠道，
+    # 就沿用被引用那张的渠道。
+    # 例外同前：模型判了垫图且落到垫图三家（改文字 / 转真人 / 修复）。
+    _anchor_ok = ((own or anchor_used)
+                  and anchor_skill in _allowed_skills())
+    if _anchor_ok and not channel and not (
+            named_skill and named_skill in _allowed_skills()):
+        if source_image and skill in ("qwen_image_v1", "qwen-restore",
+                                      "krea2-jiguang"):
+            log.info("[direct] 引用图垫图，保留模型渠道 %s（原渠道 %s）",
+                     skill, anchor_skill)
+        elif skill != anchor_skill:
+            log.info("[direct] 改图渠道硬沿用 %s（模型填的 %r 不采信）",
+                     anchor_skill, model_skill)
+            skill = anchor_skill
     if skill not in _allowed_skills():
         skill = anchor_skill if anchor_skill in _allowed_skills() else ""
     if not skill:
@@ -4476,13 +4534,20 @@ def decide(own_text, history, voluntary, data_urls=None, at_me=True,
     # AI 分支——它要的事实就在最近对话里：`[直达生图] <渠道>：<提示词>` 那行
     # （`_RECENT_AI_KEEP_RE` 专门保留，见本文件顶部说明）。
     # 带图轮的「再来一张」事实更全：`_revise` 里有账本 + `{recent}`。
-    last = _last_job(session_key)
-
-    # 引用自家生图回执（HT- 编号）→ 重跑上次任务。这是结构判据（引用的就是
-    # 我发的那条回执），不猜渠道；沿用账本/内存里上一张的渠道。
-    if last and quoted and _NOISE_QUOTE_RE.search(quoted):
-        _remember_job(session_key, last["skill"], last["prompt"])
-        return _enqueue(last["skill"], last["prompt"], text)
+    #
+    # 2026-12-06 用户拍板：**删掉「引用回执 → 原样重跑上一单」这条直出闸**。
+    # 原代码是
+    #     if last and quoted and _NOISE_QUOTE_RE.search(quoted):
+    #         return _enqueue(last["skill"], last["prompt"], text)
+    # 判据只看「引用的是自家回执 + 本会话有上一单」，**没看原话里有没有新需求**
+    # —— 用户「阿黑颜、粉心瞳孔、双手比耶、地上水渍」这种明确要求被整段丢掉，
+    # 原样重跑上一张（怀远 1486431795 22:41 实录：要金发阿黑颜，出的是上一张
+    # 红 polo 成熟女，提示词逐字相同）。而且它替用户判了「这是重跑不是改」，
+    # 与 2026-10-17 删 `_AGAIN_RE` 的口径自相矛盾。
+    # 现在回执只作为**事实**（`_ledger_hit` 给的 anchor 词 + 渠道）交给模型，
+    # 原样重跑还是改词，由模型自己判。纯回执（没说话）那条守卫在 `decide`
+    # 更前面（`_is_own_receipt`），不受影响。
+    log.info("[direct] 引用回执走模型判断（原话 %r）", (text or "")[:40])
 
     # 走到这里 = 没图 / 没成品串 / 没「再来一张」的纯文本轮
     #（可能带引用）。一律交给 AI 判意图：要画图就出图，是聊天/提问就回话。

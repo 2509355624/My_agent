@@ -942,17 +942,25 @@ class QuotedPromptTest(unittest.TestCase):
         m_llm.assert_not_called()
         m_gen.assert_not_called()
 
-    def test_quoted_receipt_redoes_last_job(self):
-        # 引用生图回执 +「三档」→ 同提示词换种子重跑，零转译
+    def test_quoted_receipt_goes_through_the_model(self):
+        """引用生图回执 + 需求 → **必须过模型**（2026-12-06 用户拍板）。
+
+        原来这里是零 LLM 直出：引用回执 + 本会话有上一单 → 原样重跑上一张。
+        判据没看原话里有没有新需求，用户「阿黑颜、粉心瞳孔、双手比耶、地上水渍」
+        被整段丢掉，账本逐字相同可查（怀远 1486431795 22:41）。现在回执只当
+        事实给模型，原样重跑还是改词由模型自己判。
+        """
         out, m_llm, m_gen = self._decide(
-            "三档", "x",
+            "三档",
+            '{"skill": "hd_3_clear", "prompt": "miku, old"}',
             quoted="生图完成已发回：1/1 张（编号 HT-20261005-010329-595，"
                    "渠道 hd_3_curvy，seed 3357761196，耗时 62.3 秒）",
             last_job={"skill": "hd_3_curvy", "prompt": "miku, old"})
         self.assertEqual(out, "")
-        m_llm.assert_not_called()
-        m_gen.assert_called_once_with("miku, old", skill="hd_3_clear",
-                                      _skip_confirm=True)
+        self.assertEqual(m_llm.call_count, 1)      # 不再零调用直出
+        # 走 `_enqueue` → 下游还会带 user_text / skip_dup，只断言提示词和渠道。
+        self.assertEqual(m_gen.call_args[0][0], "miku, old")
+        self.assertEqual(m_gen.call_args.kwargs["skill"], "hd_3_clear")
 
     def test_quoted_placeholder_is_rejected_not_translated(self):
         # 2026-10-05 02:59 实录：引用机器人自己发的回执时 get_msg 拉不到，
@@ -1439,12 +1447,15 @@ class RevisionPipelineTest(unittest.TestCase):
         m_describe.assert_not_called()           # 自家图不预先识图
         m_text.assert_called_once()              # 纯文本改提示词
         m_llm.assert_not_called()                # 不走 _translate 转译链路
-        sent = m_text.call_args[0][0][0]["content"]
+        # 2026-11-29 起改图走多模态 call_llm，content 是分段 list。
+        msg = m_text.call_args[0][0][0]
+        content = msg["content"]
+        sent = content if isinstance(content, str) else "".join(
+            p.get("text", "") for p in content)
         self.assertIn("logged, miku", sent)      # 账本提示词当旁证进场
         self.assertIn("手改成插兜", sent)        # 用户意见进来了
-        m_gen.assert_called_once_with("miku, hands in pockets",
-                                      skill="hd_3_curvy",
-                                      _skip_confirm=True)
+        self.assertEqual(m_gen.call_args[0][0], "miku, hands in pockets")
+        self.assertEqual(m_gen.call_args.kwargs["skill"], "hd_3_curvy")
 
     def test_own_image_praise_on_at_round_returns_reverse(self):
         # 自家图 + 夸奖（没点名机制词）+ @ 轮 → 纯文本调用后模型判「不是修改
@@ -1544,50 +1555,75 @@ class RevisionPipelineTest(unittest.TestCase):
         m_llm.assert_not_called()
         m_gen.assert_not_called()
 
-    def test_own_image_with_channel_word_uses_ledger_zero_calls(self):
-        # 自家图 +「三档」→ 账本提示词 + 新渠道直接入队，零识图零 LLM
-        out, m_describe, m_llm, m_gen, _ = self._decide(
-            "三档", quoted="编号 HT-20261005-010329-595",
+    def test_own_image_with_channel_word_goes_through_the_model(self):
+        # 引用自家图 +「三档」= 用户点名渠道 → 点名优先（2026-12-06 起不再有
+        # 零 LLM 直出：重跑还是改词交模型判）。没点名时的硬沿用在下面
+        # `test_own_image_quote_keeps_the_quoted_channel`。
+        out, m_describe, m_llm, m_gen, m_text = self._decide(
+            "三档",
+            seen='{"skill": "hd_3_clear", "prompt": "logged, miku, changed"}',
+            quoted="编号 HT-20261005-010329-595",
             lookup_row={"prompt": "logged, miku", "skill": "hd_3_curvy"})
         self.assertEqual(out, "")
-        m_describe.assert_not_called()
-        m_llm.assert_not_called()
-        m_gen.assert_called_once_with("logged, miku", skill="hd_3_clear",
-                                      _skip_confirm=True)
+        self.assertEqual(m_text.call_count, 1)       # 过模型
+        self.assertEqual(m_gen.call_args.kwargs["skill"], "hd_3_clear")
 
-    def test_own_image_tier_change_replays_ledger_seed(self):
-        # 换档复刻（2026-10-05 用户拍板）：引用 HT 图 +「三档」→ 账本提示词
-        # 和账本种子一起入队，构图贴近原图、只换画质工作流。
-        out, m_describe, m_llm, m_gen, _ = self._decide(
+    def test_own_image_quote_keeps_the_quoted_channel(self):
+        """引用自家图 + 没点名渠道：模型填 qwen 也不采信，沿用被引用那张。
+
+        2026-12-06 用户拍板：「引用大大怪的生图回执，回执是什么渠道就什么渠道，
+        不要随便给他切渠道，除非用户指定要用什么样的渠道」——qwen 除了用户点名
+        之外缺点很明显。怀远 1486431795 22:23 / 22:31 两单就是被模型切到 qwen 的。
+        """
+        out, _d, _m, m_gen, _ = self._decide(
+            "阿黑颜，粉心瞳孔，双手比耶，地上加一滩水渍",
+            '{"skill": "qwen_image_v1", "prompt": "1girl, ahegao, peace sign"}',
+            quoted="编号 HT-20261206-221946-631",
+            lookup_row={"prompt": "1girl, old", "skill": "krea2-jiguang"})
+        self.assertEqual(out, "")
+        self.assertEqual(m_gen.call_args.kwargs["skill"], "krea2-jiguang")
+
+    def test_own_image_quote_honours_a_named_channel(self):
+        # 同上但用户点名了 → 点名赢，不硬沿用。
+        out, _d, _m, m_gen, _ = self._decide(
+            "换 qwen 再跑，表情再夸张一点",
+            '{"skill": "qwen_image_v1", "prompt": "1girl, ahegao"}',
+            quoted="编号 HT-20261206-221946-631",
+            lookup_row={"prompt": "1girl, old", "skill": "krea2-jiguang"})
+        self.assertEqual(out, "")
+        self.assertEqual(m_gen.call_args.kwargs["skill"], "qwen_image_v1")
+
+    def test_own_image_tier_change_goes_through_the_model(self):
+        # 换档复刻原来走零 LLM 直出（账本提示词 + 账本种子一起入队）。
+        # 2026-12-06 删掉直出闸后，「引用回执重跑还是改词」由模型自己判；
+        # 账本 seed 不再由代码硬塞（模型给不出 seed），点名渠道照旧生效。
+        out, m_describe, m_llm, m_gen, m_text = self._decide(
             "三档", quoted="编号 HT-20261005-010329-595",
             lookup_row={"prompt": "logged, miku", "skill": "hd_3_clear",
                         "seed": "414004422"})
         self.assertEqual(out, "")
-        m_describe.assert_not_called()
-        m_llm.assert_not_called()
-        m_gen.assert_called_once_with("logged, miku", skill="hd_3_clear",
-                                      _skip_confirm=True, seed="414004422")
+        self.assertGreaterEqual(m_text.call_count, 1)
+        self.assertEqual(m_gen.call_args.kwargs["skill"], "hd_3_clear")
+        self.assertNotIn("seed", m_gen.call_args.kwargs)
 
-    def test_own_image_seed_not_passed_to_nai_channel(self):
-        # NAI 不认 seed（传了直接报错）：引用 HT 图 +「nai」→ 不带种子入队。
-        out, m_describe, m_llm, m_gen, _ = self._decide(
+    def test_own_image_named_nai_channel_keeps_no_seed(self):
+        # NAI 不认 seed（传了直接报错）：走模型后同样不带种子。
+        out, _d, _m, m_gen, _m_text = self._decide(
             "nai", quoted="编号 HT-20261005-010329-595",
             lookup_row={"prompt": "logged, miku", "skill": "hd_3_clear",
                         "seed": "414004422"})
         self.assertEqual(out, "")
-        m_gen.assert_called_once_with("logged, miku", skill="nai",
-                                      _skip_confirm=True)
+        self.assertEqual(m_gen.call_args.kwargs["skill"], "nai")
         self.assertNotIn("seed", m_gen.call_args.kwargs)
 
     def test_own_image_without_seed_stays_random(self):
         # 老账本记录没有 seed（空串）→ 照旧随机，不传 seed 参数。
-        out, m_describe, m_llm, m_gen, _ = self._decide(
+        out, _d, _m, m_gen, _m_text = self._decide(
             "三档", quoted="编号 HT-20261005-010329-595",
             lookup_row={"prompt": "logged, miku", "skill": "hd_3_clear",
                         "seed": ""})
         self.assertEqual(out, "")
-        m_gen.assert_called_once_with("logged, miku", skill="hd_3_clear",
-                                      _skip_confirm=True)
+        self.assertEqual(m_gen.call_args.kwargs["skill"], "hd_3_clear")
         self.assertNotIn("seed", m_gen.call_args.kwargs)
 
     def test_foreign_image_ignores_last_job(self):
@@ -3738,9 +3774,9 @@ class ReviseChannelListTest(unittest.TestCase):
         """
         t = direct_gen._REVISE_TEMPLATE
         for word in ("引用图 = 用那张图自己的渠道",
-                     "不许因为没点名就留空",
-                     "用户没点名渠道 + 有引用图 → skill 填原渠道",
-                     "只有用户真的点名了别家"):
+                     "必须填原渠道",
+                     "不许换成 qwen",
+                     "只有用户原话真的点名了别家渠道才换"):
             with self.subTest(word=word):
                 self.assertIn(word, t)
         self.assertNotIn("用户没点名渠道时就别填 skill", t)
@@ -3763,14 +3799,14 @@ class ReviseChannelListTest(unittest.TestCase):
 
         2026-10-17 定的「图生图就走 qwen」被 2026-11-25 的「原渠道优先」
         取代：用户引用 anima 线条的图说「换白色毛衣」， expects anima-line
-        改词重画，而不是 qwen 垫图。
+        改词重画，而不是 qwen 垫图。2026-12-06 起再收紧一层：渠道是被引用
+        那张的原渠道（硬规矩），代码兜底也一并硬沿用。
         """
         t = direct_gen._REVISE_TEMPLATE
-        for word in ("原渠道有图生图骨架就用原渠道",
-                     "不换 qwen",
-                     "原渠道没有 i2i 骨架（jank / nffa / cunny / miao / sd / moss",
-                     "绝不换成 qwen_image_v1",
-                     "skill 一律沿用原渠道、别换"):
+        for word in ("渠道一律是被引用那张的原渠道",
+                     "不许换成 qwen",
+                     "原渠道查不到（不是自家图）才留空走默认",
+                     "`skill` 沿用原渠道"):
             with self.subTest(word=word):
                 self.assertIn(word, t)
         self.assertNotIn("原渠道没有 i2i 骨架或查不到原渠道时填", t)
