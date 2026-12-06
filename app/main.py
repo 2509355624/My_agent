@@ -10,6 +10,7 @@ import base64
 import ipaddress
 import socket
 import time
+import threading
 import requests
 from flask import (Flask, request, jsonify, send_from_directory, send_file,
                    Response, stream_with_context)
@@ -1391,6 +1392,39 @@ def run():
     # 所有 log.info 都被 lastResort 悄悄丢掉（它只放 WARNING 以上）——网页端
     # 的模型调用、生图、QQ 推送在日志里全程无声。这里补上。
     logsetup.setup("agent")
+
+    # 任务存档目录（2026-12-05）：网页端写 `state/processing/web`，qq_bot 写
+    # `state/processing/qq`，两层目录隔开，谁重启都不会互相覆盖。
+    try:
+        from app.features.image import queue_store
+        queue_store.set_proc("web")
+    except Exception:                              # noqa: BLE001
+        logging.getLogger("main").exception("设置任务存档目录失败")
+
+    # 上次没跑完的网页任务（2026-12-05）：进程重启后 `_JOBS` 是空的，用户那边
+    # 的页面还在按任务号轮询。延迟几秒再重建，别和启动期的初始化抢资源。
+    def _restore_web_jobs():
+        try:
+            time.sleep(3)
+            from app.features.image import routes as image_routes
+            from app.features.image import queue_store
+            from app.features.image import jobs as image_jobs
+            n = image_routes.restore_jobs()
+            if n:
+                logging.getLogger("main").info("网页任务恢复：%d 张重新排队", n)
+            # web 层本地单（直连链路、web_job 空）：主站启动同样接回队列；
+            # 接不回的死 pid 孤儿档由 _restore_queued 末尾清掉，别留着被名额闸
+            # 误算成在途，导致新需求被误判「排满」。
+            try:
+                image_jobs._restore_queued()
+            except Exception:
+                logging.getLogger("main").exception("网页本地单恢复失败")
+            queue_store.prune(proc="webjobs")
+            queue_store.prune()
+        except Exception:
+            logging.getLogger("main").exception("网页任务恢复失败")
+
+    threading.Thread(target=_restore_web_jobs, daemon=True).start()
 
     # 启动时确保每个 agent 的会话文件都以稳定 system 头开始（prefix cache 锚点）。
     # agents/ 下一个目录都没有时，也要保证默认 agent 可用，否则第一次聊天

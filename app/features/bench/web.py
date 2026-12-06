@@ -56,6 +56,7 @@ from flask import Blueprint, jsonify, request, send_file
 from app.gateways import friend_auth
 from app.features.qq import api as qq_api
 from app.features.bench import api as runbench_api
+from app.features.bench import scale_rules as SR
 from app.config import state_path
 
 log = logging.getLogger("runbench_web")
@@ -117,6 +118,109 @@ _JOBS = {}
 _JOBS_LOCK = threading.Lock()
 _BATCHES = {}                    # 批次号 -> {state, total, queued, fail, ts}
 _BATCH_LOCK = threading.Lock()
+
+# ── 抽卡已抽清单（2026-12-05）──────────────────────────────────────
+# 牌堆状态纯内存会随刷新/重开浏览器丢失，这里按会话把"抽过哪些动作/服饰/场景/
+# 表情"落盘；重进先排除清单里的，避免刚抽过的又冒出来。后端只存条目标识串，
+# 不碰词池本身。身份键与在途口径一致：私聊.QQ号 / 群聊.群号。
+_SEEN_FILE = state_path("runbench_gacha_seen.json")
+_SEEN_LOCK = threading.RLock()
+_SEEN_CACHE = None
+_SEEN_CAP = 4000                 # 每类封顶，防清单无限膨胀
+
+
+def _seen_load():
+    global _SEEN_CACHE
+    if _SEEN_CACHE is not None:
+        return _SEEN_CACHE
+    try:
+        with open(_SEEN_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    _SEEN_CACHE = data
+    return data
+
+
+def _seen_save():
+    """原子落盘；写失败只警告，内存态照常生效。"""
+    try:
+        d = os.path.dirname(_SEEN_FILE)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        tmp = _SEEN_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_seen_load(), f, ensure_ascii=False, indent=1)
+        os.replace(tmp, _SEEN_FILE)
+    except OSError:
+        log.warning("抽卡已抽清单写不进去（内存态照常生效）", exc_info=True)
+
+
+def _seen_key(target, target_id):
+    return "%s.%s" % (str(target or ""), str(target_id or ""))
+
+
+# ── 自定义角色（2026-12-05 用户拍板持久化）──────────────────────────
+# 角色特征提示词按会话身份落盘，重进不用重粘。身份键与已抽清单同口径：
+# 私聊.QQ号 / 群聊.群号，各存各的；每身份只存一份当前角色（单文本字段）。
+# 群聊 UI 暂不放开，存储键位先预留。
+_CUSTOM_FILE = state_path("runbench_custom_chars.json")
+_CUSTOM_LOCK = threading.RLock()
+_CUSTOM_CACHE = None
+_CUSTOM_CHAR_MAX = 2000           # 角色特征词长度封顶
+
+
+def _custom_load():
+    global _CUSTOM_CACHE
+    if _CUSTOM_CACHE is not None:
+        return _CUSTOM_CACHE
+    try:
+        with open(_CUSTOM_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    _CUSTOM_CACHE = data
+    return data
+
+
+def _custom_save():
+    """原子落盘；写失败只警告，内存态照常生效。"""
+    try:
+        d = os.path.dirname(_CUSTOM_FILE)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        tmp = _CUSTOM_FILE + ".tmp"
+        with _CUSTOM_LOCK:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(_custom_load(), f, ensure_ascii=False, indent=1)
+            os.replace(tmp, _CUSTOM_FILE)
+    except OSError:
+        log.warning("自定义角色写不进去（内存态照常生效）", exc_info=True)
+
+
+def _custom_get(key):
+    row = _custom_load().get(key)
+    if isinstance(row, dict):
+        return str(row.get("text") or "")
+    return ""
+
+
+def _custom_set(key, text):
+    """存/清一条自定义角色。text 空串=清除该键。返回 (text, 错话)。"""
+    text = str(text or "").strip()
+    if len(text) > _CUSTOM_CHAR_MAX:
+        return "", "角色特征太长，最多 %d 字。" % _CUSTOM_CHAR_MAX
+    data = _custom_load()
+    if text:
+        data[key] = {"text": text, "ts": int(time.time())}
+    else:
+        data.pop(key, None)
+    _custom_save()
+    return text, ""
 
 
 def _check_token():
@@ -197,38 +301,114 @@ def _gacha_pool():
                     log.warning("抽卡池读不出来: %s", fn, exc_info=True)
             if _POOL["data"] is None:
                 _POOL["data"] = {}
+        _merge_new_outfits(_POOL["data"])
+        _merge_new_situations(_POOL["data"])
+        _ensure_buckets(_POOL["data"])
         return _POOL["data"]
 
 
-def _pose_level(p):
-    """v2 的姿势第 4 位是 0 安全 / 1 轻度 / 2 全开；老池只有 is_nsfw。"""
-    if len(p) > 3:
-        try:
-            return int(p[3])
-        except (TypeError, ValueError):
-            pass
-    return 2 if p[2] else 0
+def _merge_new_outfits(data):
+    """运行时并入新增服饰（方案 A）：与离线打包同源 gacha_outfits_new.json，
+    按英文 tag 签名去重；不改 v2 源池，以后增补套装前后端同时生效。"""
+    if data.get("_outfits_merged"):
+        return
+    data["_outfits_merged"] = True
+    try:
+        with open(state_path("gacha_outfits_new.json"), encoding="utf-8") as f:
+            nw = json.load(f)
+    except Exception:
+        log.warning("新增服饰池读不出来，后端沿用 v2 服饰", exc_info=True)
+        return
+
+    def _sig(tags):
+        return tuple(sorted(str(t).strip().lower() for t in tags if t))
+
+    outfits = data.setdefault("outfits", [])
+    have = {_sig(o[1]) for o in outfits}
+    for title, tags in nw.get("outfits", []):
+        s = _sig(tags)
+        if s in have:
+            continue
+        have.add(s)
+        outfits.append([title, [str(t) for t in tags]])
 
 
-def _level_pool(pool, level):
-    cand = [p for p in pool["poses"] if _pose_level(p) == level]
-    if cand:
-        return cand
-    # 该档没有姿势就退一步：安全档退回所有非 R18，其余退回全池
-    if level == 0:
-        return [p for p in pool["poses"] if not p[2]] or pool["poses"]
-    return pool["poses"]
+def _merge_new_situations(data):
+    """运行时并入情境行为条目 + 补充表情（与离线打包同源 gacha_situation_new.json）。
+    不改 v2 源池；情境条目回答「在做什么」，与体位条目叠加出故事感。"""
+    if data.get("_sit_merged"):
+        return
+    data["_sit_merged"] = True
+    try:
+        with open(state_path("gacha_situation_new.json"), encoding="utf-8") as f:
+            nw = json.load(f)
+    except Exception:
+        log.warning("情境池读不出来，后端沿用 v2 动作/表情", exc_info=True)
+        return
+
+    def _sig(tags):
+        return tuple(sorted(str(t).strip().lower() for t in tags if t))
+
+    sits = data.setdefault("situations", [])
+    have_s = {_sig(s[1]) for s in sits}
+    for title, tags, *rest in nw.get("situations", []):
+        s = _sig(tags)
+        if s in have_s:
+            continue
+        have_s.add(s)
+        sits.append([title, [str(t) for t in tags]] + list(rest))
+
+    exps = data.setdefault("expressions", [])
+    have_e = {_sig(e[1]) for e in exps}
+    for title, tags, old in nw.get("expressions", []):
+        s = _sig(tags)
+        if s in have_e:
+            continue
+        have_e.add(s)
+        exps.append([title, [str(t) for t in tags], old])
+
+
+# 四档：0 安全 / 1 轻度 / 2 重度 / 3 放开
+LEVEL_NAMES = ("安全", "轻度", "重度", "放开")
+
+
+def _ensure_buckets(data):
+    """按四档规则把动作/表情/服饰拆成子桶，挂在池数据上惰性构建一次。"""
+    if "_pose_b" in data:
+        return
+    pose_b, expr_b, outfit_b, sit_b = [[], [], [], []], [[], [], [], []], [[], [], [], []], [[], [], [], []]
+    for p in data.get("poses", []):
+        old = int(p[3]) if len(p) > 3 else (2 if p[2] else 0)
+        pose_b[SR.map_pose_level(old, p[1])].append(p)
+    for e in data.get("expressions", []):
+        old = int(e[2]) if len(e) > 2 else 0
+        expr_b[SR.map_expr_level(old, e[1])].append(e)
+    for o in data.get("outfits", []):
+        outfit_b[SR.classify_outfit(o[0], o[1])].append(o)
+    for s in data.get("situations", []):
+        old = int(s[3]) if len(s) > 3 else (2 if s[2] else 0)
+        sit_b[SR.map_pose_level(old, s[1])].append(s)
+    data["_pose_b"], data["_expr_b"], data["_outfit_b"], data["_sit_b"] = pose_b, expr_b, outfit_b, sit_b
+
+
+def _pick(buckets, level):
+    level = max(0, min(int(level or 0), 3))
+    return buckets[level] or buckets[0]
 
 
 def _draw_card(pool, level):
-    """抽一张。level 只切姿势池（0 安全 / 1 轻度 / 2 全开），角色三档共用。"""
-    level = max(0, min(int(level or 0), 2))
-    pose = random.choice(_level_pool(pool, level))
+    """抽一张。level 成套切动作/服饰/表情子池（0安全/1轻度/2重度/3放开），角色共用。"""
+    level = max(0, min(int(level or 0), 3))
+    _ensure_buckets(pool)
+    pose = random.choice(_pick(pool["_pose_b"], level))
 
     role = random.choice(pool["roles"])
     tags = list(role[1])
     has_outfit = any(w in t.lower() for w in _OUTFIT_W for t in tags)
-    outfit = None if has_outfit else random.choice(pool["outfits"])
+    # 放开档服饰偏薄，并入重度桶一起抽（动作/表情不并，仍按档切）
+    outfit_b = pool["_outfit_b"]
+    outfit_pool = outfit_b[2] + outfit_b[3] if level == 3 else _pick(outfit_b, level)
+    outfit = None if has_outfit else random.choice(outfit_pool or outfit_b[0])
 
     scene = random.choice(pool["scene"]["in" if random.random() < .5 else "out"])
     tm = random.choice(pool["time"])
@@ -236,12 +416,20 @@ def _draw_card(pool, level):
     shot = random.choice(pool["shots"])
     artist = random.choice(pool["artists"]) if random.random() < .2 else ""
 
-    level = _pose_level(pose)
-    head = ["masterpiece", "best quality",
-            "explicit" if level == 2 else "safe", "1girl"]
+    expr_pool = _pick(pool["_expr_b"], level)
+    expr = random.choice(expr_pool) if expr_pool else None
+
+    sit_b = pool.get("_sit_b") or [[], [], [], []]
+    sit_pool = _pick(sit_b, level)
+    sit = random.choice(sit_pool) if sit_pool else None
+
+    scale_tag = "explicit" if level == 3 else "revealing clothes" if level == 2 else "safe"
+    head = ["masterpiece", "best quality", scale_tag, "1girl"]
     parts = (head + tags + ([("@" + artist)] if artist else [])
              + [scene, tm] + ([weather] if weather else [])
-             + list(pose[1]) + (list(outfit[1]) if outfit else []) + list(shot[1]))
+             + list(pose[1]) + (list(sit[1]) if sit else [])
+             + (list(expr[1]) if expr else [])
+             + (list(outfit[1]) if outfit else []) + list(shot[1]))
     seen, pos = set(), []
     for t in parts:
         t = str(t).replace("_", " ").strip()
@@ -254,12 +442,18 @@ def _draw_card(pool, level):
     zh = pool.get("zh") or {}
     desc = "，".join([_zh(zh.get("scene"), scene), _zh(zh.get("time"), tm)]
                      + ([_zh(zh.get("weather"), weather)] if weather else []))
-    desc += "。" + pose[0] + ("，穿" + outfit[0] if outfit else "") + "。"
+    desc += "。" + pose[0]
+    if sit:
+        desc += "，" + sit[0]
+    if expr:
+        desc += "，" + expr[0]
+    desc += ("，穿" + outfit[0] if outfit else "") + "。"
 
     return {"title": role[0], "level": level,
-            "level_name": ("安全", "轻度", "全开")[level],
-            "nsfw": level == 2, "desc": desc,
+            "level_name": LEVEL_NAMES[level],
+            "nsfw": level == 3, "desc": desc,
             "scene": _zh(zh.get("scene"), scene),
+            "expression": expr[0] if expr else "",
             "positive": ", ".join(pos), "negative": _NEG}
 
 
@@ -287,8 +481,8 @@ def api_cards():
     """随机抽卡：一次给 n 张成品卡（默认 3）。
 
     数据在服务端，前端只拿几条 —— 页面不用背整个池子。
-    `level=0|1|2` 切姿势档（安全 / 轻度 / 全开），角色三档共用；
-    老参数 `nsfw=1` 等价于 level=2，不传默认 level=0（安全）。
+    `level=0|1|2|3` 成套切动作/服饰/表情档（安全 / 轻度 / 重度 / 放开），角色共用；
+    老参数 `nsfw=1` 等价于 level=3（放开），不传默认 level=0（安全）。
     """
     k, parsed = _check_token()
     if k is None:
@@ -298,10 +492,10 @@ def api_cards():
         return jsonify({"ok": False,
                         "error": "抽卡池没建好，先跑 build_gacha_pool.py"}), 503
     raw_lv = str(request.args.get("level") or "").strip()
-    if raw_lv in ("0", "1", "2"):
+    if raw_lv in ("0", "1", "2", "3"):
         level = int(raw_lv)
     elif str(request.args.get("nsfw") or "").lower() in ("1", "true", "yes"):
-        level = 2          # 老参数兼容
+        level = 3          # 老参数兼容：全开 → 放开
     else:
         level = 0          # 默认安全
     try:
@@ -593,6 +787,70 @@ def api_slots():
     cur = _ijobs.inflight_count(target, target_id)
     limit, _peak, _tip = _ijobs.inflight_limit()
     return jsonify({"ok": True, "inflight": cur, "limit": limit})
+
+
+@bp.route("/api/runbench/gacha-seen", methods=["GET"])
+def api_gacha_seen():
+    """下发这个会话已抽过的条目清单（动作/服饰/场景/表情），前端建堆时排除。"""
+    k, parsed = _check_token()
+    if k is None:
+        return parsed
+    target, target_id = parsed
+    row = _seen_load().get(_seen_key(target, target_id), {})
+    seen = {cat: list(row.get(cat, [])) for cat in ("pose", "outfit", "scene", "expr")}
+    return jsonify({"ok": True, "seen": seen})
+
+
+@bp.route("/api/runbench/gacha-seen", methods=["POST"])
+def api_gacha_seen_push():
+    """前端把本次新抽的条目标识并入清单，去重落盘。只收四类字符串数组。"""
+    k, parsed = _check_token()
+    if k is None:
+        return parsed
+    body = request.get_json(silent=True) or {}
+    target, target_id = parsed
+    data = _seen_load()
+    row = data.setdefault(_seen_key(target, target_id), {})
+    for cat in ("pose", "outfit", "scene", "expr"):
+        items = body.get(cat)
+        if not isinstance(items, list):
+            continue
+        cur = row.setdefault(cat, [])
+        have = set(cur)
+        for it in items:
+            it = str(it or "").strip()
+            if it and it not in have:
+                cur.append(it)
+                have.add(it)
+                if len(cur) >= _SEEN_CAP:
+                    break
+    _seen_save()
+    return jsonify({"ok": True})
+
+
+@bp.route("/api/runbench/custom-char", methods=["GET"])
+def api_custom_char_get():
+    """下发当前会话上次保存的自定义角色特征词；没有就空串。不走列表缓存。"""
+    k, parsed = _check_token()
+    if k is None:
+        return parsed
+    target, target_id = parsed
+    return jsonify({"ok": True,
+                    "text": _custom_get(_seen_key(target, target_id))})
+
+
+@bp.route("/api/runbench/custom-char", methods=["POST"])
+def api_custom_char_save():
+    """保存/清除当前会话的自定义角色。只能写自己身份的键；空文本=清除。"""
+    k, parsed = _check_token()
+    if k is None:
+        return parsed
+    target, target_id = parsed
+    body = request.get_json(silent=True) or {}
+    text, err = _custom_set(_seen_key(target, target_id), body.get("text"))
+    if err:
+        return jsonify({"ok": False, "error": err}), 400
+    return jsonify({"ok": True, "text": text})
 
 
 @bp.route("/api/runbench/cover/<name>", methods=["GET"])

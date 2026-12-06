@@ -117,7 +117,7 @@ _turn_seq = itertools.count(1)
 
 def bind_context(session_key, target, target_id, quoted_images=None,
                  own_images=None, user_text=None, quoted_text=None,
-                 message_id=None, sender_uin=None):
+                 message_id=None, sender_uin=None, quoted_from_bot=None):
     """绑定当前线程正在处理的 QQ 会话。target 取 "private" / "group"。
 
     quoted_images 是**本轮**消息引用（reply）到的图片直链，按被引消息里出现
@@ -144,6 +144,11 @@ def bind_context(session_key, target, target_id, quoted_images=None,
     message_id / sender_uin（2026-10-30）：**点单那条消息本身**的 id 和点单人
     的 QQ 号。生图要几分钟，出图时早就不在「收消息」那一刻的上下文里了，所以
     必须在这里存下来，由 Job 一路带到发图那一行——见 `current_message_id`。
+
+    quoted_from_bot（2026-12-06）：本轮引用的消息**是不是机器人自己发的**。
+    `None` = 这轮没有引用（或没判出来），`True/False` = 判过。改图管道只认
+    「引用的是我发的图」才敢用上一单的提示词；引用用户自己的图时正文同样
+    可能是「（图片）」，光看文字分不出来（怀远 1486431795 那次吃错上一单）。
     """
     _local.session_key = session_key
     _local.target = target
@@ -151,6 +156,7 @@ def bind_context(session_key, target, target_id, quoted_images=None,
     _local.quoted_images = list(quoted_images or [])
     _local.own_images = list(own_images or [])
     _local.quoted_text = str(quoted_text or "")
+    _local.quoted_from_bot = quoted_from_bot
     _local.message_id = str(message_id or "")
     _local.sender_uin = sender_uin
     _local.turn_id = next(_turn_seq)
@@ -162,7 +168,7 @@ def clear_context():
     """摘掉绑定。worker 线程是复用的，不清理会把上一个会话带进下一轮。"""
     for attr in ("session_key", "target", "target_id", "quoted_images",
                  "own_images", "turn_id", "user_text", "quoted_text",
-                 "message_id", "sender_uin"):
+                 "message_id", "sender_uin", "quoted_from_bot"):
         if hasattr(_local, attr):
             delattr(_local, attr)
 
@@ -223,6 +229,16 @@ def current_own_images():
     （引用优先，空了才退回这份），合并会让「第几张」的序号含义变糊。
     """
     return list(getattr(_local, "own_images", None) or [])
+
+
+def current_quoted_from_bot():
+    """本轮引用的消息是不是机器人自己发的；没引用 / 判不出来时返回 None。
+
+    `None` 和 `False` 对调用方含义不同：None 是「这轮压根没引用」，
+    False 是「引用了，但不是我的」。改图管道只认 `True` 才敢用上一单的
+    提示词——引用用户自己的图时正文同样可能是「（图片）」，光看文字分不出来。
+    """
+    return getattr(_local, "quoted_from_bot", None)
 
 
 def current_turn_text():

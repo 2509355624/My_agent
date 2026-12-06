@@ -19,15 +19,21 @@ COMFYUI_PYTHON = os.getenv(
 )
 COMFYUI_ROOT = os.getenv("COMFYUI_ROOT", "D:\\AI\\ComfyUI_v037")
 # 重启 ComfyUI 时用的启动参数（看门狗与强杀重启共用，见 app/comfy_launch.py）。
-# 2026-10-28 主实例是 nightly 0.43.0，三个参数缺一不可：
+# 2026-10-28 主实例是 nightly 0.43.0，四个参数缺一不可：
 #   --disable-comfy-compiler  不加会 aimdo memory compile error 直接起不来
 #   --enable-triton-backend   nightly 的 int8_convrot 走这条路径
 #   --enable-cors-header "*"  网页端（5174）要能直接拉 8188 的图
+#   --enable-manager          （2026-12-06 加）启用 0.43 内置的官方
+#                             ComfyUI-Manager 集成（pip 包 comfyui-manager 4.5），
+#                             它提供 `POST /v2/manager/reboot`——`os.execv`
+#                             原地重启，不杀进程树、不换 PID。没有它的时候
+#                             每次重启只能 taskkill /F /T，20:28 那次强杀完
+#                             1 秒就 0x116 TDR 蓝屏。
 # 端口不写在这份字符串里也行——`comfy_launch` 会按 COMFYUI_URL 对齐。
 COMFYUI_LAUNCH_ARGS = os.getenv(
     "COMFYUI_LAUNCH_ARGS",
     "--listen 127.0.0.1 --port 8188 --disable-comfy-compiler "
-    "--enable-triton-backend --enable-cors-header *",
+    "--enable-triton-backend --enable-manager --enable-cors-header *",
 )
 
 # 默认生图渠道（2026-10-19）：用户没点名渠道、模型也没填 skill 时落这里。
@@ -286,6 +292,18 @@ NAI_API_KEY = os.getenv("NAI_API_KEY", "")
 NAI_PROXY = os.getenv("NAI_PROXY", "")
 NAI_ENABLED = os.getenv("NAI_ENABLED", "true").lower() not in ("0", "false", "no", "")
 NAI_OPEN_ACCESS = os.getenv("NAI_OPEN_ACCESS", "true").lower() not in ("0", "false", "no", "")
+
+# NAI 展示开关（2026-12-06 封存）。用户已经没有 NAI 账号了，要求**隐藏而不是删除**：
+# - 跑图台的渠道清单里不再出现 nai / nai_wide；
+# - QQ 那边的菜单、`generate_image` 的渠道说明里不再提它（模型根本不知道有这个渠道，
+#   也就不会推荐、不会去点名）；
+# - 管理页不再显示 NAI 总闸和单群「NAI」开关。
+#
+# **只关展示，逻辑全留**：`app/features/image/nai.py`、jobs 里的云端分支、
+# `nai_allowed()`、settings 里的 nai_enabled / nai_groups / nai_private 一个没动，
+# 已在跑的任务也不受影响（它们按 skill 名走，不看这个开关）。
+# 哪天把账号接回来，把这里改回 True 就全恢复，不用改任何别的地方。
+NAI_VISIBLE = False
 
 # ─── 生图审核（出图前最后一道闸）────────────────────
 # 单张的识图超时。**故意比 VISION_TIMEOUT 短**：

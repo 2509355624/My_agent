@@ -318,6 +318,31 @@ class QueuedLostTest(_TempLedger):
         self.assertEqual(1, n)
         m_text.assert_not_called()
 
+    def test_queued_job_with_restore_archive_is_not_reported(self):
+        """存档能重跑的排队任务**不许**报「没画成」（2026-12-06）。
+
+        入队同时写两份盘：`queue_store` 整套可重跑参数 + queued 轻记录。
+        重启后 `_restore_queued` 照存档重跑，告知路径却只看 pid 死活，
+        同一条任务一边重跑一边被告知丢了（2026-12-06 18:20 怀远那张）。
+        """
+        job_ledger.add(self._queued(pid=999999))
+        with mock.patch.object(image_jobs, "_send_text") as m_text, \
+             mock.patch("app.features.image.queue_store.load_all",
+                        return_value=[{"tag": "HT-Q1"}]):
+            n = image_jobs._report_queued_lost()
+        self.assertEqual(0, n)
+        m_text.assert_not_called()
+
+    def test_really_lost_job_is_still_reported(self):
+        # 存档里也找不到 → 才是真丢，照报（不能为了不误报把提示整个砍掉）
+        job_ledger.add(self._queued(pid=999999))
+        with mock.patch.object(image_jobs, "_send_text") as m_text, \
+             mock.patch("app.features.image.queue_store.load_all",
+                        return_value=[]):
+            n = image_jobs._report_queued_lost()
+        self.assertEqual(1, n)
+        m_text.assert_called_once()
+
     def test_report_is_wired_into_resume_pending(self):
         """重启入口必须真的调到它——这条是整个改动的落地点。"""
         job_ledger.add(self._queued(pid=999999))

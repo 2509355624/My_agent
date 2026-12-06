@@ -1246,11 +1246,12 @@ def distill(turns, custom=None, card_name="角色", epoch=0, batch_id=""):
     if custom is not None:
         llm.set_custom_override(custom)
     try:
-        # 链头跟随管理页「全局文本模型调度」（2026-12-02 统一调度）。
-        # 以前这里钉死 PERSONA_PROVIDER：前台已经切到官方，后台提炼线程还
-        # 在撞中转站，2026-12-02 12:09 那次 401 就是这么把整批记忆丢掉的
-        # （连续两次失败 → 丢弃这批）。
+        # 2026-12-05 用户拍板：记忆提炼属于网页扮演的开销，**固定走公用中转站**。
+        # 12-02 改成「跟随全局文本槽」之后，全局槽被设成站主付费的官方，
+        # 每提炼一批就烧一次站主的 key（12-05 网页扮演 398 次调用全在官方）。
+        # 失败仍由链尾的自定义模型 / 已充值余额兜，绝不默认落官方。
         raw = llm.call_llm([{"role": "user", "content": prompt}],
+                           provider=PERSONA_PROVIDER, model=PERSONA_MODEL,
                            temperature=0.2, max_tokens=1600)
     except Exception:                                    # noqa: BLE001
         log.exception("记忆提炼调用失败 %s-%s", start, end)

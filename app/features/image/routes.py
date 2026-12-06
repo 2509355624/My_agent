@@ -50,7 +50,7 @@ from app.features.image import out as image_out
 from app.features.image import gen_steps
 from app.features.image import gen_params
 from app.core.cancel import Cancelled
-from app.config import COMFYUI_URL, NAI_API_KEY, WEB_DIR, state_path
+from app.config import COMFYUI_URL, NAI_API_KEY, NAI_VISIBLE, WEB_DIR, state_path
 from app.config import QQ_AGENT_ID, WORKSPACE_LOWRES
 from app.features.image.direct_gen import _allowed_skills
 from app.gateways import visitor as _visitor
@@ -313,6 +313,11 @@ def channels():
         return out
     for sk in allowed:
         if sk in image_jobs.NAI_SKILLS:
+            # 2026-12-06 封存：用户已没有 NAI 账号，跑图台（以及漫画台的画风卡，
+            # 那边复用这份清单）一律不再列这两个渠道。只关展示——nai.py / jobs
+            # 里的云端分支原样留着，`NAI_VISIBLE` 改回 True 就全回来。
+            if not NAI_VISIBLE:
+                continue
             if not NAI_API_KEY:
                 continue
             out.append({"id": sk,
@@ -558,7 +563,10 @@ def _run(job):
                 skill=job["skill"], prompt=job["prompt"], seed=None,
                 landscape=(job["skill"] == "nai_wide"),
                 out_dir=_out_dir_for(job)
-                or ("web_" + str(job.get("owner") or "anonymous")))
+                or ("web_" + str(job.get("owner") or "anonymous")),
+                # 这张由本台台账管（2026-12-05）：队列层别存它的存档，
+                # 重启时由 `restore_jobs` 重建，不然两边各恢复一遍就是两张。
+                web_job=job["id"])
             if queued is None:
                 raise RuntimeError(reason or "NAI 队列拒绝了这张图")
             queued.cancel = job["abort"]
@@ -598,7 +606,9 @@ def _run(job):
                 skill=job["skill"], prompt=job["prompt"], seed=job["seed"],
                 out_dir=_out_dir_for(job)
                 or ("web_" + str(job.get("owner") or "anonymous")),
-                i2i_src=i2i_src, i2i_name=_I2I_PLACEHOLDER)
+                i2i_src=i2i_src, i2i_name=_I2I_PLACEHOLDER,
+                # 同上：本台台账管，队列层不存二份。
+                web_job=job["id"])
             if mj is None:
                 raise RuntimeError(reason or "没排上队")
             mj.cancel = job["abort"]
@@ -781,6 +791,9 @@ def _run(job):
         # 变成前端永远「排队中」的那张图。
         with _JOBS_LOCK:
             job["_thread_alive"] = False
+        # 走到这儿这张单已经有结论了，存档没用了。只有进程被硬杀才会留下
+        # 存档，那种才是 `restore_jobs` 要接手的。（2026-12-05）
+        _job_store_drop(job["id"])
 
 
 _I2I_PLACEHOLDER = "__I2I_SRC__"   # 与 `generate_image._I2I_SRC_PLACEHOLDER` 同值
@@ -1706,6 +1719,102 @@ def api_submit():
     return jsonify({"ok": True, "job": out})
 
 
+# ── 任务存档（2026-12-05）──────────────────────────────────────────────
+# 重启 5174 之后 `_JOBS` 是空的：前端拿着任务号来查，查到「没这张」，排队中
+# 和正在跑的单就凭空消失了。这里把每条还没结论的任务存进
+# `state/processing/webjobs/<job_id>.json`，进程起来时重建 + 重跑。
+# **只存参数、不存 workflow**：网页端 `_run` 本来就是拿这些参数现场 build 的
+# （见它三个分支），存了 workflow 反而会和将来改过的骨架对不上。
+_WEBJOBS_PROC = "webjobs"
+
+
+def _job_store_save(job):
+    """这条任务落盘。失败只记日志——存档是保险，不能因为它画不出图。"""
+    try:
+        from app.features.image import queue_store
+        rec = {k: v for k, v in job.items() if k != "abort"}
+        rec["tag"] = job["id"]
+        rec["created"] = float(job.get("ts") or time.time())
+        rec["pid"] = os.getpid()
+        queue_store.save(rec, proc=_WEBJOBS_PROC)
+    except Exception:
+        log.warning("网页任务存档失败（不影响出图）：%s", job.get("id"),
+                    exc_info=True)
+
+
+def _job_store_drop(job_id):
+    """这条任务有结论了，存档删掉。幂等。"""
+    try:
+        from app.features.image import queue_store
+        queue_store.drop(job_id, proc=_WEBJOBS_PROC)
+    except Exception:
+        log.warning("网页任务存档清理失败：%s", job_id, exc_info=True)
+
+
+def restore_jobs(limit=20):
+    """启动时把上次没跑完的网页任务重建回 `_JOBS` 并重跑（2026-12-05）。
+
+    能捞到的只有「进程被直接杀掉」留下的：正常跑完的任务在线程退场时就删档
+    了（见 `_run` 的 finally）。所以这里出现的都是真没出图的。
+
+    **已知代价**：如果崩的那会儿这张已经交给 ComfyUI、甚至已经画完了，
+    重启后会再画一遍——网页端这条链没有 `job_ledger` 那种「按 prompt_id
+    捞图补发」的路径。宁可多一张，不能少一张。
+
+    返回重建的条数。
+    """
+    from app.features.image import queue_store
+    try:
+        recs = queue_store.load_all(proc=_WEBJOBS_PROC)
+    except Exception:
+        log.warning("恢复网页任务：读存档失败，本次跳过", exc_info=True)
+        return 0
+    if not recs:
+        return 0
+    live = []
+    for rec in recs:
+        job_id = str(rec.get("id") or rec.get("tag") or "")
+        if not job_id:
+            continue
+        if image_jobs.other_process_alive(rec.get("pid")):
+            log.info("恢复网页任务：%s 属于还活着的进程 %s，不动",
+                     job_id, rec.get("pid"))
+            continue
+        live.append((job_id, rec))
+    if not live:
+        return 0
+    if len(live) > limit:
+        # `load_all` 按创建时间从旧到新，留下最新的那些。
+        log.warning("恢复网页任务：%d 条超过上限 %d，这次只恢复最新 %d 条",
+                    len(live), limit, limit)
+        live = live[-limit:]
+    n = 0
+    for job_id, rec in live:
+        try:
+            job = {k: v for k, v in rec.items()
+                   if k not in ("tag", "created", "pid")}
+            job["id"] = job_id
+            job["state"] = "queued"
+            job["error"] = ""
+            job["file"] = ""
+            job["abort"] = threading.Event()      # Event 存不下来，现造
+            job["_thread_alive"] = True
+            # 重新计时：前端「已等多久」按这个算，不能让用户看到「等了 6 小时」。
+            job["ts"] = time.time()
+            with _JOBS_LOCK:
+                _JOBS[job_id] = job
+            _archive_back(job, {"job": job_id, "err": False,
+                                "note": "刚才重启了一下，这张重新排队了"})
+            threading.Thread(target=_run, args=(job,), daemon=True).start()
+            n += 1
+            log.info("恢复网页任务：%s 重新排队（%s %s）", job_id,
+                     job.get("skill"), job.get("owner"))
+        except Exception:
+            log.warning("恢复网页任务：%s 恢复失败，留到下次", job_id,
+                        exc_info=True)
+    return n
+
+
 def _enqueue_job(spec, owner, user_text="", lowres_on=False, src="workspace"):
     """建一条本台任务并起 worker。→ (job, None) 成功；→ (None, 一句人话) 没名额。
 
@@ -1826,6 +1935,9 @@ def _enqueue_job(spec, owner, user_text="", lowres_on=False, src="workspace"):
     # 写不进去（记录还没推上来）也不要紧：adopt 那边有按记录 id 精确认领的一条。
     _archive_back(job, {"job": job["id"], "err": False,
                         "note": "正在跑，画好会自动弹出来"})
+    # 存档要赶在线程起来之前：线程里第一件事就可能失败，那样 finally 会先
+    # 删档、这边再存回来，留下一条永远不该恢复的记录。
+    _job_store_save(job)
     threading.Thread(target=_run, args=(job,), daemon=True).start()
     return job, None
 

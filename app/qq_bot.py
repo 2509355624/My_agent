@@ -1391,12 +1391,22 @@ class SessionRunner:
         # 一条消息都要白跑一次 HTTP。这也是 IO，必须在 worker 线程上做。
         quote_blocks, quote_images = [], []
         quoted_text = ""            # 第一条引用的正文原文（直达管道用）
+        # 本轮引用的消息是不是**我自己发的**（2026-12-06）：`None` = 没有引用，
+        # True/False = 判过。多引用时只有「每一条都是我发的」才算 True——引用
+        # 用户自己的图时正文同样只剩「（图片）」，光看文字分不出来，改图管道
+        # 只能靠这个事实决定要不要用上一单的提示词（怀远 1486431795 实录）。
+        quoted_from_bot = None
         for it in batch:
             who = it.get("sender") or ""
             for q in (it.get("quotes") or []):
-                block, q_images = _resolve_quote(q, QQ_QUOTE_MAX_CHARS)
+                block, q_images, from_bot = _resolve_quote(
+                    q, QQ_QUOTE_MAX_CHARS, with_owner=True)
                 if not block:
                     continue
+                if quoted_from_bot is None:
+                    quoted_from_bot = bool(from_bot)
+                elif not from_bot:
+                    quoted_from_bot = False
                 # 正文原文（去掉「[引用 xx 的消息]」头）留给直达管道的
                 # 「引用提示词 + 渠道词」场景；只收第一条，多引用不叠加。
                 if not quoted_text:
@@ -1553,7 +1563,8 @@ class SessionRunner:
                             # 点单那条消息的 id 与点单人的号（2026-10-30）：
                             # 出图后要「引用他这句 + @ 他一下」，见 qq_api.send_image。
                             message_id=batch[0].get("reply_to") or "",
-                            sender_uin=batch[0].get("sender_uin"))
+                            sender_uin=batch[0].get("sender_uin"),
+                            quoted_from_bot=quoted_from_bot)
         # moss 小漫画的「回头续集」确认（2026-10-31）：私聊里从中间某页重开
         # 会把后面几页踢出主线，所以先弹一句问。**排在生图确认闸前面**——
         # 两个 pending 可能同时挂着，截断比白画一张严重得多，先让它吃。
@@ -2390,6 +2401,14 @@ def main():
     # 控制台 + logs/qq_bot.log（轮转）。模型调用（[llm]）和降级（[chain]）现在
     # 都走 logging，所以窗口滚动 / 重定向都吃不掉它们。
     logsetup.setup("qq_bot")
+    # 任务存档目录（2026-12-05）：QQ 层的排队任务写 `state/processing/qq`，
+    # 和 5174 的 `web` 分开。必须在任何 enqueue / resume_pending 之前设好，
+    # 否则重启恢复会去读网页那层的目录。
+    try:
+        from app.features.image import queue_store
+        queue_store.set_proc("qq")
+    except Exception:                              # noqa: BLE001
+        log.exception("设置任务存档目录失败")
     if not QQ_AGENT_ID:
         log.error("QQ_AGENT_ID 为空，先配好 .env 再启动")
         return

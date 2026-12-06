@@ -99,7 +99,8 @@ def _persona_chain_down(e):
     return jsonify({
         "ok": False,
         "code": "relay_down",
-        "error": "公共免费的 %s 暂时连不上" % config.PERSONA_PUBLIC_LABEL,
+        "error": "网页扮演暂时用不了：公共免费的 %s 连不上，且不再用站主付费的官方兜底。"
+                 "请接一个你自己的模型，或充值后再试" % config.PERSONA_PUBLIC_LABEL,
         "has_custom": bool(getattr(e, "has_custom", False)),
         "detail": str(e)[:160],
     }), 503
@@ -144,12 +145,28 @@ def persona_models_api():
     前端拿 `id` / `label` / `note` 画一排按钮，选中后随每轮 body 带 `model`。
     """
     cur = persona.display_model()
+    # 2026-12-05 用户拍板：没充值的玩家看不到「站主付费的官方」这一项。
+    # 以前白名单把官方排第一、还当默认下发，前端一切默认就选中它，
+    # 后端再按「跟随全局」（全局槽也是官方）放行，等于免费烧站主的 key。
+    paid_ok = False
+    try:
+        from app.features.persona import billing as persona_billing
+        paid_ok = persona_billing.paid_enabled()
+    except Exception:                                    # noqa: BLE001
+        paid_ok = False
+    models = [m for m in config.PERSONA_MODELS if paid_ok or not m.get("paid")]
+    default = config.PERSONA_MODEL_DEFAULT
+    if not any(m["id"] == default for m in models):
+        default = models[0]["id"] if models else ""
+    current = cur.get("id") or ""
+    if not any(m["id"] == current for m in models):
+        current = ""
     return jsonify({
         "ok": True,
         "models": [{"id": m["id"], "label": m.get("label") or m["id"],
-                    "note": m.get("note") or ""} for m in config.PERSONA_MODELS],
-        "default": config.PERSONA_MODEL_DEFAULT,
-        "current": cur.get("id") or "",
+                    "note": m.get("note") or ""} for m in models],
+        "default": default,
+        "current": current,
         # 公共免费那一行的显示名（2026-11-24）：前端别再写死「V4 Pro」，
         # 模型换了名字没换，玩家会一直看到一个已经不能用的模型名。
         "public_label": config.PERSONA_PUBLIC_LABEL,

@@ -71,17 +71,19 @@ class BatchDirectTest(unittest.TestCase):
     def _post(self, body):
         return self.client.post("/api/gen/batch", json=body)
 
-    def test_five_jobs_each_own_seed(self):
+    def test_jobs_each_own_seed(self):
+        # 要 5 张也按在途上限 MAX_INFLIGHT 截断；条数跟随常量，写死会脱节。
+        cap = image_jobs.MAX_INFLIGHT
         r = self._post({"skill": "anima-2s", "prompt": "1girl, smile",
                         "count": 5, "prompt_is_final": True})
         self.assertEqual(r.status_code, 200)
         d = r.get_json()
         self.assertTrue(d["ok"])
-        self.assertEqual(d["count"], 5)
+        self.assertEqual(d["count"], cap)
         ids = [j["id"] for j in d["jobs"]]
-        self.assertEqual(len(set(ids)), 5)          # 五条独立任务
+        self.assertEqual(len(set(ids)), cap)         # 各自独立任务
         seeds = [j["seed"] for j in d["jobs"]]
-        self.assertEqual(len(set(seeds)), 5)        # 五个不同种子
+        self.assertEqual(len(set(seeds)), cap)       # 各自不同种子
         for j in d["jobs"]:
             self.assertEqual(j["prompt"], "1girl, smile")   # 一字不改
 
@@ -160,12 +162,12 @@ class BatchDirectTest(unittest.TestCase):
         hp.assert_called_once()
 
     def test_visitor_only_pays_for_what_was_built(self):
-        """访客只剩 2 张、点了 5 张：建 2 张、扣 2 张、明说一句。"""
+        """访客只剩 1 张、点了 5 张：建 1 张、扣 1 张、明说一句。"""
         gid = visitor.new_id()
         gid_id = visitor.check_id(gid)
-        for _ in range(3):
-            visitor.consume(gid_id)              # 先用掉 3 张，剩 2
-        self.assertEqual(visitor.remaining(gid_id), 2)
+        for _ in range(visitor.IMG_PER_DAY - 1):
+            visitor.consume(gid_id)              # 先用掉 4 张，剩 1
+        self.assertEqual(visitor.remaining(gid_id), 1)
         with mock.patch.object(visitor, "current",
                                return_value={"id": gid_id, "raw": gid}), \
                 mock.patch.object(image_routes, "_web_history_push"):
@@ -173,7 +175,7 @@ class BatchDirectTest(unittest.TestCase):
                             "count": 5, "prompt_is_final": True})
         d = r.get_json()
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(d["count"], 2)
+        self.assertEqual(d["count"], 1)
         self.assertIn("note", d)
         self.assertEqual(visitor.remaining(gid_id), 0)
 

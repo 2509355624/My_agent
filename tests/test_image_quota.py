@@ -655,3 +655,202 @@ class PrivateSendFailureTest(unittest.TestCase):
         import app.qq_bot as qq_bot
         exc = RuntimeError("请先添加对方为好友")
         self.assertFalse(qq_bot._note_private_send_failure("group", "1", exc))
+
+
+class QuotaReceiptLineTest(_TempQuota):
+    """回执里**给用户看**的那行额度（2026-12-06 用户拍板）。
+
+    背景：额度原来只拼给模型看（`_quota_balance`，句子里带「别照本轮开头那行
+    额度说」这种元指令），用户在回执里根本看不到自己还剩几张。用户原话
+    「回执那边的话，是不是就得告诉用户你还剩下多少张的额度」——于是另起
+    `_quota_user_line`，只讲事实，插在回执**第二行**。
+
+    为什么不能挂末尾：默认那段渠道清单 12 行，额度掉到最后等于没写。
+
+    赞助用户（免额名单）只报 `N/∞`，不解释——用户原话「不用多说什么多余的
+    话」。用 ∞ 而不是写死数字：以后上限改成多少它都不会过期。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.settings = {}
+        p = mock.patch.object(agents, "load_settings",
+                              side_effect=lambda aid: dict(self.settings))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def line(self, target_id="42"):
+        return generate_image._quota_user_line(target_id)
+
+    def seed(self, used):
+        """把账本直接铺成「今天已经画了 used 张」。"""
+        self.write_ledger(image_quota._today(), {"42": used})
+        image_quota.reset()          # 清内存镜像，强制下次从磁盘读
+
+    def test_first_image_of_the_day_states_the_rule_once(self):
+        """当天第一张把「每天免费 30 张，0 点重置」讲一次，之后不再念。"""
+        self.settings = {"private_image_daily_limit": 30}
+        self.seed(0)
+        image_quota.charge("42")
+        self.assertEqual(self.line(), "今日额度 1/30（每天免费 30 张，0 点重置）")
+
+    def test_middle_of_the_day_is_short(self):
+        self.settings = {"private_image_daily_limit": 30}
+        self.seed(6)
+        image_quota.charge("42")
+        self.assertEqual(self.line(), "今日额度 7/30，剩 23 张")
+
+    def test_the_last_one_says_it_is_full(self):
+        self.settings = {"private_image_daily_limit": 30}
+        self.seed(29)
+        image_quota.charge("42")
+        self.assertEqual(self.line(), "今日额度 30/30，已用满，明天 0 点恢复")
+
+    def test_sponsor_sees_infinity_and_no_explanation(self):
+        self.settings = {"private_image_daily_limit": 30,
+                         "private_image_quota_whitelist": ["42"]}
+        self.seed(999)
+        image_quota.charge("42")
+        self.assertEqual(self.line(), "今日额度 1000/∞")
+
+    def test_switch_off_has_no_number_to_report(self):
+        """限流被关掉时返回空串：确实没数可报，硬写「不限」像在卖关子。"""
+        self.settings = {"private_image_daily_limit": 30,
+                         "private_image_quota_on": False}
+        self.seed(6)
+        self.assertEqual(self.line(), "")
+
+    def test_receipt_carries_the_line_right_under_the_first_row(self):
+        self.settings = {"private_image_daily_limit": 30}
+        self.seed(6)
+        image_quota.charge("42")
+        job = type("J", (), {"skill": "miao", "comfy_down": False})()
+        sent = []
+        with mock.patch.object(generate_image, "_send_receipt",
+                               side_effect=lambda t, i, text: (sent.append(text), True)[1]), \
+             mock.patch.object(image_jobs, "ahead_of", return_value=2), \
+             mock.patch.object(generate_image, "_split_for", return_value=None), \
+             mock.patch.object(generate_image, "_receipt_links", return_value=""):
+            generate_image._qq_receipt(job, "private", "42", quota_tail="")
+        self.assertTrue(sent, "回执没发出去，这条用例就没意义了")
+        rows = sent[0].split("\n")
+        self.assertTrue(rows[0].startswith("任务已提交"))
+        self.assertEqual(rows[1], "今日额度 7/30，剩 23 张")
+
+    def test_group_receipt_has_no_quota_row(self):
+        """群聊不限额（2026-09-30 口径），回执里不该多出这行。"""
+        self.settings = {"private_image_daily_limit": 30}
+        job = type("J", (), {"skill": "miao", "comfy_down": False})()
+        sent = []
+        with mock.patch.object(generate_image, "_send_receipt",
+                               side_effect=lambda t, i, text: (sent.append(text), True)[1]), \
+             mock.patch.object(image_jobs, "ahead_of", return_value=0), \
+             mock.patch.object(generate_image, "_split_for", return_value=None), \
+             mock.patch.object(generate_image, "_receipt_links", return_value=""):
+            generate_image._qq_receipt(job, "group", "1107177708", quota_tail="")
+        self.assertNotIn("今日额度", sent[0])
+
+
+class QuotaClearTest(_TempQuota):
+    """账本清零：单个 / 全部（2026-12-06 管理页「重置」按钮用）。"""
+
+    def seed(self, used):
+        image_quota._state["date"] = image_quota._today()
+        image_quota._state["used"] = dict(used)
+        image_quota._write_disk()
+
+    def test_clear_one_only_touches_that_person(self):
+        self.seed({"42": 32, "43": 5})
+        self.assertEqual(image_quota.clear_one("42"), 32)
+        self.assertEqual(image_quota.snapshot(), {"43": 5})
+
+    def test_clear_one_on_empty_is_zero(self):
+        self.seed({"43": 5})
+        self.assertEqual(image_quota.clear_one("42"), 0)
+        self.assertEqual(image_quota.snapshot(), {"43": 5})
+
+    def test_clear_all_wipes_everything_and_reports_the_count(self):
+        self.seed({"42": 32, "43": 5})
+        self.assertEqual(image_quota.clear_all(), 37)
+        self.assertEqual(image_quota.snapshot(), {})
+
+    def test_clear_all_survives_a_restart(self):
+        """清完要真落盘：机器人是另一个进程，内存清空对它没用。"""
+        self.seed({"42": 32})
+        image_quota.clear_all()
+        image_quota.reset()                  # 模拟进程重启
+        self.assertEqual(image_quota.snapshot(), {})
+
+    def test_clearing_does_not_change_the_date(self):
+        """别顺手改日期：跨天归零是 `_sync_locked` 的事。"""
+        self.seed({"42": 1})
+        image_quota.clear_all()
+        with open(image_quota.PATH, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["date"], image_quota._today())
+
+
+class QuotaResetApiTest(_TempQuota):
+    """`/image_quota/board` 与 `/image_quota/reset`（2026-12-06）。
+
+    用户当时的要求：右边那栏不要「会话列表」，要「每个人今天画了多少」，
+    能单独重置、也能全部重置。会话列表按「有会话的人」出（实测只有 3 人），
+    而今天真画过图的有 16 人——所以看板必须由**账本**驱动。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.settings = {"private_image_daily_limit": 30,
+                         "private_image_quota_whitelist": ["1486431795"]}
+        p = mock.patch.object(agents, "load_settings",
+                              side_effect=lambda aid: dict(self.settings))
+        p.start()
+        self.addCleanup(p.stop)
+        self.c = main.app.test_client()
+
+    def seed(self, used):
+        image_quota._state["date"] = image_quota._today()
+        image_quota._state["used"] = dict(used)
+        image_quota._write_disk()
+
+    def test_board_covers_the_ledger_and_the_whitelist(self):
+        self.seed({"1294417693": 4, "3239389658": 2})
+        d = self.c.get("/api/agent/qq/image_quota/board").get_json()
+        qs = {row["qq"] for row in d["rows"]}
+        # 免额名单里的人今天 0 张也要在（不然管理员不知道他还在名单里）
+        self.assertEqual(qs, {"1294417693", "3239389658", "1486431795"})
+        self.assertEqual(d["total_used"], 6)
+        self.assertEqual(d["limit"], 30)
+        self.assertTrue(d["quota_on"])
+
+    def test_board_puts_heavy_users_first_and_sponsors_last(self):
+        self.seed({"1294417693": 4, "3239389658": 12, "1486431795": 99})
+        rows = self.c.get("/api/agent/qq/image_quota/board").get_json()["rows"]
+        self.assertEqual(rows[0]["qq"], "3239389658")      # 12 张，最多
+        self.assertEqual(rows[-1]["qq"], "1486431795")     # 免额，压到最后
+        self.assertTrue(rows[-1]["whitelisted"])
+
+    def test_reset_one_user(self):
+        self.seed({"42": 9, "43": 3})
+        d = self.c.post("/api/agent/qq/image_quota/reset",
+                        json={"target_id": "42"}).get_json()
+        self.assertEqual(d["cleared"], 9)
+        self.assertEqual(image_quota.snapshot(), {"43": 3})
+
+    def test_reset_all(self):
+        self.seed({"42": 9, "43": 3})
+        d = self.c.post("/api/agent/qq/image_quota/reset",
+                        json={"all": True}).get_json()
+        self.assertEqual(d["cleared"], 12)
+        self.assertEqual(image_quota.snapshot(), {})
+
+    def test_reset_needs_a_real_argument(self):
+        r = self.c.post("/api/agent/qq/image_quota/reset", json={})
+        self.assertEqual(r.status_code, 400)
+
+    def test_reset_does_not_touch_settings(self):
+        """重置只清账，不改上限、不动名单——否则「重置一下」会把配置弄丢。"""
+        self.seed({"42": 9})
+        self.c.post("/api/agent/qq/image_quota/reset", json={"all": True})
+        self.assertEqual(agents.private_image_daily_limit("qq"), 30)
+        self.assertEqual(agents.private_image_quota_whitelist("qq"),
+                         {"1486431795"})

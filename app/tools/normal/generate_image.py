@@ -13,8 +13,8 @@ from app.features.image import jobs as image_jobs
 from app.features.image import char_guard
 from app.features.image import nai as nai_mod
 from app.core.cancel import Cancelled, is_cancelled
-from app.config import (COMFYUI_URL,
-                        IMAGE_DEFAULT_SKILL, QQ_AGENT_ID)
+from app.config import (COMFYUI_URL, IMAGE_DEFAULT_SKILL, NAI_VISIBLE,
+                        QQ_AGENT_ID)
 from app.core.skills import load_skill, load_workflow
 
 log = logging.getLogger("generate_image")
@@ -35,10 +35,10 @@ log = logging.getLogger("generate_image")
 #      `reference_latents`（按位置拼进序列）。KSampler 吃的是那个节点吐出来的
 #      **空 latent**，所以 denoise **写死 1**：它是「从零采样、但被参考图钉住」，
 #      给它 0.6 等于在一个全零 latent 上减半噪声，位置信息直接乱掉。
-#      「把外套换成红色，其余不动」这种**只改一处**的请求是它最强，
-#      动漫档的重绘做不到这个精度。**但它是慢渠道**：一套权重 10.5GB，实测一张
-#      要 1~2 分钟（anime 20~30 秒），所以**它不是图生图的默认渠道**——
+#      它的强项是改画面里的文字、动漫转真人；**但它是慢渠道**：一套权重 10.5GB，
+#      实测一张要 1~2 分钟（anime 20~30 秒），所以**它不是图生图的默认渠道**——
 #      2026-10-02 用户明确：「不要让 AI 默认就用 qwen，太耗时」。
+#      局部改动默认按反推的词文生图重画，不默认垫它；只有他明说在这张上改才垫。
 #
 # 该不该垫图（传不传 `source_image`）**由 AI 判**，代码不设关键词闸
 # （2026-10-06 用户拍板：原先那三处「扫本轮原话找图生图/垫图/改图/重绘」的
@@ -50,23 +50,41 @@ log = logging.getLogger("generate_image")
 #   1. 本文件末尾的工具描述与 `source_image` / `prompt` 参数说明；
 #   2. `agent_prompt._TOOL_HINTS` 的 generate_image 条目；
 #   3. `direct_gen._MASTER_TEMPLATE` / `_REVISE_TEMPLATE` 的【图生图】段。
-# 文案口径（2026-11-18 最终版）：**引用图 + 明确指向这张图改局部**才填
-# `source_image`——「换掉这件衣服 / 去掉眼镜 / 手指改成 5 个 / 修某个局部」
-# 都算；渠道优先沿用原渠道（有 i2i 骨架才留：qwen 系、krea2-jiguang），
+# ★ 2026-12-05 **三度收紧：能垫图的只剩 qwen 系 + 极光（三个 id）**（用户按真实出图反馈拍板）。
+# 群友实测 Anima 系、silver / silver-hd / hd_3_*、rs29 的图生图「效果真的很差」：
+# 姿势是锁住了，但脸和配色被自家 LoRA 整体重画，改一张废一张。用户原话：
+# 「图生图就只保留给 Qwen 和 Krea2 极光，其他的那些图生图感觉没有必要留下来」。
+# 所以 `_I2I_SKILLS` 只留 `qwen_image_v1` / `qwen-restore` / `krea2-jiguang`，
+# **NAI 云端也一起关**（同一天用户选的「一起关」）。
+# 骨架文件**一个没删**（`_I2I_ANIMA_SKILLS` / `_I2I_LLLITE_SKILLS` 两张表还在，
+# 注释里标了「封存」）：哪天要开回来，把名字加回 `_I2I_SKILLS` 就行，不用重造工作流。
+# 其余渠道填了 `source_image` 会走 `_I2I_DEGRADE_NOTE` 那条路，退回文生图并说明。
+#
+# 文案口径（2026-12-05 二次修订，用户拍板）：**默认一律不垫图**。
+# 引用 / 附图只当「看图 + 反推提示词」的素材，出图走文生图重新画（`source_image` 留空）。
+# **只有用户原话明确要在原图上改才填 1**：图生图 / 垫图 / 在这张上改 / 照着画 / 复刻 / 改这张。
+# 换装、增减衣物、表情、姿势、朝向这类局部改动**不再自动垫图**——说明白「在这张上改」
+# 才垫，否则按反推出来的词文生图重画。
+# 单独一条保留：**用户说「修复 / 修清楚 / 去糊 / qwen 修复」→ `qwen-restore` + 垫图**
+# （修的是这张图本身，用户自己会这么说，不诱导）。
+# 其余那些曾经自动垫图的理由（改画面文字 / 动漫转真人 / 点名 Qwen / 细化质感 /
+# 换画风人别动）都不再单独构成垫图理由；要垫必须原话里先有明确的改图指令。
+# 渠道优先沿用原渠道（**但垫图时渠道只剩 qwen 系 + `krea2-jiguang`**：
+# 原渠道是 silver / anima 系 / rs29 这类已封存垫图的，就退回文生图重画）。
 # 没有骨架或查不到原渠道就落 qwen_image_v1。
 # **引用图 + 要另一张画面（换姿势 / 换角度 / 要全身照 / 重画一版）→ 不垫**：
 # 拿那张图当初的提示词把新需求并进去、沿用原渠道文生图重画。
 # **没有引用图、只说「换成白裙子」→ 同样是改提示词文生图，不是图生图。**
 # 模糊指令交给 AI 判断，代码不写关键词闸门。
 #
-# ⚠️ 动漫档（`anima_*` / `hd_*`）的**垫图重绘**仍然**已经从文案里撤掉**：不是后端
-# 关了（`_I2I_SKILLS` 照旧放行，真传了照样能跑），而是用户口径「Anima 改图最差劲，
-# 图生图只要 qwen 一条途径」。2026-10-07 那 12 个渠道又被**屏蔽**了
-# （`app/skills.ARCHIVED_SKILLS`），所以模型连名字都看不到、更点不到。
-# **别再往提示词里写回「照那张的构图重画用动漫档」。**
+# ⚠️ 旧 anima 12 档（`anima_*` / `hd_fast_*` / `hd_2_*`）已**屏蔽**
+# （`app/skills.ARCHIVED_SKILLS`），模型连名字都看不到、更点不到；在售的
+# anima-real / anima-line / anima-2s / rs29 等有自己的垫图骨架，不在此列。
+# 别往提示词里写回已屏蔽的旧档。
 #
 # 2026-10-10 补了**另一种** i2i，落在 6 个在售渠道上：`silver` / `silver-hd` /
-# `hd_3_×4`（见 `_I2I_LLLITE_SKILLS`）。它**不是垫图重绘**——`EmptyLatentImage`
+# `hd_3_×4`（见 `_I2I_LLLITE_SKILLS`）。**⚠️ 2026-12-05 起同样封存**：这 6 档
+# 的 `source_image` 一律退回文生图（骨架文件仍留在盘上）。它**不是垫图重绘**——`EmptyLatentImage`
 # 留着、一段 denoise 仍是 1.0，参考图只走 LLLite 支路给模型注入构图条件，
 # 出图是重新画的、尺寸也仍是本档画布（silver 1228×1843 / hd_3 3072×4608）。
 # 用户口径：「图生图（在这张图上改）依旧是给到 qwen 的明确指令；引用图片然后跑图，
@@ -90,7 +108,7 @@ log = logging.getLogger("generate_image")
 # 2026-10-07 加 `qwen-hd`：同一份手改骨架，只把末尾放大换成 4x（node 60），
 # 所以「qwen 超清 + 垫图改图」也走得通。（放大模型 2026-10-08 换成
 # `4x-AnimeSharp.pth`——原 `4xUltrasharpV10` 出图常超 32 MiB 被腾讯拒收。）
-_I2I_TIERS = ("anima", "hd_fast", "hd_2")   # 垫图重绘那 12 个（全是已屏蔽的旧档）
+_I2I_TIERS = ("anima", "hd_fast", "hd_2")   # 封存：垫图重绘那 12 个（旧档）
 _I2I_STYLES = ("clear", "soft", "gloss", "curvy")
 _I2I_ANIMA_SKILLS = tuple(t + "_" + s for t in _I2I_TIERS for s in _I2I_STYLES)
 
@@ -105,17 +123,20 @@ _I2I_LLLITE_SKILLS = ("silver", "silver-hd") + tuple(
 # `anima-lllite-any-test-like-v2` 基本不生效，样图从坐姿跑成了站姿），所以 rs29 和
 # anima-real 一起走**真垫图**（VAEEncode + denoise 0.6），不放进锁构图组。
 
-_I2I_SKILLS = (_I2I_ANIMA_SKILLS + _I2I_LLLITE_SKILLS
-               + ("qwen_image_v1", "qwen-restore",
-                  # 2026-11-18 用户拍板：krea2 只给极光做**同渠道图生图试点**。
-                  # 其余 krea2 目录没有 workflow_i2i.json，填了会自动退回文生图。
-                  "krea2-jiguang",
-                  # 2026-12-04 P1：anima-real / anima-line / anima-2s / rs29 走
-                  # **真垫图**（VAEEncode，段一起点从源图 latent 起、denoise 0.6），
-                  # 和旧 anima 12 档同机制。
-                  "anima-real", "anima-line", "anima-2s", "rs29"))
-               # ⚠️ qwen-hd / qwen30 已于 2026-11-18 对外下架（旧点名词在
-               # direct_gen 里映射到默认 qwen_image_v1），不再留在这张表里。
+_I2I_SKILLS = ("qwen_image_v1", "qwen-restore",
+               # 2026-11-18 用户拍板：krea2 只给极光做**同渠道图生图试点**。
+               # 其余 krea2 目录没有 workflow_i2i.json，填了会自动退回文生图。
+               "krea2-jiguang")
+# ⚠️ 2026-12-05 三度收紧：这里**只剩这三个**。下面是**封存名单**——骨架文件
+# 还在 skills/ 里（`_I2I_ANIMA_SKILLS` 12 档、`_I2I_LLLITE_SKILLS` 6 档、
+# `anima-real` / `anima-line` / `anima-2s` / `rs29` 四条真垫图），但**不再放行**：
+# 群友实测这些渠道垫图后脸和配色被自家 LoRA 重画，改一张废一张。
+#
+# `_I2I_ANIMA_SKILLS + _I2I_LLLITE_SKILLS + ("anima-real", "anima-line",
+# "anima-2s", "rs29")` 这 24 个名字写回上面那个元组就能原样开回来。
+#
+# qwen-hd / qwen30 已于 2026-11-18 对外下架（旧点名词在 direct_gen 里映射到
+# 默认 qwen_image_v1），不在这张表里。
 
 # ① 一段的重绘强度。**不给模型调**——它一调就会以为「调低 = 只微调」，
 # 而对方要的是「照这张重画一张」。0.6 是实测既保得住构图、又出得来细节的位置。
@@ -168,9 +189,11 @@ def _i2i_denoise(skill):
 # 自带外层括号（跟 `_hd_tier_guard` 那句一个写法）：回执拼装认这个前缀，
 # 不再套一层「垫的是」。
 _I2I_DEGRADE_NOTE = (
-    "（系统已自动调整：%s 没有图生图骨架、改不了那张图，所以没垫它、"
-    "按提示词重新画了一张。对方要「只改一处、其余原样」，"
-    "就用 qwen_image_v1 + source_image。）"
+    "（系统已自动调整：%s 不接图生图、改不了那张图，所以没垫它、"
+    "按提示词重新画了一张。默认就是按反推的词文生图；"
+    "能垫图的只有 qwen 和 krea2 极光——他明说要在这张上改文字 / 转真人 / 修复时，"
+    "用 qwen_image_v1（修复用 qwen-restore）+ source_image；"
+    "明说要点名极光在这张上重画，才用 krea2-jiguang + source_image。）"
 )
 
 
@@ -316,6 +339,43 @@ def _charge_quota(job, target, target_id):
     job.quota_charged = True
     log.info("私聊生图额度：%s 今日已用 %d 张", target_id, n)
     return _quota_balance(target_id, n)
+
+
+def _quota_user_line(target_id):
+    """**回执里给用户看的那行**额度（2026-12-06 用户要求）。
+
+    跟 `_quota_balance` 是两件事，别再合并：
+    - `_quota_balance` 是**给模型**的，句子里带「这是刚扣完的实时数，别照本轮
+      开头那行额度说」这种元指令，人看着莫名其妙；
+    - 这行是**直接发给用户**的，只说事实，短、平、不带括号解释。
+
+    普通用户三种状态（2026-12-06 用户从三档文案里挑的）：
+      当天第一张 → 带一句「每天免费 30 张，0 点重置」，把规则讲一次；
+      中间      → 「今日额度 7/30，剩 23 张」；
+      用满      → 「已用满，明天 0 点恢复」。
+    第一张那句只出一次就够了，之后每张都念规则只会刷屏。
+
+    赞助用户（免额名单）只报 `N/∞`，**不解释**——用户原话「不用多说什么多余
+    的话」。`∞` 是唯一不需要维护的写法：上限改成任何数字它都不会过期。
+
+    返回空串 = 这轮不显示：限流总开关被关掉时确实没数可报（跟
+    `private_image_daily_limit` 返回 0 同义），硬写「不限」反而像在卖关子。
+    """
+    from app.core.agents import (private_image_daily_limit,
+                                private_image_quota_whitelist)
+    limit = private_image_daily_limit(QQ_AGENT_ID)
+    if limit <= 0:
+        return ""
+    from app.features.image import quota as image_quota
+    used = image_quota.used(target_id)
+    if str(target_id) in private_image_quota_whitelist(QQ_AGENT_ID):
+        return "今日额度 %d/∞" % used
+    if used >= limit:
+        return "今日额度 %d/%d，已用满，明天 0 点恢复" % (used, limit)
+    if used <= 1:
+        # 扣完就是 1，说明这是今天第一张
+        return "今日额度 %d/%d（每天免费 %d 张，0 点重置）" % (used, limit, limit)
+    return "今日额度 %d/%d，剩 %d 张" % (used, limit, limit - used)
 
 
 def _quota_balance(target_id, used):
@@ -553,8 +613,11 @@ def _qq_receipt(job, target, target_id, source_note="", quota_tail="",
     agent.py 掐断循环、qq_bot 闭嘴；发不出去才退回老文案（由模型转述），
     至少不会整轮一声不响。
 
-    `quota_tail` 是**给模型看的**实时余额（只有私聊且限流时非空），直发那条
-    不带它——回执要短、要像系统回执，别把额度说明也念给群里听。
+    `quota_tail` 是**给模型看的**实时余额（只有私聊且限流时非空），里面带着
+    「别照本轮开头那行额度说」这种元指令，**不能进直发正文**——人看着莫名其
+    妙。用户自己要看的那行是另一个：`_quota_user_line`（2026-12-06 用户要求
+    「回执里就得告诉他还剩多少张」），它只说事实，拼在 `receipt` 末尾单独一
+    行，跟 `quota_tail` 各走各的。
     """
     ahead = image_jobs.ahead_of(job)
     split = _split_for(ahead, job)
@@ -569,6 +632,17 @@ def _qq_receipt(job, target, target_id, source_note="", quota_tail="",
     # 转述」的几条不加——模板里已经交代过，写两遍只会挤掉真正要说的话。
     if target == "group":
         receipt += "\n（群里一次只出一张，要一组图私聊我）"
+    if target == "private":
+        # 额度那行（2026-12-06 用户要求）：以前额度只拼给模型看，用户在回执里
+        # 看不见自己还剩几张。现在单独一行直发。群聊不限额，不加。
+        #
+        # **插在第二行**，不是接在末尾：下面那段渠道清单默认 12 行（`receipt_note`
+        # 可改），额度挂到最后会掉出屏幕，用户根本看不到。第一行「任务已提交，
+        # 前面还有 N 张」是全局最要紧的一句，不能挤——所以让额度站第二。
+        _qline = _quota_user_line(target_id)
+        if _qline:
+            _head, _sep, _rest = receipt.partition("\n")
+            receipt = _head + "\n" + _qline + (("\n" + _rest) if _rest else "")
     # 三个入口放**最后**：卡片收起来时预览的是第一行，别让链接抢掉「任务已提交」
     # 那句话；点开卡片又能直接点进去（见 `_receipt_links` 的三条规则）。
     _links = _receipt_links(target, target_id)
@@ -1085,16 +1159,16 @@ def _generate_image(prompt, skill=None, lora=None, source_image="",
         # 快照进队列：worker 线程读不到 qq_api 的线程本地上下文。
         # 尺寸跟着**源图比例**走、跟渠道横竖无关（见 nai.prepare_image）——
         # 垫一张竖图进来不该被裁成横的。
-        nai_i2i = None
+        # 图生图已关（2026-12-05 三度收紧，NAI 一起关 —— 用户拍板）。模型还
+        # 传了 source_image 时**不静默画一张不相干的新图**：按提示词走 NAI
+        # 文生图，并在回执里说清「现在能垫的只有 qwen 和 krea2 极光」。
+        nai_note = ""
         if str(source_image or "").strip():
-            try:
-                raw, note = comfy_src.resolve(source_image)
-                image_b64, span_w, span_h = nai.prepare_image(raw)
-                nai_i2i = {"image": image_b64,
-                           "strength": _nai_strength(denoise), "note": note,
-                           "width": span_w, "height": span_h}
-            except RuntimeError as e:
-                return str(e)
+            source_image = ""
+            nai_note = ("（系统已自动调整：NAI 从 2026-12-05 起不再垫图，"
+                        "这张按提示词重新画了。要在这张图上改，用 qwen 或 "
+                        "krea2 极光。）")
+        nai_i2i = None
         intent = _intent_key(prompt, skill, lora)
         # 群聊按人上锁（2026-11-24），口径同 ComfyUI 那条。
         who = (qq_api.current_sender_uin() or "") if str(target) == "group" else ""
@@ -1108,7 +1182,8 @@ def _generate_image(prompt, skill=None, lora=None, source_image="",
             return _DUPLICATE_NOTE
         # 2026-11-18 用户拍板：生图不再二次确认。用户给需求 → 直接入队，
         # 不再回「即将画什么，回复好才跑」。`confirm_gate` 仍留给其它链路用。
-        return _enqueue_nai(prompt, target, target_id, nai_i2i, intent, skill)
+        return _enqueue_nai(prompt, target, target_id, nai_i2i, intent, skill,
+                            source_note=nai_note)
 
     # 垫图（图生图）= **模型传没传 `source_image`**，代码不判原话（2026-10-06
     # 拆掉了这里的 `_i2i_gate`，见文件开头的留档）。什么时候该传写在下面两处文案：
@@ -1378,7 +1453,7 @@ def _nai_strength(denoise):
 
 
 def _enqueue_nai(prompt, target, target_id, nai_i2i=None, intent=None,
-                 skill="nai"):
+                 skill="nai", source_note=""):
     """把一张 NAI 图排进全局串行队列（复用现有队列，见 image_jobs）。
 
     NAI 是云端调用，也占「这一轮」的并发，跟 ComfyUI 的图混在同一条队列里
@@ -1408,7 +1483,8 @@ def _enqueue_nai(prompt, target, target_id, nai_i2i=None, intent=None,
     # 本来就用不了预设（上面 `skill in image_jobs.NAI_SKILLS` 那步直接回了
     # 「NAI 套不了 LoRA」），走到这里时预设名必然是空的，不传才是对的。
     return _qq_receipt(job, target, target_id,
-                       source_note=(nai_i2i["note"] if nai_i2i else ""),
+                       source_note=(source_note
+                                    or (nai_i2i["note"] if nai_i2i else "")),
                        quota_tail=quota_tail)
 
 
@@ -1445,10 +1521,12 @@ def _installed_channels():
     except Exception:
         log.warning("列举生图渠道失败，描述里只留默认渠道", exc_info=True)
 
-    # NAI 是云端渠道，没有 skills 目录（走 nai.py 的 API），配了 key 才算可用
+    # NAI 是云端渠道，没有 skills 目录（走 nai.py 的 API），配了 key 才算可用。
+    # 2026-12-06 起再叠一道展示开关：账号已停用，渠道说明里就别出现它——
+    # 模型看不到就不会推荐、也不会点名去跑一个注定失败的任务。
     try:
         from app.config import NAI_API_KEY
-        if NAI_API_KEY:
+        if NAI_VISIBLE and NAI_API_KEY:
             names.extend(image_jobs.NAI_SKILLS)
     except Exception:
         pass
@@ -1485,8 +1563,9 @@ def _skill_param_desc():
         parts.append("anima线条 / anima 2s / 写实 / 鬼针草 / 肉感 / Clear 二 / "
                      "Soft 二 / Gloss 二 是八个独立渠道，别拆成 anima 加画风。")
     parts.append("平时只在用户点名画风、尺寸、渠道时才传；分不清就照 Available Skills 摘要选。"
-                 "改图那三种例外按 `source_image` 的判据填：改动局部 → `qwen_image_v1`、"
-                 "要更精致 → `krea2-jiguang`、修图 → `qwen-restore`。")
+                 "引用图默认不垫图：按图反推 / 沿用原渠道改词文生图重画；"
+                 "只有他明说图生图 / 在这张上改才垫——**能垫图的只有 qwen（修复用 "
+                 "`qwen-restore`）和 `krea2-jiguang` 两个，别的渠道垫图已经全部关掉**。")
     return "".join(parts)
 
 
@@ -1519,19 +1598,23 @@ tool = {
                   "换不换渠道只看他话里有没有档位名或具体像素：报了档位或像素就传 `hd_3_<画风>`，"
                   "没说画风用 `hd_3_clear`；只说了画质形容词就不换，走默认。\n"
                   "三个备选渠道点名才用，别主动推荐、别当默认。\n"
-                  "- `qwen_image_v1`：改图的主力渠道——只改这张的某一处（衣服颜色 / 增减衣物 / "
-                  "去衣 / 加删物件 / 表情 / 姿势 / 朝向）就传它 + `source_image=1`，prompt 只写改动那句；"
-                  "改画面里的字也用它。\n"
+                  "- `qwen_image_v1`：**默认不用它改图**。它是现在**唯二**能接参考图的渠道之一。"
+                  "只有用户明说要在原图上改"
+                  "（图生图 / 在这张上改 / 把图里文字改成 X / 转真人）时才传它 + `source_image=1`，"
+                  "prompt 只写改动那句；引用图只提需求 → 按图反推、原渠道文生图重画。\n"
                   "另两处用途：要写实照片感、或提示词是一整段自然语言时也用它。"
                   "prompt 写完整主谓宾的句子，不写标签堆、不写负面词、不传 lora；只出单张，要多变体分多次调用。\n"
-                  "- `qwen-restore`：只在明说 qwen 修复时传，必须配 `source_image=1`，prompt 可留空。\n"
+                  "- `qwen-restore`：只在明说修复（修复 / 修清楚 / 去糊 / qwen 修复）时传，必须配 `source_image=1`，prompt 可留空。\n"
                   "- moss 系：`moss-qunyou` / `moss-light` / `moss-warm`。说 moss 就传 `moss-qunyou`。\n"
-                  "- krea2 系 14 条：`krea2米山舞` / `krea2日系` / `krea2亚洲真人` / `krea2动漫真人` / "
+                  "- krea2 系 15 条：`krea2米山舞` / `krea2日系` / `krea2亚洲真人` / `krea2动漫真人` / "
                   "`krea2真人cos` / `krea2宝可梦` / `krea2柔光` / `krea2奶油` / `krea2写实` / `krea2通用` / "
-                  "`krea2铭音` / `krea2鬼针草` / `krea2铭鬼` / `krea2现实`。"
+                  "`krea2铭音` / `krea2鬼针草` / `krea2铭鬼` / `krea2现实` / `krea2闪亮`。"
                   "`krea2动漫真人` 必须带触发词 `transform the image to realistic photograph`。"
                   "`krea2米山舞` / `krea2铭音` / `krea2铭鬼` 的风格前缀自动拼，不要自己写；其余标签式英文自己写。"
-                  "`krea2现实` 别写 anime / illustration。只点名 krea2 就传 `krea2-jiguang`。\n"
+                  "`krea2现实` / `krea2闪亮` 都是双 LoRA（极光旧梦 + 第二个风格 LoRA），别写 anime / illustration；"
+                  "**裸「闪亮」是形容词、不是渠道名**，用户只说「闪亮一点」不要换渠道。"
+                  "只点名 krea2 就传 `krea2-jiguang`。"
+                  "极光是 krea2 里**唯一能接参考图**的一条（另一个能垫图的就是 qwen）。\n"
                   "- `nffa`：点名才用。标签式英文自己写全，不叠负面词；传 lora 会把画风顶掉；不支持垫图。\n"
                   "- `image_gen_v1`：只在点名 sd 或 sd 模型时用，不支持垫图。\n"
                   "`silver` 是默认渠道，不传 skill 就走它；明说用 silver 也可以显式传。\n"
@@ -1542,10 +1625,12 @@ tool = {
                   "qwen 的自然语言句子里照样写名字。\n"
                   "外貌只补与原设定不同的部分，名字已经带了的不重复堆；用户自己报了名字就原样写进去。\n"
                   "认不出来就照外貌画，回复里说明没认出来。任何渠道都不自带角色底模，除了 qwen 改图那次只写改动指令。\n\n"
-                  "nai / nai_wide 是 NovelAI 云端，仅管理员为特定群开通后可用，没开通就照实说本群用不了。\n"
-                  "文生图只传 prompt：竖版传 `nai`，横版传 `nai_wide`，没提方向走 nai。\n"
-                  "图生图传 `nai` 或 `nai_wide` + `source_image=1`，可选 denoise（0.1~0.9，默认 0.7，别主动传）。\n"
-                  "垫图时尺寸跟源图比例走，竖图改横的做不到，直接说改不了。",
+                  # 2026-12-06 封存：NAI 账号已停用，这三行不再进提示词（用户要求
+                  # 「隐藏不是删除」）。原文案留在这儿，NAI_VISIBLE 改回 True 就恢复。
+                  + (("nai / nai_wide 是 NovelAI 云端，仅管理员为特定群开通后可用，没开通就照实说本群用不了。\n"
+                      "文生图只传 prompt：竖版传 `nai`，横版传 `nai_wide`，没提方向走 nai。\n"
+                      "**NAI 不接图生图**（2026-12-05 起）：要改一张已有的图只能走 qwen / krea2 极光。")
+                     if NAI_VISIBLE else ""),
     # 2026-09-30：`description_overrides` / `hidden_params` 都删了。
     # 它们本来只为 QQ 侧藏掉 use_character 和角色底模那套而存在；
     # 角色底模随 SD 渠道一起下线后，两个 agent 看到的描述已经没差别，
@@ -1560,7 +1645,7 @@ tool = {
             "skill": {"type": "string", "description": _skill_param_desc()},
             "lora": {"type": "string", "description": "可选，用户点名换 lora 时才传。文件名:强度，逗号分隔，如 `x.safetensors:0.8,y.safetensors:0.5`，文件名要完整（.safetensors 结尾），每个渠道 2 个槽"},
             "preset": {"type": "string", "description": "群友自己存的 LoRA 组合，`zdy-` 开头的令牌（如 `zdy-光影`）。原话里出现 `zdy-xxx` 就把整个词原样填进来，不改写、不拆开、不要往 `lora` 里抄——它是一整套槽位，工具会按说话人查库并套用。查不到会返回可用的名字，照转告用户即可。传了 preset 就不用传 lora（预设优先）。"},
-            "source_image": {"type": "string", "description": "参考图，填 1 表示用本轮那张图当底图。本轮那张图**只有两个来源**：对方引用的图 → 他自己这一条刚发的图；两样都没有就是没图，填了会报错。\n**系统不会替你补图（2026-12-04 晚拍板）**：不会翻他上一条消息里的图，也不会拿你上一次出的图顶上——这么做会让「画一个胡桃」被当成改上一张。\n**没图就别硬垫**：对方说「把 X 改成 Y」「这张图改一下」而本轮既没发图也没引用时，不要垫图、不要凭空画，直接回一句「引用那张图给我，我才能改」；他引用过来，那一轮才填 1。\n**带了图又确实要出图，先按垫图想**：他主动发图 / 引用图，基本都是拿这张改，别不垫图凭空重画。能垫图的渠道只有 qwen_image_v1、krea2-jiguang、silver、silver-hd、hd_3_clear/soft/gloss/curvy、rs29、anima-real、anima-line、anima-2s（rs29 和 anima 三条是真垫图：姿势构图照搬，脸和配色会被自家 LoRA 重画）；整张换画风（换厚涂 / 水彩 / 要 silver 那种质感、人别动）→ 填 1 + silver 或 hd_3_<画风>（Canny 锁轮廓：姿势照搬、脸和画风重画）；其余渠道没有垫图骨架，填了会被退回文生图，别硬填。垫图轮的 prompt 只写「角色长相 + 穿什么 + 要改的那一处」，不写动作 / 姿势 / 机位 / 景别 / 画风词（姿势构图由底图锁着，写了打架；画风渠道自带）；Canny 那几档（silver / silver-hd / hd_3_*）脸和画风会整体重画，外观要写全，留空会跑出废图。\n判据是「要改哪一层」：\n填 1（留构图）：只改一处——衣服颜色 / 增减衣物 / 去衣 / 加删物件 / 表情 / 姿势 / 朝向 → skill=qwen_image_v1，prompt 只写改动那句，末尾补 `keep everything else exactly the same`；改画面里的文字（海报标题、截图数字、招牌、字幕、水印）也走这条；嫌不够精致（细化 / 更放得开 / 质感差）→ skill=krea2-jiguang，prompt 写要补的细节；修图本身（去糊 / 去噪 / 修清楚，明说 qwen 修复）→ skill=qwen-restore，prompt 可留空；动漫转真人 / 要真人版（2D 转真人 / 变成真人照片）→ **必须 skill=qwen_image_v1**，prompt 写 `turn this anime image into a real photograph, keep face shape, hairstyle, outfit, pose and composition, realistic skin texture, individual hair strands, real fabric, photographic lighting`，这是 Qwen 独有的能力，别导去 krea2 / anima。\n不填 1：指出哪里画错了（几只手指 / 手脚崩 / 物件位置不对 / 脸不像）→ 看图改掉对不上的词，skill 沿用原渠道，seed 留空换种子重跑；要另一张画面（换角度 / 换景别 / 要全身照 / 重排构图）→ 照这张的词把新需求并进去，原渠道文生图；只是点评 / 反推提示词 / 问来头。\n用户自己给了提示词就原样用，不改写、不删词。\n本机渠道的重绘强度是定死的，传 denoise 也没用。"},
+            "source_image": {"type": "string", "description": "参考图，填 1 表示用本轮那张图当底图。本轮那张图**只有两个来源**：对方引用的图 → 他自己这一条刚发的图；两样都没有就是没图，填了会报错。\n**系统不会替你补图（2026-12-04 晚拍板）**：不会翻他上一条消息里的图，也不会拿你上一次出的图顶上——这么做会让「画一个胡桃」被当成改上一张。\n**没图就别硬垫**：对方说「把 X 改成 Y」「这张图改一下」而本轮既没发图也没引用时，不要垫图、不要凭空画，直接回一句「引用那张图给我，我才能改」；他引用过来，那一轮才填 1。\n**默认不填（2026-12-05 二次拍板）**：引用 / 附图一律先当「看图 + 反推提示词」的素材，出图走文生图重新画——把这张图当参考、写出新的英文词，skill 沿用原渠道（或按需求重选），不填 1。换装、增减衣物、表情、姿势、朝向、改画风、细化质感这类局部改动**也都走文生图重画**，不默认垫图、不默认 Qwen。\n**只有原话明确要在原图上改才填 1**：出现图生图 / 垫图 / 在这张上改 / 照着画 / 复刻 / 改这张 这类明确指令——没说这类话，一律不填。\n**保留的唯一自动例外**：原话是「修复 / 修清楚 / 去糊 / qwen 修复」→ 填 1 + skill=qwen-restore（修的是这张图本身）。**能垫图的只有三个（2026-12-05 三度收紧）**：`qwen_image_v1`、`qwen-restore`、`krea2-jiguang`。silver / silver-hd / hd_3_* / rs29 / anima 系（anima-real / anima-line / anima-2s）的垫图已经**全部关掉**——实测脸和配色会被自家 LoRA 整体重画，改一张废一张；**别再填它们**，填了会被退回文生图、还白搭一句说明。想「在这张上换画风」也不再垫图：把画风写进词里、原渠道文生图重画。垫图轮的 prompt 只写「角色长相 + 穿什么 + 要改的那一处」，不写动作 / 姿势 / 机位 / 景别 / 画风词。\n判据是「要改哪一层」：\n填 1 时的渠道对照（前提都是他已经明说要在原图上改）：改画面文字 / 动漫转真人 → skill=qwen_image_v1，prompt 只写改动那句，末尾补 `keep everything else exactly the same`；说「修复 / 修清楚 / 去糊」→ skill=qwen-restore，prompt 可留空；动漫转真人 prompt 写 `turn this anime image into a real photograph, keep face shape, hairstyle, outfit, pose and composition, realistic skin texture, individual hair strands, real fabric, photographic lighting`，这是 Qwen 独有的能力，别导去 krea2 / anima。\n不填 1：指出哪里画错了（几只手指 / 手脚崩 / 物件位置不对 / 脸不像）→ 看图改掉对不上的词，skill 沿用原渠道，seed 留空换种子重跑；要另一张画面（换角度 / 换景别 / 要全身照 / 重排构图）→ 拿这张的词把新需求并进去，原渠道文生图；嫌不够精致（细化 / 更放得开 / 质感差）→ 在原词上补细节词、原渠道重跑；只是点评 / 反推提示词 / 问来头 → 不填。\n用户自己给了提示词就原样用，不改写、不删词。\n本机渠道的重绘强度是定死的，传 denoise 也没用。"},
             "seed": {"type": "integer", "description": "生图种子。平时不传，不传就是随机。范围 0 到 4294967295，格式错或超界会报错，不要猜。\n种子印在图那行 caption 上（编号 · 分辨率 · 渠道 · seed 数字），对方引用那条消息就能带回来。\n用户说同种子重跑、用这个种子再来一张：从 caption 取 seed 原样填回，渠道和提示词都不动。他没说改什么，就一字不改重跑一张。\n他同时说了要改什么（换表情、换衣服），只改那几个词，seed 和渠道照填。\n同一个种子要配同样的提示词、渠道、lora 才画得出同一张图；改提示词重画是构图大体在、细节变。\n只有本机渠道认种子（hd_* / qwen_image_v1 / image_gen_v1 / krea2-* / nffa / moss），skill=nai 传了会被拒。"}
         },
         "required": ["prompt"]

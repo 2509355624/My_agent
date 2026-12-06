@@ -424,6 +424,17 @@ _WEARABLE_WORDS = frozenset((
     "swimsuit", "apron", "collar",
 ))
 
+# 「部件」词：用来判断两个同类标签是不是同一件东西（`duplicate_wearables`）。
+# `sailor shirt` 与 `sailor collar` 共享 `sailor` 这个类别词，但一个是上衣、
+# 一个是领子，是规范要求分开写的两件，不能算重复。
+_GARMENT_PART_WORDS = frozenset((
+    "shirt", "blouse", "sweater", "cardigan", "vest", "jacket", "coat",
+    "hoodie", "uni", "dress", "skirt", "pants", "trousers", "jeans", "shorts",
+    "socks", "stockings", "shoes", "boots", "sneakers", "sandals",
+    "collar", "sleeve", "sleeves", "tie", "bowtie", "ribbon", "belt",
+    "scarf", "neckerchief", "hat", "cap", "gloves", "bag", "backpack",
+))
+
 
 def _scene_tags(p):
     """一格 `画面:` 拆成规范形态的标签列表（去空、去重、保序）。"""
@@ -501,11 +512,20 @@ def duplicate_wearables(text):
             continue
         seen = {}
         for tag in tags:
-            for cat in sorted(_tag_tokens(tag) & _WEARABLE_WORDS):
-                if cat in seen:
+            toks = _tag_tokens(tag)
+            cats = toks & _WEARABLE_WORDS
+            # 同一类别词下，"部件"不同就是**两件不同的东西**：
+            # `white sailor shirt`（上衣）+ `white sailor collar`（领子）都带
+            # `sailor`，但它们是规范 23V2「服饰锚」要求**分开写**的两件。
+            # 2026-12-06 第六档首跑实测：老写法把它们记成同一件，每一格都误报
+            # 「写了两次」，两稿全被判不合格——判据和规则直接打架。
+            parts = frozenset(toks & _GARMENT_PART_WORDS)
+            for cat in sorted(cats):
+                key = (cat, parts)
+                if key in seen:
                     out.append((p["no"], cat))
                 else:
-                    seen[cat] = tag
+                    seen[key] = tag
     return list(dict.fromkeys(out))
 
 
@@ -586,6 +606,70 @@ def pov_mixed(text):
     minority = with_fpov if fpov_is_minority else with_pov
     tag = "female_pov" if fpov_is_minority else "pov"
     return [(no, tag) for no in minority]
+
+
+# ─── POV V2 专用判据（2026-12-05）─────────────────────────
+#
+# 只服务 `pov_v2` 一档，原 `pov` 档的判据一条都不动。
+# 起因：《猫神大人的愿望事务所》14 格实跑——许愿者 A/B/C 只活在旁白里，画面
+# 14/14 全是猫神一个人。用户认可这个写法（第三方走旁白转述），所以要把「第三
+# 方只走旁白」从口头约定变成代码查得到的事实。
+#
+# 只做检测出清单（交给补正员改），不是准入闸门——和其余判据同一个分工。
+
+_BUBBLE_FIELD_RE = re.compile(r"^\s*气泡[12]?\s*[:：]\s*(.+)$")
+_BUBBLE_PREFIX_RE = re.compile(r"^\s*[（(【\[]\s*([^）)】\]]{1,6})\s*[）)】\]]")
+_PANEL_NO_RE = re.compile(r"^\s*##\s*(\d{1,2})\s*$")
+
+
+def offstage_bubbles(text):
+    """把画外第三方写成气泡的格 → [(格号, 前缀), ...]。
+
+    判据直接用解析器自己的口径：这个前缀 `comic._speaker_of` 认不认得出。
+    认得出（女 / 我 / 男 / 左女 / 右女 / 妹妹 / 她……）= 画面里或镜头后那两人
+    之一；认不出（许愿者A / 路人 / 老板……）= 画外第三方，而 `_split_speaker`
+    遇到认不出的前缀会**整段留着**——最后原样印到图上。
+    """
+    out, no = [], "全篇"
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        m = _PANEL_NO_RE.match(line)
+        if m:
+            no = "%02d" % int(m.group(1))
+            continue
+        m = _BUBBLE_FIELD_RE.match(line)
+        if not m:
+            continue
+        pm = _BUBBLE_PREFIX_RE.match(m.group(1))
+        if not pm:
+            continue
+        name = pm.group(1).strip().strip("：: ")
+        if comic._speaker_of(name):
+            continue
+        out.append((no, name))
+    return out
+
+
+def other_without_hands(text):
+    """写了 `1other` 却没有 `pov hands` 的格 → [(格号, "1other"), ...]。
+
+    `1other` 唯一合法的含义是「镜头外那只手入画」。没有手部标签的 `1other`，
+    模型只能补一整个人进来——在 V2 里那正好是「画外第三方被偷渡进画面」的
+    样子。原 `pov` 档这条同样成立，但**不在那一档启用**（2026-12-05 约定：
+    不动原档）。
+    """
+    _, panels = comic.parse_script_text(text)
+    out = []
+    for p in panels:
+        # ⚠️ 这里必须同时认空格和下划线两种写法：`_scene_tags` 产出的是
+        # `pov hands`（空格），而 2026-12-06 之前的代码查的是 `pov_hands`，
+        # 于是**每一格写了 `1other` + `pov hands` 的正确剧本都被误报**
+        # （第六档首跑实测：04/06 两格明明有 `pov hands`，仍被判「缺手部标签」）。
+        ts = set(_scene_tags(p))
+        flat = {t.replace("_", " ") for t in ts}
+        if "1other" in ts and "pov hands" not in flat:
+            out.append((p["no"], "1other"))
+    return out
 
 
 # ─── 构图-服饰冲突（2026-10-12）───────────────────────────
@@ -722,6 +806,146 @@ def merged_people(text):
             continue
         out.append((p["no"], sorted(multi)[0]))
     return out
+
+
+# ─── 第六档（pov_switch）专属判据（2026-12-06）───────────
+#
+# 逐格换人这一档，画面里永远只有一个人，**所以「两个人」这件事不体现在人数
+# 标签上**——模型很可能老老实实写 `1girl, solo`，却把两位女主的头发 / 瞳色
+# 都塞进同一串。这类格用人数标签查不出来，只能数「这一格有几套外貌」。
+def mixed_leads(text):
+    """一格没声明双人、却数得出两套发色的格 → [(格号, 发色们), ...]。
+
+    判据：这一格**没有** `2girls` / `multiple girls`，却出现 ≥2 个不同的发色词
+    （`black hair` + `blonde hair`）= 两位女主被塞进了同一个画面。第六档的
+    核心就是「一格一人」，这种格画出来必然是两个人、或者一个人长成两个人。
+
+    局限与 `merged_people` 同源：同发色的两位女主会漏报。本项目每一话都用
+    发色区分角色，实用上够了。
+    """
+    _, panels = comic.parse_script_text(text)
+    out = []
+    for p in panels:
+        tags = _scene_tags(p)
+        if _MULTI_PEOPLE & set(tags):        # 双人档的合法写法，交给 merged_people
+            continue
+        colors = _appearance_colors(tags)
+        if len(colors) >= 2:
+            out.append((p["no"], " / ".join(sorted(colors))))
+    return out
+
+
+# 「第二个人混进这一格」的短语信号。`_appearance_colors` 只数含 hair 的标签，
+# 拦不住把第二人写成「blonde girl beside her」这种——2026-12-06 第六档首跑
+# 实测：06 格就是靠 `blonde girl beside her` 把闺蜜塞进来的，人数标签还老实
+# 写着 `1girl, solo focus`，只有短语能抓到。
+_EXTRA_PERSON_RE = re.compile(
+    r"another\s+(?:girl|woman|boy|person|figure)"
+    r"|second\s+(?:girl|woman|boy|person)"
+    r"|(?:girl|woman|boy|person)\s+(?:beside|next to|behind|in front of)\s+her"
+    r"|beside\s+her\b|next\s+to\s+her\b"
+    r"|another\s+one\s+(?:beside|behind|next)"
+    r"|also\s+being\s+\w+", re.I)
+
+
+def extra_person(text):
+    """没声明双人、却用短语把第二个人写进画面的格 → [(格号, 命中的短语), ...]。
+
+    这是 `mixed_leads` 的补集：那个查「两套发色」，这个查「另一个人的短语」。
+    两者都指向同一个错误——这一档一格只能有一个人。命中的写法举例：
+    `blonde girl beside her`、`another girl behind her`、`also being patted`。
+    """
+    _, panels = comic.parse_script_text(text)
+    out = []
+    for p in panels:
+        if _MULTI_PEOPLE & set(_scene_tags(p)):   # 双人档的合法写法
+            continue
+        for tag in _scene_tags(p):
+            if _EXTRA_PERSON_RE.search(tag):
+                out.append((p["no"], tag))
+                break
+    return out
+
+
+# `人物:` 行里的分隔符——写了两个名字就是两个女主同框。
+_WHO_SPLIT_RE = re.compile(r"[、,，/／+＋]|和|与|跟")
+
+
+def who_multi(text):
+    """`人物:` 一行写了两个及以上名字的格 → [(格号, 那一行原文), ...]。
+
+    第六档每格必须只有一个名字（空镜写「无」）。这一行不进 prompt，是纯结构
+    声明，所以这里能判得很硬：分隔符一切，数出 ≥2 个名字就是写错了。
+    """
+    _, panels = comic.parse_script_text(text)
+    out = []
+    for p in panels:
+        who = (p.get("who") or "").strip()
+        if not who:
+            continue
+        names = [x.strip() for x in _WHO_SPLIT_RE.split(who) if x.strip()]
+        if len(names) >= 2:
+            out.append((p["no"], who))
+    return out
+
+
+def who_missing(text):
+    """第六档里没写 `人物:` 行的格号列表。
+
+    这一行是「这一格是谁」的唯一结构证据：缺了它，校验就没法把外貌和角色对上，
+    补正员也不知道该照哪一段名册改。空镜必须写 `人物: 无`——**留空不行**，
+    留空和「忘了写」在解析上长得一模一样。
+    """
+    _, panels = comic.parse_script_text(text)
+    return [p["no"] for p in panels if not (p.get("who") or "").strip()]
+
+
+# 需求里每个女主都是一段「设定：」——用它的段数当名册人数，比解析角色名稳
+# （角色名那一行会带 emoji、序号、加粗符，清洗容易出错；设定段是硬格式）。
+_BRIEF_SETTING_RE = re.compile(r"^\s*设定\s*[:：]", re.M)
+_BRIEF_NAME_CLEAN_RE = re.compile(r"[^\u4e00-\u9fa5A-Za-z]")
+
+
+def _roster_from_brief(brief):
+    """从需求里抽女主名册：`设定：` 上一行就是她的名字。抽不出返回 []。
+
+    例：
+        主角：
+        👧 妹妹
+        设定：黑发双马尾……
+        👩‍🦱 妹妹闺蜜
+        设定：金发双马尾……
+    返回 ["妹妹", "妹妹闺蜜"]。
+    """
+    lines = [l.strip() for l in (brief or "").splitlines()]
+    names = []
+    for i, line in enumerate(lines):
+        if not _BRIEF_SETTING_RE.match(line) or i == 0:
+            continue
+        name = _BRIEF_NAME_CLEAN_RE.sub("", lines[i - 1]).strip()
+        # 上一行是空 / 是别的字段名（主角、剧情…）就说明这个名册段没有名字
+        if not name or name in ("主角", "视角", "剧情", "设定"):
+            continue
+        names.append(name)
+    return names
+
+
+def who_coverage(brief, text):
+    """名册里**一次都没在画面里出场**的女主 → [名字, ...]。
+
+    这是第六档最容易翻车的地方，2026-12-06 首跑实测：模型把「每格只有一个人」
+    执行得太彻底——六格全给了妹妹，闺蜜从头到尾只活在旁白里（「金发的那位凑了
+    上来」），整话等于只有一个人，翻页换人的效果完全没了。
+
+    名册抽不出来（旧格式一句话需求）就跳过这条：宁可漏报，不能拿猜出来的名单
+    去判不合格。
+    """
+    roster = _roster_from_brief(brief)
+    if len(roster) < 2:
+        return []
+    _, panels = comic.parse_script_text(text)
+    seen = " ".join((p.get("who") or "") for p in panels)
+    return [n for n in roster if n not in seen]
 
 
 # 需求里出现这些词就是**女女向 / 百合**：「我」是女性，第一人称视角必须写
@@ -919,7 +1143,7 @@ def audit_line(text, pov_mode="pov"):
     keys = [_db_key(_norm_tag(x)) for x in parts]
 
     out = []
-    if pov_mode in ("pov", "pov_multi"):
+    if pov_mode in ("pov", "pov_multi", "pov_v2"):
         # ① solo 和第二方身体部位冲突
         if "solo" in keys:
             for k, orig in zip(keys, parts):
@@ -1009,7 +1233,7 @@ def collect_issues(text, brief="", original="", pov_mode="pov"):
     issues = []
     # 非 POV 模式（free / third）：下面 7 条 POV 判据整组停用（2026-10-22 用户拍板）。
     # 它们都以「全篇第一人称」为前提，模式换了前提就没了。其余判据照旧。
-    no_pov = pov_mode not in ("pov", "pov_multi")
+    no_pov = pov_mode not in ("pov", "pov_multi", "pov_v2", "pov_switch")
 
     def _add(kind, pairs, detail, by_tag=True):
         for no, tag in pairs:
@@ -1091,6 +1315,57 @@ def collect_issues(text, brief="", original="", pov_mode="pov"):
         issues.append({"no": no, "kind": "invented_name", "tag": name,
                        "detail": "画面里出现了「%s」，但原始需求和编剧原稿里都"
                                  "没有这个名字——**删掉它**" % name})
+    if pov_mode == "pov_v2":
+        # V2 专属两条：第三方被写成气泡、第三方被人数标签偷渡进画面。
+        for no, name in offstage_bubbles(text):
+            issues.append({"no": no, "kind": "offstage_bubble", "tag": name,
+                           "detail": "「%s」是画外第三方，不许写气泡——这句改成 "
+                                     "`标签:` 旁白转述（名字当前缀不在说话人词表"
+                                     "里，会被原样印到图上）" % name})
+        for no, tag in other_without_hands(text):
+            issues.append({"no": no, "kind": "stray_other", "tag": tag,
+                           "detail": "这一格写了 `%s` 却没有 `pov hands`：要么把"
+                                     "「我」的手真的写进画面（`pov hands` + 手部"
+                                     "动作标签），要么删掉退回 `1girl, solo`——"
+                                     "V2 里画外第三方永远不进画面" % tag})
+    if pov_mode == "pov_switch":
+        # 第六档：V2 那两条照旧（画外第三方仍只走旁白），再加三条「一格一人」
+        # 的结构判据。这三条都只看 `人物:` 行与外貌串，不猜语义。
+        for no, name in offstage_bubbles(text):
+            issues.append({"no": no, "kind": "offstage_bubble", "tag": name,
+                           "detail": "「%s」不在这一格画面里，不许写气泡——这句"
+                                     "改成 `标签:` 旁白转述（名字当前缀会被原样"
+                                     "印到图上）" % name})
+        for no, tag in other_without_hands(text):
+            issues.append({"no": no, "kind": "stray_other", "tag": tag,
+                           "detail": "这一格写了 `%s` 却没有 `pov hands`：要么把"
+                                     "「我」的手真的写进画面，要么删掉退回 "
+                                     "`1girl, solo`" % tag})
+        for no, colors in mixed_leads(text):
+            issues.append({"no": no, "kind": "mixed_lead", "tag": colors,
+                           "detail": "这一格同时写了 %s 两套发色，却没声明双人——"
+                                     "两个女主被塞进同一个画面了。只留 `人物:` "
+                                     "那一位的外貌，另一位从这一格里全部删掉"
+                                     "（她只活在旁白里）" % colors})
+        for no, who in who_multi(text):
+            issues.append({"no": no, "kind": "who_multi", "tag": who,
+                           "detail": "`人物: %s` 写了不止一位——这一档一格只画"
+                                     "一个人，把这一格拆成两格，或删掉不在画面"
+                                     "里的那位" % who})
+        for no, tag in extra_person(text):
+            issues.append({"no": no, "kind": "extra_person", "tag": tag,
+                           "detail": "这一格用「%s」把另一个人写进了画面——这一档"
+                                     "一格只有一位女主，把这个短语删掉，另一位"
+                                     "的事写进 `标签:` 旁白" % tag})
+        for name in who_coverage(brief, text):
+            issues.append({"no": "", "kind": "who_coverage", "tag": name,
+                           "detail": "「%s」在整话里一次都没出场——她只活在旁白"
+                                     "里。名册里的每一位都要真的成为某一格的"
+                                     " `人物:`，否则翻页换人就不成立" % name})
+        for no in who_missing(text):
+            issues.append({"no": no, "kind": "who_missing", "tag": "人物",
+                           "detail": "这一格没写 `人物:` 行。补上这一格画面里"
+                                     "是谁（名册里的名字）；空镜写 `人物: 无`"})
     return issues
 
 
@@ -1254,12 +1529,22 @@ def _story_spec_text(pov_mode="pov"):
 
     只要不是 pov（free / third）就把「全篇第一人称 POV」的三处章节裁掉（见上方
     说明）——两种非 POV 模式都要回到规范原本的能力：单人与**男女双人**都写。
+    `pov_v2` 是第一人称的衍生档，**不裁**，只在其后追加 V2 补充章。
     """
     try:
         text = comic_writer._spec_text()
     except OSError:
         log.warning("连续剧情规范读不到（%s）", comic_writer._SPEC_PATH)
         return ""
+    if pov_mode == "pov_v2":
+        # V2 继承全部 POV 章节（规则 14–20 原样有效），只在末尾追加三条新口径。
+        return text.rstrip() + "\n\n" + _SPEC_POV_V2 + "\n"
+    if pov_mode == "pov_switch":
+        # 第六档同样继承全部 POV 章节（它也是第一人称单人机位），末尾追加
+        # 「名册 / 一格一人 / 翻页转场」。V2 那章一并给出——24S 是它的放宽版，
+        # 补正员要知道放宽的是哪一条、没放宽的是哪几条。
+        return (text.rstrip() + "\n\n" + _SPEC_POV_V2 + "\n\n"
+                + _SPEC_POV_SWITCH + "\n")
     if pov_mode != "pov":
         text, _ = _strip_pov_sections(text)
         # 2026-12-01：多角色档在裁掉单人章节后，补一段专门讲双人编排的规范，
@@ -1323,6 +1608,42 @@ _SPEC_POV_MULTI = """## 十一·M  POV 第一人称 · 多角色（两位女主�
 | 04 | 左女 | 回击 + 更近；右女退 |
 | 05 | 右女 | 情绪落点，特写允许（这一格才用 close-up） |
 """
+
+
+# POV V2 档专用的规范补充章（接在《连续剧情规范》全文后面）。
+# 与规则段 `_POV_V2_EXTRA` 是同一套口径的两种文体：规则段给编剧当硬规则读，
+# 这一章给补正员 / 修订助手当规范读（`_story_spec_text` 注入）。
+_SPEC_POV_V2 = """## 十一·V2  POV 第一人称 · 反应向（画外第三方只走旁白）
+
+> 2026-12-05 新增。**它不替换上面的第十一节**：镜头仍然是观众的眼睛，画面里
+> 仍然只有女主一个人。变的是「对面那些人怎么处理」。每条都是实测跑出来的。
+
+### 1. 画外第三方不进画面
+- 第三方 = 女主与「我」之外的任何角色：许愿者、排队的人、路人、围观群众、
+  求婚者。
+- `画面:` 里不许出现他们的人数标签（`1boy` / `1other` / `2girls` /
+  `multiple girls` / `two people`）、身体部位（手、小短手、脚、头顶、衣角、
+  背影）、服饰、动作词。
+- 他们要出现在故事里，只有一条通道：`标签1/2/3:` 旁白转述。
+- 他们头顶的符号（`￥`、爱心、叹气云）、手里举的东西，同样是旁白信息。
+
+### 2. 台词归属
+- 气泡只有 `（女）`（画面里的女主）与 `（我）`（镜头后的观众）两种前缀。
+- 第三方说的话写进旁白转述，**不许写成气泡**——名字前缀不在说话人词表里，
+  解析会把前缀原样印到图上。
+- 女主的台词是对画外事件的反应，不是对画外的人提问。
+
+### 3. 一格一个反应
+- 画面 = 姿态 + 表情 + 景别 + 场景；剧情推进交给旁白。
+- 每格必须有明确表情标签；连续两格同一个表情 = 剧情零推进。
+- 反应向不排斥互动向：需要「我」出手的格，照旧走第十一节的规则 14–20。
+
+### 4. 服饰锚
+- 衣服拆成形制件逐件写（上装形制 / 内衬 / 领饰 / 下装 / 袜鞋），每格重复。
+- 只写总称（`red mini shrine maiden outfit`）= 模型自由发挥，实测会漂成
+  吊带短裙。
+- 不许出现 `camisole` / `halter top` / `slip dress` 这类改形制的近义词，
+  除非剧本真的换装（换装要有动作格）。"""
 
 
 # ─── 工具段：查库 / 不查库两版（2026-10-22）──────────────────
@@ -1611,6 +1932,193 @@ _POV_RULES_SECTION = """【POV 视角硬规则（规则 14–20）开始】
      （搂脖子）+ 头靠我肩这种**贴着镜头**的动作实测能过；但同样是她手落我身上，
      落到画面纵深里（腰、背、胸口）的照样翻车。
 【POV 视角硬规则（规则 14–20）结束】"""
+
+
+# ─── 第五档：POV 第一人称 V2（2026-12-05 用户拍板新增）───────
+#
+# 为什么不改原档：用户原话「V2 就是相当于我现在不想动用、不想去修改我这一套
+# POV 第一人称……我怕它到时候出什么问题，又得改来改去」。所以 V2 **原样继承**
+# 上面那份规则 14–20——不是另抄一份（抄一份就等于给以后埋两条会走散的真相），
+# 而是用 `str.replace` 从 `_POV_RULES_SECTION` **派生**：原档一个字不改，改原档
+# 的那天 V2 自动跟着变。
+#
+# V2 只追加三条口径（都来自《猫神大人的愿望事务所》14 格实跑）：
+#   21V2 画外第三方——许愿者 / 路人只活在旁白里，永不入画、永不写气泡；
+#   22V2 反应向——一格拍「她听完之后的反应」，剧情由旁白推；
+#   23V2 服饰锚——衣服拆成形制件逐件写，只写总称就会漂成别款式。
+_POV_V2_EXTRA = """21V2. **画外第三方：镜头外那些人不进画面，他们只活在旁白里。**
+   第三方 = 剧情里除女主（画面里的人）和「我」（镜头后的人）之外的任何角色——
+   许愿者、排队的人、路人、围观群众、求婚者……
+   （2026-12-05 用户拍板：允许这么做——第三方说的话走旁白转述，画面只拍
+   女主的反应。）
+   - **不许进 `画面:`**：人数标签（`1boy` / `1other` / `2girls` /
+     `multiple girls` / `two people`）、他们的身体部位（手、小短手、脚、头顶、
+     衣角、背影）、他们的动作词，一个都不许写。写了一项，模型就会在画面里
+     补出一个完整的人，或者把这些东西硬塞给女主。
+   - **不许写进 `气泡:`**：气泡的说话人只有 `（女）` 和 `（我）` 两种。第三方
+     说的话**一律写进 `标签1/2/3:` 转述**：
+       对：`标签1: 第二个许愿者一开口就是「胜过全世界」`
+       错：`气泡: （许愿者B）我想胜过全世界`
+     写名字当前缀还有第二个后果：`（许愿者B）` 不在说话人词表里，解析不认，
+     这行前缀会被**原样印到图上**，画面里凭空多一行字。
+   - **他们头顶的符号、手里举的东西也不进画面**：`￥`、爱心、叹气云、举着的
+     牌子、伸出来的小短手，全是旁白信息（`标签2: 他头顶冒出个闪亮的「￥」`）。
+   - 交稿前一句自查：这一格的 `画面:` 里能不能数出第二个人？能，就是写错了。
+     画面永远只有女主一个人（规则 14、16 一条没变）。
+
+22V2. **反应向：一格拍的是「她听完 / 看完之后的反应」，剧情由旁白往前推。**
+   这是本档的主用法（一个人守着一个柜台 / 事务所 / 直播间，对面不断来人的
+   题材），**不是每一格都得有人跟她对戏**：
+   - 画面 = 她的姿态 + **表情** + 景别 + 场景。每格动笔前先答一句：**她刚才
+     听到 / 看到了什么？** 答案写在这一格的 `标签` 里，画面只拍她的反应。
+   - **表情是本模式的命门**：每格都要有明确的表情标签，而且**不许连着两格
+     用同一个**——同表情 = 剧情零推进。可用：`smug smile`（得意）/
+     `coin-shaped pupils, wide grin`（贪心）/ `twitching smile`（嘴角抽）/
+     `drooping ears, troubled smile`（为难）/ `shocked expression, wide eyes`
+     （炸毛）/ `blushing, trembling`（捂脸）/ `angry pout, steam above her
+     head`（发火）。
+   - **她的台词是对画外那件事的反应，不是跟画外的人对话**：
+       对：`（女）这种KPI完不成，我要被投诉的`
+       错：`（女）你想要什么愿望？`——那是在跟画面里不存在的人说话，气泡
+       尾巴无处可指，模型只能把它挂到她自己头上。
+   - **格与格靠 `标签` 里的事件串成线**：A 许愿 → 她贪心 → B 许愿 → 她为难
+     → C 求婚 → 她炸毛。旁白负责「对面发生了什么」，画面负责「她怎么反应」。
+   - 需要「我」出手的格（她直接跟观众互动）照旧走规则 5 / 20，不受这一条限制。
+
+23V2. **服饰锚：一件衣服要拆成形制件逐件写，只写总称就等于让她换装。**
+   - 每格把那套衣服**逐件写全**（形制 + 颜色，缺一件都算没写）：上装形制
+     （`red kimono top`）+ 内衬（`white inner collar`）+ 领饰
+     （`red ribbon at her chest`）+ 下装（`red pleated skirt`）+ 袜鞋
+     （`white tabi`）。
+   - **不许只写总称**：`red mini shrine maiden outfit`、`red dress`、
+     `red outfit` 单独出现时，模型会自己决定「这是什么裙子」——2026-12-04
+     实测：这一档第 11 格起，巫女服漂成了红色吊带短裙，大腿全露。
+   - **不许出现会改形制的近义词**：`camisole` / `halter top` / `slip dress` /
+     `one-piece dress` / `sleeveless dress`——除非剧情真的换装。
+   - 换装必须有一格动作格（正在脱 / 穿），下一格才写新状态（规范「三·补 A」）。
+   - 总称可以留，但只能**跟在形制件后面当补充**，不许拿它替代形制件。"""
+
+
+_POV_V2_RULES_SECTION = _POV_RULES_SECTION.replace(
+    "【POV 视角硬规则（规则 14–20）开始】",
+    "【POV 第一人称 V2 硬规则（规则 14–20 原样继承 + 21V2–23V2）开始】",
+).replace(
+    "【POV 视角硬规则（规则 14–20）结束】",
+    _POV_V2_EXTRA + "\n\n【POV 第一人称 V2 硬规则结束】",
+)
+
+
+# ─── 第六档：POV 第一人称 · 逐格换人（2026-12-06 用户拍板新增）───────
+#
+# 用户原话：「多女主，说白了就是不同的页面去……相当于我作为第一人称 POV 视角，
+# 我看向谁？我看向妹妹，我看向妹妹闺蜜。加上旁白来去进行一个表现。」
+#
+# 与已有三档 POV 的分界（**这是加新档而不是改旧档的唯一理由**）：
+#   · `pov`        画面里只有**一个**女主，全篇都是她；
+#   · `pov_multi`  两位女主**同框**（`2girls`），靠左/右站位分人；
+#   · `pov_v2`     单女主 + 画外第三方只走旁白（反应向）；
+#   · `pov_switch` 画面里**始终只有一个**女主，但**格与格之间换人**——
+#                  这一格是妹妹，下一格是闺蜜，靠翻页切，不靠同框。
+# 所以它继承 V2 的全部口径（单人人身 + 反应向 + 服饰锚），只把「这一格是谁」
+# 从「全篇唯一」放宽成「名册里的一位」。
+_POV_SWITCH_EXTRA = """24S. **多女主名册：这一话有几位女主，全部写在需求「主角:」行里，各有各的外貌。**
+   - 名册是**全篇唯一的外貌权威**：谁的黑发双马尾、谁的金发双马尾，都在
+     需求里，一格都不许改写、不许互换、不许按剧情需要"调整"。
+   - 每一格画面里出现的那位，外貌串**逐字照抄名册里她那一段**（发色 / 发型 /
+     遮眼发 / 瞳色，一个词不少、一个词不换）。换顺序、换同义词、只写一半，
+     都会让她在这一格变成另一个人（2026-12-06 用户实测过的漂移就是这么来的）。
+   - **瞳色也算身份**：这一格写了 `green eyes` 的就不能是蓝眼的妹妹。
+
+25S. **一格一人：每一格画面里只有一个女主，人数永远是 `1girl, solo`。**
+   - 这一档的区别只在**格与格之间换人**，同一格里绝不并排站两个女主。
+   - 人数标签：她一个人 → `1girl, solo`；「我」的手也入画 →
+     `1girl, solo focus, 1other` + `pov hands` + 手部动作标签。
+   - **`2girls` / `multiple girls` / `two people` / `1girl, 1girl` 一律禁**：
+     写了就会把另一位也画进来，翻页切换的整个效果当场失效。
+   - **另一个女主的东西也不许入画**：她的头发、衣角、手臂、影子、头顶符号，
+     都不许出现在这一格——提了什么，模型就画什么（白熊效应）。她只活在
+     旁白里。
+
+26S. **每格必须写 `人物:` 行，声明这一格画面里是谁。**
+   写成 `人物: <名册里的角色名>`（例：`人物: 妹妹`），**一格只能写一个名字**。
+   它是这一格的身份证：校验会拿它比对「这一格的外貌是谁的」，也会拿它查
+   「有没有一格把两个人写进同一个画面」。
+   - 写的是名册里的名字，不是「女主」「她」这种统称。
+   - 这一格画面里没有女主（纯空镜 / 只有「我」的手 / 只有环境）→ 写
+     `人物: 无`。
+
+27S. **换人靠翻页，旁白负责转场——这是本档的叙事命门。**
+   视角始终是「我」的眼睛，「我」看向谁，这一格就是谁。所以：
+   - **切换的那一格，旁白第一句必须交代"镜头转向了谁"**，让读者知道换人了：
+       对：`标签1: 我转过头，旁边的闺蜜正捂着嘴偷笑`
+       错：`标签1: 她也想要摸头`——没交代是谁，读者以为还是妹妹。
+   - **不切换就一个字都别提另一位**：同一个人连着几格时，旁白里出现另一个
+     女主的话，模型就会把她也画进来（规则 25S）。
+   - 转场要**有动作承接**，不是硬切：头转过去 / 视线移开 / 有人走过来 /
+     声音从旁边传来，都可以；直接跳到另一个人又不交代 = 读者断线。
+   - 旁白是**第一人称「我」**在讲（沿用规则 20），不是上帝视角。
+
+28S. **跨格连贯：同一角色换个格，还是同一个人。**
+   - 同一角色在整话里的发型 / 发色 / 瞳色 / 遮眼侧 / 服装**一格都不许变**，
+     除非剧情真的换装（换装要有动作格，规则 23V2 照旧）。
+   - 交稿前按格号读一遍 `人物:` 列：妹妹、妹妹、闺蜜、闺蜜、妹妹——这条
+     链要和旁白里"谁在场、谁被看向"完全对得上；对不上就是写错了。
+   - 两份外貌**不许互相污染**：写闺蜜那格混进 `black hair`、写妹妹那格混进
+     `blonde hair`，是最常见也最致命的错（画出来就是"两个人长成一个人"）。
+
+29S. **名册里每一位都要真的出场——这是本档唯一的"跑偏成单人"的入口。**
+   **2026-12-06 首跑实测的坑**：模型把「一格一人」执行得很彻底，六格全给了
+   妹妹，闺蜜从头到尾只活在旁白里（`标签: 金发的那位凑了上来`）——整话等于
+   又变回单人档，翻页换人的效果一点没出来。
+   - 名册有几位，画面里就要有几位：**每位至少占到一格 `人物:`**（6 格两位
+     女主，最自然是 3/3 或 3/2 交替）。旁白里提到她，**不能替代**她出场。
+   - 反过来也成立：**别为了让她出场就写成同框**（规则 25S）——正确做法是
+     多给她一整格，而不是把她塞进别人那一格里。
+   - 交稿前自查：把 `人物:` 列去重，应该正好等于需求「主角:」里的人数；
+     少一位，就说明有一段戏该单独成格却只写了旁白。"""
+
+
+_POV_SWITCH_RULES_SECTION = _POV_V2_RULES_SECTION.replace(
+    "【POV 第一人称 V2 硬规则（规则 14–20 原样继承 + 21V2–23V2）开始】",
+    "【POV 第一人称 · 逐格换人硬规则（规则 14–20 + 21V2–23V2 原样继承 + 24S–28S）开始】",
+).replace(
+    "【POV 第一人称 V2 硬规则结束】",
+    _POV_SWITCH_EXTRA + "\n\n【POV 第一人称 · 逐格换人硬规则结束】",
+)
+
+
+# 第六档的规范补充章（给补正员 / 修订助手当规范读，`_story_spec_text` 注入）。
+# 与规则段 `_POV_SWITCH_EXTRA` 是同一套口径的两种文体。
+_SPEC_POV_SWITCH = """## 十一·S  POV 第一人称 · 逐格换人（多女主翻页切换）
+
+> 2026-12-06 新增。**它不替换上面的第十一节，也不替换十一·V2**：镜头仍然是
+> 观众的眼睛，画面里仍然只有一个女主。变的是「这一格看向谁」。
+
+### 1. 名册与身份
+- 需求「主角:」行列出的每一位女主都要有**独立、完整、互不重叠**的外貌串。
+- 每一格画面里的外貌串，逐字照抄名册里对应的那一段；不同角色之间**禁止
+  串味**（黑发那位不许出现 `blonde hair`，金发那位不许出现 `black hair`）。
+- 瞳色是身份的一部分，不是装饰。
+
+### 2. 一格一人
+- 人数标签只有两种写法：`1girl, solo`（她一个人）、
+  `1girl, solo focus, 1other` + `pov hands`（「我」的手入画）。
+- `2girls` / `multiple girls` / `two people` 一律禁——写了就是两位同框，
+  这一档的核心（翻页看不同的人）当场失效。
+- 另一位女主的任何身体部位、衣物、影子、符号都不许出现在这一格。
+
+### 3. 每格一个 `人物:` 行
+- 格式：`人物: <名册里的角色名>`，一格一个名字；空镜写 `人物: 无`。
+- 这一行**不进 prompt、不画到图上**，只用于校验与补正定位。
+
+### 4. 翻页转场
+- 切换的那一格，旁白第一句必须交代镜头转向了谁（动作承接优先于硬切）。
+- 不切换的格子里，旁白不许提另一位女主——提了就会把她画进来。
+
+### 5. 与 V2 的关系
+- 画外第三方（非名册角色：许愿者、路人、围观群众）**仍按 21V2 处理**：
+  不进画面、不写气泡，只走旁白转述。
+- 反应向（22S 对应的 22V2）、服饰锚（23V2）原样有效。"""
 
 
 # 自由视角版（2026-10-22 用户要的）——**不加 POV 硬性规则**，让编剧按规范自己挑机位。
@@ -1964,6 +2472,81 @@ _SPEAKER_RULES_THIRD = """3. **每条气泡都必须带说话人**，写成 `气
    这个前缀**不会**画到图上，它只决定气泡尾巴指向谁——写错了气泡就挂到错的人
    头上，所以每条都要带。`气泡2:` 同样要带。"""
 
+# ─── POV V2 的四处文案（2026-12-05）─────────────────────
+#
+# 和 `_MODE_BUNDLE` 的设计同理：换一档不只换规则段，规则 5 / 6、视角行、旁白
+# 示例、说话人段这四处也各自在下第一人称指令，只换规则段会漏。V2 的这四处都在
+# **原档那句后面追加一句**——原档字符串本身不动，V2 这边只做拼接。
+_VIEW_DECL_POV_V2 = _VIEW_DECL_POV + """
+- **画外第三方不在「主角」这一行里**：需求提到的许愿者 / 路人 / 围观者都
+  **不进画面**，他们只写进 `标签1/2/3:` 旁白（见规则 21V2）。"""
+
+_COUNT_RULES_POV_V2 = _COUNT_RULES_POV + """
+   - ⚠️ 画外第三方**不许用人数标签偷渡进来**：`1other` 只属于「我」的手，而且
+     必须配 `pov hands`；`1boy` / `2girls` / `multiple girls` / `two people`
+     一律禁（见规则 21V2）。"""
+
+_HANDS_POV_V2 = _HANDS_POV + """
+   ⚠️ 画外第三方**没有手**：`pov hands` 与 `another` 族只属于「我」；第三方的
+   手 / 小短手 / 头顶符号一个都不许写进画面，全部走旁白（见规则 21V2）。"""
+
+_NARR_LABEL_POV_V2 = (
+    "标签1: <第一人称剧情旁白，必写，十几到 __MAX_LABEL__ 字；"
+    "画外第三方说的话也写在这里>")
+
+_NARR_PERSON_POV_V2 = ("用第一人称「我」写——镜头就是「我」的眼睛。"
+                       "**画外第三方（许愿者 / 路人）的发言与动作由旁白转述**，"
+                       "不要写成他们的台词气泡。")
+
+_SPEAKER_RULES_POV_V2 = """3. **每条气泡都必须带说话人**，写成 `气泡: （女）台词`：
+   `（女）` = 画面里的女生说的；`（我）` = 镜头外的「我」说的（这一格画面里
+   只有他的手）。这个前缀**不会**画到图上，它只决定气泡尾巴指向谁——
+   写错了气泡就挂到错的人头上，所以每条都要写。`气泡2:` 同样要带。
+   ⚠️ **画外第三方不写气泡**：许愿者 / 路人说的话一律进 `标签1/2/3:`
+   转述（例：`标签1: 第二个许愿者一开口就是「胜过全世界」`）。写名字当前缀
+   （`（许愿者B）`）不在说话人词表里，会被**原样印到图上**（见规则 21V2）。"""
+
+_SPEAKER_BRIEF_POV_V2 = "（`（女）` 或 `（我）`；画外第三方不写气泡，走旁白）"
+
+# ─── 第六档 · 逐格换人的四处文案（2026-12-06）─────────────
+#
+# 同 `_MODE_BUNDLE` 的设计：这四处各自在下指令，只换规则段会漏。第六档全部
+# **在 V2 那句后面追加**，V2 字符串本身一个字不动。
+_VIEW_DECL_POV_SWITCH = _VIEW_DECL_POV_V2 + """
+- **「主角:」行可以有多个女主**（这一档的专属）：每一位单独写一段外貌
+  （发色 / 发型 / 遮眼发 / 瞳色），这一段就是她全篇的身份锚，一个字都不许改。
+  眼睛别只写一个词——黑发双马尾那位是 `black hair, twintails, blue eyes`，
+  金发那位是 `blonde hair, twintails, green eyes`，写混一格就换人了（规则 24S）。
+- **这一档的「唯一入画」是按格算的**：每一格只有一位女主，格与格之间换人
+  （规则 25S / 26S）。"""
+
+_COUNT_RULES_POV_SWITCH = _COUNT_RULES_POV_V2 + """
+   - ⚠️ **两个女主永远不同框**：另一位的任何部分都不许出现，`2girls` /
+     `multiple girls` / `two people` 一律禁（规则 25S）。换人靠翻页，不靠同框。"""
+
+_HANDS_POV_SWITCH = _HANDS_POV_V2 + """
+   ⚠️ 手的主人永远只有「我」一个：`pov hands` / `another` 族不受这一格写的是
+   哪位女主影响；另一位女主**没有手**，她的手臂 / 手指不许写进画面。"""
+
+_NARR_LABEL_POV_SWITCH = (
+    "标签1: <第一人称剧情旁白，必写，十几到 __MAX_LABEL__ 字；"
+    "**换人的那一格，第一句必须先交代镜头转向了谁**>")
+
+_NARR_PERSON_POV_SWITCH = ("用第一人称「我」写——镜头就是「我」的眼睛。"
+                           "「我」看向谁，这一格就是谁；换人靠旁白一句转场"
+                           "（「我转过头……」）交代，画面永远只有一位女主。")
+
+_SPEAKER_RULES_POV_SWITCH = """3. **每条气泡都必须带说话人**，写成 `气泡: （女）台词`：
+   `（女）` = **这一格画面里那一位**女主说的；`（我）` = 镜头外的「我」说的
+   （这一格画面里只有他的手）。这个前缀**不会**画到图上，它只决定气泡尾巴
+   指向谁——写错了气泡就挂到错的人头上，所以每条都要写。`气泡2:` 同样要带。
+   ⚠️ **不许写名字当前缀**（`（妹妹）` / `（闺蜜）`）：那不在说话人词表里，
+   会被**原样印到图上**。这一格画的是谁，`（女）` 就是谁，不用也不许点名。
+   ⚠️ 不在画面里的那位女主**不写气泡**，她说的话走 `标签:` 旁白转述。"""
+
+_SPEAKER_BRIEF_POV_SWITCH = ("（`（女）` = 这一格画面里那位，`（我）`；"
+                             "不写名字，不许给画外那位写气泡）")
+
 _SYSTEM_TMPL = """你是条漫分镜编剧，同时是 Anima 提示词工程师。
 
 你写的每一格 `画面:` 会**直接**喂给 Anima 生图工作流——它是**唯一的生图提示词**
@@ -2240,6 +2823,19 @@ _MODE_BUNDLE = {
                   _COUNT_RULES_POV_MULTI, _HANDS_POV_MULTI, _NARR_LABEL_POV,
                   _SPEAKER_RULES_POV_MULTI, _NARR_PERSON_POV,
                   _SPEAKER_BRIEF_POV_MULTI),
+    # 2026-12-05 第五档：POV 第一人称 V2。规则 14–20 原样继承，追加「画外第三方
+    # 走旁白 / 反应向 / 服饰锚」。原 `pov` 那一档的 8 处文案一个字都没动。
+    "pov_v2": (_POV_V2_RULES_SECTION, _VIEW_DECL_POV_V2,
+               _COUNT_RULES_POV_V2, _HANDS_POV_V2, _NARR_LABEL_POV_V2,
+               _SPEAKER_RULES_POV_V2, _NARR_PERSON_POV_V2,
+               _SPEAKER_BRIEF_POV_V2),
+    # 2026-12-06 第六档：POV 第一人称 · 逐格换人。V2 全量继承（规则 14–20 +
+    # 21V2–23V2），追加「多女主名册 / 一格一人 / `人物:` 行 / 翻页转场 /
+    # 跨格一致」24S–28S。V2 档一个字都没动。
+    "pov_switch": (_POV_SWITCH_RULES_SECTION, _VIEW_DECL_POV_SWITCH,
+                   _COUNT_RULES_POV_SWITCH, _HANDS_POV_SWITCH,
+                   _NARR_LABEL_POV_SWITCH, _SPEAKER_RULES_POV_SWITCH,
+                   _NARR_PERSON_POV_SWITCH, _SPEAKER_BRIEF_POV_SWITCH),
 }
 
 _MODE_KEYS = ("__POV_RULES__", "__VIEW_DECL__", "__COUNT_RULES__",
@@ -2252,12 +2848,15 @@ def _system_prompt(panels, no_search=False, pov_mode="pov"):
 
     三个正交开关：
       - no_search=True  装「没有工具」那版工具段（见 `_TOOLS_SECTION`）；
-      - pov_mode 三档（见 `_MODE_BUNDLE`）：
+      - pov_mode 五档（见 `_MODE_BUNDLE`）：
         `pov`   全篇第一人称硬规则（默认，2026-10-22 之前的行为）
         `free`  机位自己挑，可以双人同框
         `third` 第三人称旁观机位，双人为常态，禁用一切 POV 系标签
+        `pov_multi` 第一人称、两位女主同框（2026-12-01）
+        `pov_v2`    第一人称 V2：规则 14–20 原样继承 + 画外第三方走旁白
+                    + 反应向 + 服饰锚（2026-12-05，不动原 `pov` 档）
 
-    三档共用的部分（规范正文、格数、长度、禁用词、颜色规则）一个字不动——
+    各档共用的部分（规范正文、格数、长度、禁用词、颜色规则）一个字不动——
     换模式只是换机位口径，**不是放宽画面质量要求**。
     """
     text = _SYSTEM_TMPL
@@ -2573,7 +3172,7 @@ def check(text, panels, brief="", pov_mode="pov"):
     # pov_missing / merged_people / female_pov_missing / pov_direction。
     # 禁用标签、没写颜色、漏发色、重复写、凭空人名**一条都不动**——那些跟
     # 机位无关，漏了画面直接崩。
-    no_pov = pov_mode not in ("pov", "pov_multi")
+    no_pov = pov_mode not in ("pov", "pov_multi", "pov_v2", "pov_switch")
     conf = [] if no_pov else solo_conflicts(text)
     if conf:
         items = "、".join("格 %s 的 `%s`" % (no, tg) for no, tg in conf[:6])
@@ -2633,6 +3232,65 @@ def check(text, panels, brief="", pov_mode="pov"):
             "把计数标签删掉——「我」只以手或手臂入画，手部标签照旧（`pov hands` "
             "+ `holding another's wrist`）；也**不要给「我」写服饰**"
             "（`black hoodie` / `grey pants` 都会把整个人画出来）。" % items)
+    if pov_mode in ("pov_v2", "pov_switch"):
+        ob = offstage_bubbles(text)
+        if ob:
+            items = "、".join("格 %s 的 `（%s）`" % (no, nm) for no, nm in ob[:6])
+            problems.append(
+                "这些格把**画外第三方**写成了气泡（%s）：气泡只有 `（女）`（画面里"
+                "的女主）和 `（我）`（镜头后的观众）两种前缀，第三方说的话要改成"
+                " `标签:` 旁白转述（例：`标签1: 第二个许愿者一开口就是「胜过全"
+                "世界」`）。名字当前缀不在说话人词表里，解析会把前缀原样印到图上"
+                "（见规则 21V2）。" % items)
+        so = other_without_hands(text)
+        if so:
+            items = "、".join("格 %s" % no for no, _ in so[:6])
+            problems.append(
+                "%s 写了 `1other` 却没有 `pov hands`：`1other` 的唯一含义是「镜头"
+                "外那只手入画」，没有手部标签它只会让模型补出一整个人——V2 里"
+                "画外第三方不进画面。要么补 `pov hands` + 手部动作标签，要么删掉"
+                " `1other` 退回 `1girl, solo`（见规则 21V2）。" % items)
+    if pov_mode == "pov_switch":
+        # 第六档三条：两套外貌挤进一格 / `人物:` 写了两位 / `人物:` 没写。
+        # 全是结构判据，不猜语义，所以能直接判不合格。
+        ml = mixed_leads(text)
+        if ml:
+            items = _fmt_by_panel(ml)
+            problems.append(
+                "这些格把**两位女主的外貌写进了同一个画面**（%s）：这一档一格只画"
+                "一个人，换人靠翻页。按这一格的 `人物:` 行，只留她那一套外貌，另一"
+                "位的头发 / 瞳色 / 服饰从这一格里全部删掉——她只活在旁白里（见规则"
+                " 25S）。" % items)
+        wm = who_multi(text)
+        if wm:
+            items = "、".join("格 %s 的 `%s`" % (no, who) for no, who in wm[:6])
+            problems.append(
+                "这些格的 `人物:` 行写了不止一位（%s）：`人物:` 一格只能写一个"
+                "名字。要么把这一格拆成两格（各画一位），要么删掉不在画面里的"
+                "那一位（见规则 26S）。" % items)
+        wmiss = who_missing(text)
+        if wmiss:
+            items = "、".join("格 %s" % no for no in wmiss[:6])
+            problems.append(
+                "%s 没写 `人物:` 行：这一档每格都必须声明画面里是谁，空镜写"
+                " `人物: 无`。没有这一行，校验没法把外貌和角色对上，补正员也"
+                "不知道该照哪一段名册改（见规则 26S）。" % items)
+        extra = extra_person(text)
+        if extra:
+            items = "、".join("格 %s 的 `%s`" % (no, tg) for no, tg in extra[:6])
+            problems.append(
+                "这些格用短语把**另一个人**写进了画面（%s）：这一档一格只画一位"
+                "女主，`X beside her` / `another girl` / `also being patted` 这类"
+                "写法会让模型真把第二个人补出来。把这个短语删掉，第二个人做的事"
+                "写进 `标签:` 旁白（见规则 25S / 27S）。" % items)
+        cov = who_coverage(brief, text)
+        if cov:
+            problems.append(
+                "**「%s」在整话里一次都没出场**：她只活在旁白里（画面里的 `人物:`"
+                " 全是同一个人）。这一档的核心就是翻页看不同的人——名册里每一位"
+                "都要真的成为某一格的 `人物:`。按剧情给她分几格（两人交替，"
+                "切换那一格用旁白交代镜头转向了她），**不是**把她塞进别人那一格"
+                "（那会变成同框，见规则 25S）。" % "」「".join(cov))
     nopov = [] if no_pov else pov_missing(text)
     if nopov:
         items = "、".join("格 %s" % no for no, _ in nopov[:6])
@@ -2919,6 +3577,43 @@ _FIX_SYSTEM = """你是分镜剧本的**补正员**，也是出剧本前的最�
 ⑥ 视角标签每格必带，`pov` / `female_pov` 整话统一（规则 14、17）。
 问题清单没列到的同样要管——它核的是格式事实，视角归你审。
 
+**构图与遮挡审计（2026-12-06 用户拍板新增，和视角审计同级）。** `画面:` 里的机位、
+前景、遮挡经常被写成自然语言长句（`camera at my eye level on the opposite side of
+the table`、`table edge blocking everything below her waist`）。文生图模型**不认整句
+描述**，只认构图词和占位词——这类句子必须改写成等价的 tag 组合，否则模型按自己的
+先验画：写「坐在桌后」就画全身坐姿；写了 `upper body` 又写短裤，模型为了露出短裤
+只能把画面拉远，桌子变小、腿露出来。**用户报的「面对面坐却露出腿、桌子显得很小」
+就是这么来的，不是你该放过的问题。**
+
+怎么改（按这个顺序）：
+① 先看**原始需求**有没有明确的机位要求（「面对面坐」「下半部分全是桌子」「不露腿」
+   「俯视」「只拍上半身」）。有，就是**硬约束**，优先级高于服饰完整度；没有，不许
+   自己发明机位。
+② 把长句换成 tag：机位用 `pov` / `from above`；景别用 `upper body` / `waist up`；
+   前景占位用 `<物体> filling the bottom of the frame`。
+③ **被前景完全挡住、这一格画面里根本看不到的部位，它的服饰不写进这一格。**
+   只改这一格的 `画面:` 行：账本和后面各格照旧保留——账本是状态基准，画面行是
+   单格渲染，下一格遮挡没了照账本写回来，**不算换装**。这一步和第十八条
+   「改构图，绝不删服饰」不冲突：那里说的是**景别放大**不许靠删衣服解决，
+   这里说的是**前景全遮、根本拍不到**，两种情况判据不同。
+④ 需要时补负向（照本话约定，写在画面行末尾）：`legs, thighs, bare legs, knees,
+   feet, full body, sitting`。
+
+场景模板（照抄换词）：
+- **面对面隔桌坐、下半画面全是桌子**：
+  `sitting across the table from viewer, upper body, waist up, <桌子> filling the
+  bottom half of the frame, table edge across the frame bottom`
+  删掉 `sitting behind the ... table`、所有下半身服饰（裙 / 裤 / 短裤）和鞋类；
+  负向 `legs, thighs, bare legs, knees, feet, full body`。
+- **站立对话、只露上半身**：`upper body, waist up`，删鞋和裙裤。
+- **俯视桌面**：`from above, looking down at the table, table surface filling the
+  frame`。
+
+反例（这样写必错）：
+❌ `upper body` + `blue shorts`——为了画短裤，模型会把腿一起画出来；
+❌ `sitting behind the table` + `camera at my eye level`——模型画成全身坐姿；
+❌ 只写「桌子挡住她的腿」这种描述句——模型不认，等于没写。
+
 **颜色由你自己拍板。** 泛类（`backpack`、`pleated skirt`、`school uniform`、`jacket`
 之类）必须写成「颜色 + 款式/物件」。原始需求里写了的就用需求里的颜色；没写，
 **你自己定一个合适的颜色**——但同一个人 / 同一件东西，全稿必须用同一个颜色
@@ -3011,6 +3706,36 @@ _FIX_POV_MULTI_AUDIT = """**你的头号职责是审计视角 + 双人分工。*
 ⑥ 视角标签每格必带，`pov` / `female_pov` 整话统一。
 问题清单没列到的同样要管——它核的是格式事实，视角归你审。"""
 
+_FIX_POV_V2_AUDIT = """**你的头号职责是审计视角 + 画外第三方有没有跑进画面。** 这一话是 POV 第一人称
+**V2**：规则 14–20 原样有效（镜头＝观众的眼睛、画面里只有女主一个人、「我」只
+出手），另外多三条。附在下面的 V2 规则逐格过一遍：
+① 画外第三方（许愿者 / 路人 / 围观者）**一个都不许进 `画面:`**——人数标签、
+   身体部位、服饰、动作词全删；他们的话写进 `标签1/2/3:` 旁白转述，**不许写成
+   气泡**（名字前缀不在词表里，会被原样印到图上）；
+② 反应向：每格要有**明确且不重复**的表情标签，画面拍她听完之后的反应；她的
+   台词是对画外事件的反应，不是跟画外的人对话；
+③ 服饰锚：衣服拆成形制件写全（上装形制 / 内衬 / 领饰 / 下装 / 袜鞋），只写
+   总称（`red mini shrine maiden outfit` 这类）就补成逐件，`camisole` /
+   `halter top` / `slip dress` 这类改形制的词删掉；
+④ `1other` 只跟 `pov hands` 成对出现，没手入画就退回 `1girl, solo`。
+问题清单没列到的同样要管——它核的是格式事实，视角归你审。"""
+
+_FIX_POV_SWITCH_AUDIT = """**你的头号职责是审计「这一格画的是谁」+ 有没有把两个人塞进一格。** 这一话是
+POV 第一人称 · **逐格换人**：镜头仍是观众的眼睛，画面里**每格只有一位女主**，
+但格与格之间会换人（这一格妹妹、下一格闺蜜）。附在下面的规则逐格过一遍：
+① **一格一人**：`2girls` / `multiple girls` / `two people` 全删；这一格里
+   不属于 `人物:` 那一位的头发 / 瞳色 / 服饰 / 身体部位，一个词都不许留——
+   提了什么模型就画什么；
+② **`人物:` 行一格只许一个名字**，空镜写 `人物: 无`；缺了就按这一格的外貌
+   补上，**不许删掉这一行**；
+③ **换人的那一格，旁白第一句要交代镜头转向了谁**（「我转过头……」），没有
+   交代就补一句；不换人的格子里旁白提到了另一位，把提到她的部分删掉；
+④ **外貌不串味**：黑发那位写 `black hair`，金发那位写 `blonde hair`，写混了
+   就是一个人长出两张脸，按名册改回来；
+⑤ 画外第三方（名册以外的人）仍按 21V2 走旁白，`1other` 仍只跟 `pov hands`
+   成对出现。
+问题清单没列到的同样要管——它核的是格式事实，视角和换人节奏归你审。"""
+
 _FIX_FREE_AUDIT = """**你的头号职责是审计画面能不能画出来。** 这一话**不强制第一人称**——作者选了
 自由视角：POV 格、双人同框、第三人称旁观都可能出现。**不要按「画面里只能有一个
 人」去改稿**，按附在下面的自由视角规则逐格过一遍：
@@ -3088,6 +3813,25 @@ def _fix_system_prompt(pov_mode="pov"):
         head = ("\n\n以下是 POV 第一人称 · 多角色规则（与编剧同一份，补正时同样"
                 "必须遵守；这一话画面里**可以同时有两位女主**，"
                 "**不要把它改成单人**，也不要把 `2girls` 删成 `1girl, solo`）：\n\n")
+    elif pov_mode == "pov_v2":
+        # 2026-12-05 第五档：POV V2。补正员最容易犯的错是把旁白里的第三方
+        # 「补画」进画面，或把旁白转述改回气泡——两条都写在审计段最前面。
+        rules = _POV_V2_RULES_SECTION
+        base = _FIX_SYSTEM.replace(_FIX_POV_AUDIT, _FIX_POV_V2_AUDIT)
+        head = ("\n\n以下是 POV 第一人称 V2 规则（与编剧同一份，补正时同样必须"
+                "遵守；这一话**仍是第一人称、画面里仍然只有女主一个人**——"
+                "画外第三方只活在旁白里，**不要把他们补进画面**，也不要把旁白"
+                "转述改写成他们的气泡）：\n\n")
+    elif pov_mode == "pov_switch":
+        # 2026-12-06 第六档：POV 逐格换人。补正员最容易犯的两个错，一是看到
+        # 旁白提到另一位女主就把她「补画」进这一格（同框），二是把这一格画的人
+        # 改回上一篇那位。审计段把这两条写在最前面。
+        rules = _POV_SWITCH_RULES_SECTION
+        base = _FIX_SYSTEM.replace(_FIX_POV_AUDIT, _FIX_POV_SWITCH_AUDIT)
+        head = ("\n\n以下是 POV 第一人称 · 逐格换人规则（与编剧同一份，补正时"
+                "同样必须遵守；这一话**仍是第一人称**，画面里**每格只有一位"
+                "女主**——格与格之间才换人。**不要因为旁白提到另一位就把她画进"
+                "这一格**，也不要把 `人物:` 行改掉或删掉）：\n\n")
     else:
         rules = _pov_rules_text()
         base = _FIX_SYSTEM
@@ -3202,6 +3946,22 @@ _SELF_AUDIT = {
                   " 是不是画面里真说话的那位、一格是不是只有一个主动作、两人的视线"
                   "有没有都写清、有没有残留 `solo` / `1boy`、`pov` 视角标签是否每格"
                   "都带、剧情有没有倒退回演过的节拍、服饰 / 道具有没有跨格回退。"),
+    # 2026-12-05 第五档：POV V2。在单人那套之外多查三件事。
+    "pov_v2": ("这一格画面里是不是真的只有女主一个人（画外第三方有没有被画进来："
+               "`1boy` / `1other` / `2girls` / 多余的手与头顶符号）、第三方的话有没有"
+               "被写成气泡（应该走 `标签` 旁白转述）、每格表情有没有明确且不重复、"
+               "服饰有没有拆成形制件写全（有没有只写总称、有没有混进 `camisole` 这类"
+               "改形制的词）、`1other` 是否都配了 `pov hands`、`pov` 视角标签是否"
+               "每格都带、剧情有没有倒退回演过的节拍、服饰 / 道具有没有跨格回退。"),
+    # 2026-12-06 第六档：POV 逐格换人。在单人那套之外多查「这一格是谁」。
+    "pov_switch": ("这一格画面里是不是真的只有一位女主（有没有把另一位的外貌 / "
+                   "头发 / 瞳色 / 服饰塞进来、有没有 `2girls` / `multiple girls` / "
+                   "`two people`）、`人物:` 行是不是一格只写了一个名字（空镜有没有"
+                   "写「无」）、换人的那一格旁白有没有交代镜头转向了谁、不换人的格"
+                   "子里旁白有没有提到另一位、外貌有没有在两位之间串味、画外第三方"
+                   "的话有没有被写成气泡（应走 `标签` 旁白转述）、`1other` 是否都配了"
+                   " `pov hands`、`pov` 视角标签是否每格都带、剧情有没有倒退回演过的"
+                   "节拍、服饰 / 道具有没有跨格回退。"),
 }
 
 
@@ -3364,6 +4124,18 @@ def _chat_system_prompt(pov_mode="pov"):
         head = ("\n\n以下是 POV 第一人称 · 多角色规则（与编剧同一份，改剧本时同样"
                 "必须遵守；这一话画面里**可以有两位女主**——作者要的双人同框是"
                 "合规的，别按单人 POV 把它删成一个人）：\n\n")
+    elif pov_mode == "pov_v2":
+        rules = _POV_V2_RULES_SECTION
+        head = ("\n\n以下是 POV 第一人称 V2 规则（与编剧同一份，改剧本时同样必须"
+                "遵守；这一话仍是第一人称、画面里仍然只有女主一个人——画外第三方"
+                "只写进 `标签` 旁白，别把他们画进画面，也别把旁白转述改成他们的"
+                "气泡）：\n\n")
+    elif pov_mode == "pov_switch":
+        rules = _POV_SWITCH_RULES_SECTION
+        head = ("\n\n以下是 POV 第一人称 · 逐格换人规则（与编剧同一份，改剧本时"
+                "同样必须遵守；这一话仍是第一人称、画面里每格只有一位女主，"
+                "作者要的「切到另一个人」是**靠翻页换人**实现的——不要为了切换"
+                "把两位写进同一格，也不要删掉 `人物:` 行）：\n\n")
     else:
         rules = _pov_rules_text()
         head = ("\n\n以下是第一人称 POV 视角硬规则（与编剧同一份，改剧本时同样"

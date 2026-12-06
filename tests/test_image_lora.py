@@ -353,47 +353,46 @@ class ToolDescriptionTest(unittest.TestCase):
         latent 不动、参考图只走 LLLite，出图是重画的、尺寸也仍是本档画布。
         当年「三档 150 秒太贵所以不给」的理由作废了（那是 3060 笔记本上的数，
         5070 上实测 ~50 秒，用户明确要求上）。
+        2026-12-05 三度收紧：白名单只剩 qwen 两个 + 极光（3 条）；上面两张表
+        作为「封存名单」保留，骨架文件没删，要开回来直接把名字加回白名单。
         """
         from app.tools.normal.generate_image import (
             _I2I_ANIMA_SKILLS, _I2I_LLLITE_SKILLS, _I2I_SKILLS)
         self.assertEqual(len(_I2I_ANIMA_SKILLS), 12)
         self.assertEqual(len(_I2I_LLLITE_SKILLS), 6)
-        # 2026-10-16：+1 = `qwen30`（qwen 的 30 步副本，骨架与 qwen_image_v1 同款）
-        self.assertEqual(len(_I2I_SKILLS), 23)
+        self.assertEqual(len(_I2I_SKILLS), 3)
+        self.assertEqual(
+            _I2I_SKILLS,
+            ("qwen_image_v1", "qwen-restore", "krea2-jiguang"))
         for s in ("anima_clear", "anima_curvy", "hd_fast_clear", "hd_2_curvy",
-                  "qwen_image_v1", "qwen-hd", "qwen-charsheet", "qwen-restore",
-                  "qwen30",
+                  "qwen-hd", "qwen-charsheet", "qwen30",
                   "silver", "silver-hd", "hd_3_clear", "hd_3_curvy"):
-            self.assertIn(s, _I2I_SKILLS)
+            self.assertNotIn(s, _I2I_SKILLS)
         for s in ("krea2", "image_gen_v1", "nffa", "miao", "cunny", "jank"):
             self.assertNotIn(s, _I2I_SKILLS)
 
     def test_description_matches_the_reference_policy(self):
-        """口径 2026-10-11 再翻转：**明说「图生图 / 照着画」才传 `source_image`**。
+        """口径 2026-12-05 三度收紧：只剩 qwen 两个 + 极光能垫图。
 
-        2026-10-10 那版是「引用图 + 要画就垫」，起因是 233 群实录被它坑了：
-        「anima 写实，要全身照」+ 引用图 → 模型垫了图 → `anima-real` 没有骨架 →
-        弹「不支持图生图」。所以翻回来：**引用 / 附图 + 只是提需求 = 照这张改词
-        重画（不垫）**，只有明说「图生图」才垫。这里钉的是**新口径**。
+        2026-10-11 那版是「明说图生图才垫」（渠道还是全量）；当天再收紧成
+        「默认一律不垫、只认明确改图词」；12-05 群友实测 Anima 系 / silver 系
+        / rs29 垫图「脸和配色被 LoRA 重画」，用户拍板只留 qwen 两个 + 极光，
+        NAI 一起关。这里钉现在这版文案。
         """
         from app.tools.normal.generate_image import tool
         desc = tool["description"]
         self.assertIn("不传 skill 就是 silver", desc)
-        self.assertIn("引用图片：明说「图生图」才垫", desc)
-        # 2026-10-17 用户拍板「图生图就走 qwen 这一条路」：垫图不再泛指
-        # 「渠道不用改」——原渠道 / 点名渠道都没有时配 qwen_image_v1。
-        self.assertIn("两样都没有就配", desc)
-        self.assertIn("`skill=qwen_image_v1`", desc)
-        self.assertIn("不传 `source_image`", desc)     # 「看图点评 / 反推」那条退路
-        self.assertIn("没有图生图骨架", desc)          # 没骨架的渠道别硬垫
-        self.assertIn("只改一处", desc)                # qwen 那条编辑路还在
-        self.assertIn("照这张改词重画", desc)          # 新口径那条：引用 + 提需求
+        # 只剩 qwen 两个 + 极光能接参考图
+        self.assertIn("唯二", desc)
+        self.assertIn("qwen-restore", desc)
+        self.assertIn("krea2-jiguang", desc)
+        self.assertIn("NAI 不接图生图", desc)
+        self.assertIn("只写改动那句", desc)          # qwen 编辑路还在
         self.assertNotIn("图生图已停用", desc)
-        # 旧口径不许回来（引用图就垫）
+        # 旧口径不许回来（引用图就垫 / 两条路并列）
         self.assertNotIn("要画就垫，锁住构图", desc)
         self.assertNotIn("要画就填", desc)
-        # 不能有「不传 skill、只传 source_image 就自动切渠道」这种指路话
-        self.assertNotIn("只传 source_image", desc)
+        self.assertNotIn("qwen 系两条", desc)
 
     def test_source_image_param_states_when_to_use_it(self):
         """参数描述口径要和上面那段一致：垫的是哪张、什么时候才传、强度归谁定。
@@ -403,47 +402,36 @@ class ToolDescriptionTest(unittest.TestCase):
         """
         from app.tools.normal.generate_image import tool
         desc = tool["parameters"]["properties"]["source_image"]["description"]
-        self.assertIn("他自己刚发的", desc)         # 没引用时垫本轮他自己发的图
-        self.assertIn("明说「图生图」才填", desc)    # 2026-10-11 口径再翻转
-        self.assertIn("照这张改词重画", desc)        # 引用 + 提需求 = 改词重画
-        self.assertIn("重绘强度是定死的", desc)      # denoise 不由模型调
+        self.assertIn("他自己这一条刚发的图", desc)   # 没引用时垫本轮他自己发的图
+        self.assertIn("只有原话明确要在原图上改才填 1", desc)
+        self.assertIn("重绘强度是定死的", desc)        # denoise 不由模型调
+        self.assertIn("能垫图的只有三个", desc)
+        self.assertIn("krea2-jiguang", desc)
         self.assertNotIn("已停用", desc)
-        self.assertNotIn("要画就填", desc)          # 旧口径不许回来
+        self.assertNotIn("要画就填", desc)            # 旧口径不许回来
 
-    def test_description_teaches_both_i2i_paths(self):
-        """描述里**两条路**都得写清：引用图锁构图（silver 系）/ 只改一处（qwen 系）。
+    def test_description_teaches_only_the_remaining_i2i_channels(self):
+        """描述里要写清**只剩哪几个渠道**能垫，别再提「两条路」并列。
 
-        模型只看得到这段文字（工作流差别它看不见），所以「哪条路干什么」必须由
-        描述说清。旧版这里钉的是「图生图只有 qwen 一条路」——2026-10-06 用户拍板
-        撤掉动漫档的**垫图重绘**用法（「Anima 的图生图没有 Qwen 好用……图生图只需要
-        一个 Qwen 的途径即可」）；2026-10-10 又补上**锁构图**那条
-        （`_I2I_LLLITE_SKILLS` 那 6 档），所以现在是两条，**别再写回「只有 qwen」**。
-        撤的是用法文案，不是后端骨架：`_I2I_SKILLS` 那 12 档一个没删
-        （钉在上面的 `test_i2i_is_on_for_the_right_tiers_only`）。
+        2026-10-10 那版是「引用图锁构图（silver 系）/ 只改一处（qwen 系）」两条路；
+        12-05 锁构图那 6 档一起封存，所以现在只讲 qwen 和极光，且要交代
+        「其余渠道垫图已关」——模型只看得到这段文字，写漏了它就会照旧填 silver。
 
-        qwen 一张 1~2 分钟，所以「点名才走、不是改图的默认做法」的价格标签必须在。
+        qwen 一张 1~2 分钟，所以「点名才走、不是改图的默认做法」的价格标签仍在
+        `qwen_image_v1` 那条上。
         """
         from app.tools.normal.generate_image import tool
         desc = tool["description"]
-        self.assertIn("引用图片：明说「图生图」才垫", desc)
-        self.assertIn("qwen 系两条", desc)
-        self.assertIn("照这张改词重画", desc)        # 新口径那条（引用 + 提需求）
-        for key in ("一句改动指令", "不要把整张图重新描述",
-                    "垫图重绘已经从用法里撤掉"):
-            self.assertIn(key, desc, "描述里缺了「%s」" % key)
-        # qwen 那道必须带「慢」的价格标签，不能写得像默认选项
-        self.assertIn("1~2 分钟", desc)
-        self.assertIn("不是改图的默认做法", desc)
-        # 机器人自己画的图（带渠道 + seed 那行）被引用 → 沿用原渠道重新生成
-        self.assertIn("编号 / 渠道 / 种子", desc)
+        self.assertIn("唯二", desc)
+        self.assertIn("唯一能接参考图", desc)
+        self.assertIn("qwen-restore", desc)
+        self.assertIn("krea2-jiguang", desc)
         # 两种模式的 prompt 写法不同，这条也得写在参数上（模型最常看的地方）
         prop = tool["parameters"]["properties"]["source_image"]["description"]
         self.assertIn("qwen_image_v1", prop)
-        # 动漫 12 档一个字都没删（撤的是用法，不是能力）
-        self.assertIn("anima_*", prop)
+        # 已封存的渠道要明确「垫图全关」，别只说「没骨架」
+        self.assertIn("silver / silver-hd / hd_3_*", prop)
         # skill 参数不能再写「改图就选 qwen / 本机最强」这种无门槛诱导语。
-        # 2026-10-04 起它改成只把渠道清单指到 Available Skills（「分不清就照
-        # 那一行摘要选」），诱导语自然消失。
         skill = tool["parameters"]["properties"]["skill"]["description"]
         self.assertNotIn("最强", skill)
         self.assertNotIn("改图就选", skill)

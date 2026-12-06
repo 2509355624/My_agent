@@ -147,7 +147,7 @@ class ResolveTest(unittest.TestCase):
         with p1, p2, p3:
             with self.assertRaises(RuntimeError) as cm:
                 comfy_src.resolve("1")
-        self.assertIn("把图发出来", str(cm.exception))
+        self.assertIn("引用那张图", str(cm.exception))
 
     def test_qq_ignores_images_from_earlier_turns(self):
         """核心契约：**几轮之前**发过的图不算数，绝不退回「本会话最近那张」。
@@ -396,24 +396,29 @@ class I2IWorkflowShapeTest(unittest.TestCase):
         （VAEEncode + d0.6）——rs29 套 Canny+LLLite 实测锁不住姿势（2.9B 上 LLLite
         不生效），所以锁构图组仍是 6 个；白名单 = 12 + 6 + qwen 两个 + 极光 + 这 4 个
         = 25 条。
+        2026-12-05 三度收紧：群友实测 anima/silver/hd_3/rs29 垫图「脸和配色被自家
+        LoRA 整体重画」，用户拍板只留 qwen 两个 + 极光；NAI 一起关。
+        两张封存表（12 + 6）仍保留在模块里，骨架文件没删，所以这里只断言白名单
+        收缩、不再断言「白名单 = 两张表 + 那 4 条」。
         """
         self.assertEqual(len(gi._I2I_ANIMA_SKILLS), 12)
         self.assertEqual(len(gi._I2I_LLLITE_SKILLS), 6)
+        # 封存表还在（要开回来直接加回白名单）
+        for sealed in gi._I2I_ANIMA_SKILLS + gi._I2I_LLLITE_SKILLS:
+            self.assertNotIn(sealed, gi._I2I_SKILLS)
         self.assertEqual(
             gi._I2I_SKILLS,
-            gi._I2I_ANIMA_SKILLS + gi._I2I_LLLITE_SKILLS
-            + ("qwen_image_v1", "qwen-restore",
-               "krea2-jiguang", "anima-real", "anima-line", "anima-2s", "rs29"))
-        self.assertEqual(len(gi._I2I_SKILLS), 25)
+            ("qwen_image_v1", "qwen-restore", "krea2-jiguang"))
+        self.assertEqual(len(gi._I2I_SKILLS), 3)
         # 两组机制不许重叠：同一份骨架不可能既删 EmptyLatentImage 又留着它
         self.assertEqual(
             set(gi._I2I_ANIMA_SKILLS) & set(gi._I2I_LLLITE_SKILLS), set())
-        for skill in ("anima_clear", "anima_curvy", "hd_fast_clear",
-                      "hd_2_curvy", "qwen_image_v1", "krea2-jiguang",
-                      "qwen-restore"):
+        for skill in ("qwen_image_v1", "krea2-jiguang", "qwen-restore"):
             self.assertIn(skill, gi._I2I_SKILLS)
         for skill in ("krea2", "krea2-mingyin", "qwen-hd", "qwen30",
-                      "image_gen_v1", "nffa", "miao", "cunny"):
+                      "image_gen_v1", "nffa", "miao", "cunny",
+                      "anima-line", "anima-real", "anima-2s", "rs29",
+                      "silver", "silver-hd", "hd_3_clear"):
             self.assertNotIn(skill, gi._I2I_SKILLS)
 
     def test_all_twelve_have_the_i2i_shape(self):
@@ -824,15 +829,14 @@ class _I2IRunner(object):
 
 
 class I2IFlowTest(_I2IRunner, unittest.TestCase):
-    """本机 12 个**重绘**渠道的图生图：换骨架、填占位符、按本档画布缩源图。
+    """**重绘**式垫图的管道：换骨架、填占位符、按本档画布缩源图。
 
-    出图尺寸 = 「源图缩到本档画布长边」再乘二段放大倍率，**跟源图原始尺寸无关**。
-    所以「高清档垫图」出来还是高清档那个尺寸——这正是 `hd_fast_*` / `hd_2_*`
-    能被垫的理由，也是 `hd_3_*` 被排除的理由（它自己就慢）。
+    2026-12-05 三度收紧后，重绘式垫图只剩 `qwen_image_v1` / `qwen-restore` /
+    `krea2-jiguang`，所以这一类的垫图用例**统一点名 `krea2-jiguang`**——它和当年
+    那 12 个动漫档是同一形状（LoadImage → VAEEncode → 一段采样，denoise 0.6），
+    管道逻辑完全一样，只是渠道名字换了。已封存的 12 + 6 档改成断言「降级文生图」。
 
-    2026-10-06：默认渠道换成了 `silver`（NoobAI 单段、没有图生图骨架），所以这一
-    类的调用**都显式点名 `anima_clear`**——原先靠默认值落到会垫图的动漫档。
-    「默认渠道 + source_image = 报错」那条新口径钉在 `test_image_i2i_gate.py`。
+    （qwen 的垫图是**编辑**形状，单独在 `QwenEditFlowTest`。）
     """
 
     def test_default_call_is_still_text2img(self):
@@ -852,7 +856,7 @@ class I2IFlowTest(_I2IRunner, unittest.TestCase):
         """给了源图：骨架换成 LoadImage → VAEEncode → 一段采样。"""
         p1, p2, p3 = self._feed()
         with p1, p2, p3:
-            out, wf = self._run(prompt="把衣服换成红色", skill="anima_clear",
+            out, wf = self._run(prompt="把衣服换成红色", skill="krea2-jiguang",
                                 source_image="1")
         self.assertIn("任务已提交", out)
         self.assertIn("垫的是引用的那张图", out)      # 垫了哪张要回给模型，免得它说错
@@ -869,7 +873,7 @@ class I2IFlowTest(_I2IRunner, unittest.TestCase):
         """一段的 latent 来自编码后的源图，denoise 定死 0.6（不给模型调）。"""
         p1, p2, p3 = self._feed()
         with p1, p2, p3:
-            _, wf = self._run(prompt="x", skill="anima_clear", source_image="1")
+            _, wf = self._run(prompt="x", skill="krea2-jiguang", source_image="1")
         enc = self._one(wf, "VAEEncode")
         stage1 = [nid for nid, n in wf.items()
                   if n["class_type"] == "KSampler"
@@ -881,7 +885,7 @@ class I2IFlowTest(_I2IRunner, unittest.TestCase):
         """模型传了 denoise 也不认——它一调就会以为「调低 = 只微调」。"""
         p1, p2, p3 = self._feed()
         with p1, p2, p3:
-            out, wf = self._run(prompt="x", skill="anima_clear",
+            out, wf = self._run(prompt="x", skill="krea2-jiguang",
                                 source_image="1", denoise=0.2)
         self.assertIn("任务已提交", out)
         enc = self._one(wf, "VAEEncode")
@@ -906,40 +910,55 @@ class I2IFlowTest(_I2IRunner, unittest.TestCase):
         self.assertEqual(seen["max_side"], 1216)
 
     def test_source_is_scaled_to_the_channels_own_canvas(self):
-        """源图缩到**本档画布的长边**，不是 comfy_src 默认的 1216。
+        """本档画布缩源图的逻辑只对**还能垫图**的渠道生效。
 
-        缩错了高清档就名不副实：垫一张小图出来还是小图。
+        2026-12-05 三度收紧前这里钉的是「anima_clear 缩到 1024 / hd_fast 系缩到
+        1536」；那三档已封存，填 `source_image` 直接降级文生图，所以现在钉的是
+        「**不再按本档画布缩源图**」——空 latent 在、没有 VAEEncode、回执里点了名。
         """
-        for skill, expect in (("anima_clear", 1024),    # 728×1024
-                              ("hd_fast_clear", 1536),  # 1024×1536
-                              ("hd_2_gloss", 1536)):    # 1024×1536
+        for skill in ("anima_clear", "hd_fast_clear", "hd_2_gloss"):
             with self.subTest(skill=skill):
                 seen = {}
                 p1, p2, p3 = self._feed(seen=seen)
                 with p1, p2, p3:
-                    out, _ = self._run(prompt="x", skill=skill, source_image="1")
+                    out, wf = self._run(prompt="x", skill=skill, source_image="1")
                 self.assertIn("任务已提交", out)
-                self.assertEqual(seen["max_side"], expect, skill)
+                self.assertIn("不接图生图", out, skill)
+                kinds = self._kinds(wf)
+                self.assertIn("EmptyLatentImage", kinds)
+                self.assertNotIn("VAEEncode", kinds)
+                self.assertNotIn("max_side", seen, skill)
 
     def test_every_supported_tier_can_be_fed(self):
-        """常规档 / 高清快档 / 高清二档都能垫——12 个渠道一个都不许漏。"""
+        """还能垫图的**重绘**档来者不拒；已封存的 12 档一律降级、不留半个占位符。
+
+        2026-12-05 三度收紧：`anima_soft` / `hd_2_clear` 这些已经关了，不能再用
+        「能喂进去」去钉它们；管道能力改由 `krea2-jiguang` 代表。
+        """
+        p1, p2, p3 = self._feed()
+        with p1, p2, p3:
+            out, wf = self._run(prompt="x", skill="krea2-jiguang",
+                                source_image="1")
+        self.assertIn("任务已提交", out)
+        self.assertIn("VAEEncode", self._kinds(wf))
         for skill in ("anima_soft", "anima_curvy", "hd_fast_gloss",
                       "hd_2_clear", "hd_2_curvy"):
-            with self.subTest(skill=skill):
+            with self.subTest(sealed=skill):
                 p1, p2, p3 = self._feed()
                 with p1, p2, p3:
                     out, wf = self._run(prompt="x", skill=skill,
                                         source_image="1")
                 self.assertIn("任务已提交", out)
-                self.assertIn("VAEEncode", self._kinds(wf))
+                self.assertIn("不接图生图", out, skill)
+                self.assertNotIn("VAEEncode", self._kinds(wf), skill)
 
     def test_second_stage_upscale_survives(self):
-        """二段放大照抄不动——高清二档垫图出来还是 1.3× 那个尺寸。"""
+        """二段放大照抄不动——极光垫图仍走 1.5× 那段 latent 放大。"""
         p1, p2, p3 = self._feed()
         with p1, p2, p3:
-            _, wf = self._run(prompt="x", skill="hd_2_clear", source_image="1")
+            _, wf = self._run(prompt="x", skill="krea2-jiguang", source_image="1")
         up = self._one(wf, "LatentUpscaleBy")
-        self.assertEqual(wf[up]["inputs"]["scale_by"], 1.3)
+        self.assertEqual(wf[up]["inputs"]["scale_by"], 1.5)
 
     def test_a_channel_without_a_skeleton_degrades_to_t2i(self):
         """没有 i2i 骨架的渠道（`nffa`）**不再硬拒**：丢掉垫图、按文生图重画。
@@ -955,38 +974,30 @@ class I2IFlowTest(_I2IRunner, unittest.TestCase):
         """
         out, wf = self._run(prompt="x", skill="nffa", source_image="1")
         self.assertIn("任务已提交", out)
-        self.assertIn("nffa 没有图生图骨架", out)     # 说明里点名是哪个渠道
+        self.assertIn("nffa 不接图生图", out)     # 说明里点名是哪个渠道
         self.assertTrue(wf)                         # 图照出：走本档文生图骨架
         self.assertNotIn("VAEEncode", self._kinds(wf))
 
     def test_lllite_channel_submits_the_lock_composition_chain(self):
-        """`silver` + 引用图 = 锁构图：空 latent 留着、denoise 仍是 1、LLLite 挂在模型链上。
+        """`silver` 的锁构图链**已封存**：填 `source_image` 退回文生图，不挂 LLLite。
 
-        和上面那 12 个重绘档的差别一眼可见：这里**没有 VAEEncode**、也**没有
-        `__DENOISE__`**（那段占位符一旦出现，运行时就会把 0.6 灌进来变成垫图）。
-        `__SOURCE_IMAGE__` 必须已经换成上传回来的文件名——没换的话 ComfyUI
-        会去找一个叫 `__SOURCE_IMAGE__` 的图，报「Invalid image file」。
+        2026-12-05 三度收紧前这里钉的是「空 latent 留着、denoise 仍是 1、LLLite
+        挂在模型链上」；那 6 档现在一起关（群友实测垫图脸和配色被重画），
+        所以改成钉「降级」：工作流里既没有 LLLite 那串节点、也没有 LoadImage。
         """
         p1, p2, p3 = self._feed(name="i2isrc_silver.png")
         with p1, p2, p3:
             out, wf = self._run(prompt="x", skill="silver", source_image="1")
         self.assertIn("任务已提交", out)
+        self.assertIn("不接图生图", out)
         kinds = self._kinds(wf)
         self.assertIn("EmptyLatentImage", kinds)
         self.assertNotIn("VAEEncode", kinds)
+        self.assertNotIn("LoadImage", kinds)
         self.assertNotIn("__DENOISE__", json.dumps(wf))
         for kind in ("ModelPatchLoader", "Canny", "ImageInvert",
                      "AnimaLLLiteApply"):
-            self.assertIn(kind, kinds)
-        load = self._one(wf, "LoadImage")
-        self.assertEqual(wf[load]["inputs"]["image"], "i2isrc_silver.png")
-        stage1 = [nid for nid, n in wf.items()
-                  if n["class_type"] == "KSampler"
-                  and n["inputs"].get("latent_image")
-                  == [self._one(wf, "EmptyLatentImage"), 0]][0]
-        self.assertEqual(wf[stage1]["inputs"]["denoise"], 1)
-        self.assertEqual(wf[stage1]["inputs"]["model"],
-                         [self._one(wf, "AnimaLLLiteApply"), 0])
+            self.assertNotIn(kind, kinds)
 
     def test_source_failure_reports_and_submits_nothing(self):
         """取不到源图就报错，**绝不悄悄退回文生图**。
@@ -995,7 +1006,7 @@ class I2IFlowTest(_I2IRunner, unittest.TestCase):
         """
         with mock.patch.object(comfy_src, "resolve",
                                side_effect=RuntimeError("这儿没有图")):
-            out, wf = self._run(prompt="x", skill="anima_clear",
+            out, wf = self._run(prompt="x", skill="krea2-jiguang",
                                 source_image="1")
         self.assertEqual(out, "这儿没有图")
         self.assertEqual(wf, {})
@@ -1013,7 +1024,7 @@ class I2IFlowTest(_I2IRunner, unittest.TestCase):
         p1, p2, _ = self._feed()
         with p1, p2, mock.patch.object(comfy_src, "upload",
                                        side_effect=RuntimeError("传不进去")):
-            out, wf = self._run(prompt="x", skill="anima_clear",
+            out, wf = self._run(prompt="x", skill="krea2-jiguang",
                                 source_image="1")
         self.assertIn("任务已提交", out)
         self.assertEqual(wf, {})
@@ -1029,7 +1040,7 @@ class I2IFlowTest(_I2IRunner, unittest.TestCase):
         """
         p1, p2, p3 = self._feed(name="i2isrc_after_wake.png")
         with p1, p2, p3:
-            out, wf = self._run(prompt="x", skill="anima_clear",
+            out, wf = self._run(prompt="x", skill="krea2-jiguang",
                                 source_image="1", comfy_alive=False)
         # 是「排上了」而不是「传不进去」
         self.assertIn("任务已收到", out)
@@ -1164,10 +1175,11 @@ class QwenEditFlowTest(_I2IRunner, unittest.TestCase):
 
 
 class NaiI2ITest(unittest.TestCase):
-    """NAI 图生图：引用图 → base64 入队快照，复用 NAI 三层闸（不新增开关）。
+    """NAI 的垫图**已于 2026-12-05 关闭**（同一天用户选的「一起关」）。
 
-    NAI 走自己的云分支（generate_image 里的 nai 分流在 ComfyUI 那套之前），
-    所以这里的 source_image 与本机渠道的 `_I2I_SKILLS` 白名单无关。
+    这里保留的仍是 NAI 云分支（`generate_image` 里在 ComfyUI 那套之前），
+    钉的是：`source_image` 一律丢弃、不再取图、不再带 base64 快照；
+    NAI 三层闸（agent 开关 / 仅 QQ / 群）照旧生效。
     """
 
     KEY = ("group", 999001)
@@ -1218,51 +1230,48 @@ class NaiI2ITest(unittest.TestCase):
         out = gi._generate_image(**kw)
         return out, captured
 
-    def test_i2i_enqueues_snapshotted_image(self):
+    def test_source_image_is_dropped_at_the_door(self):
+        """2026-12-05 三度收紧：**NAI 不再垫图**，`source_image` 直接丢掉。
+
+        以前这里钉的是「base64 快照进队 + 尺寸/强度一起快照」；用户在同一天选了
+        「NAI 一起关」，所以现在钉的是相反的事：`nai_i2i` 恒为 None、取图那步
+        根本不会被调用、回执里要告诉模型「要改图走 qwen 或极光」。
+        """
         out, cap = self._run(prompt="make it night", skill="nai",
                              source_image="1")
-        self.assertIn("垫的是引用的那张图", out)
         self.assertIn("任务已提交", out)
+        self.assertIn("不再垫图", out)
+        self.assertIn("krea2 极光", out)
         self.assertEqual(cap["skill"], "nai")
         self.assertEqual(cap["workflow"], "make it night")
-        self.assertEqual(cap["nai_i2i"]["image"], "QUJD-B64")
-        self.assertEqual(cap["nai_i2i"]["note"], "引用的那张图")
-        # 出图尺寸必须一起快照——worker 线程只拿得到这份快照
-        self.assertEqual(cap["nai_i2i"]["width"], 1216)
-        self.assertEqual(cap["nai_i2i"]["height"], 832)
-        # NAI 也要带意图指纹，否则同一个会话里连点两次会排出两张一样的图
-        # （见 image_jobs.find_pending_duplicate）。
+        self.assertIsNone(cap["nai_i2i"])
         self.assertTrue(cap["intent"])
 
-    def test_strength_from_denoise(self):
-        _, cap = self._run(prompt="x", skill="nai", source_image="1",
-                           denoise=0.35)
-        self.assertEqual(cap["nai_i2i"]["strength"], 0.35)
-
-    def test_junk_denoise_falls_back_to_default(self):
-        _, cap = self._run(prompt="x", skill="nai", source_image="1",
-                           denoise="随便")
-        self.assertEqual(cap["nai_i2i"]["strength"], nai.NAI_I2I_STRENGTH)
-
-    def test_out_of_range_denoise_is_clamped(self):
-        _, cap = self._run(prompt="x", skill="nai", source_image="1",
-                           denoise=5)
-        self.assertEqual(cap["nai_i2i"]["strength"], 0.9)
+    def test_denoise_no_longer_means_anything(self):
+        """没有 i2i 快照了，denoise 传什么都不会进 job。"""
+        for value in (0.35, "随便", 5):
+            with self.subTest(denoise=value):
+                out, cap = self._run(prompt="x", skill="nai",
+                                     source_image="1", denoise=value)
+                self.assertIn("任务已提交", out)
+                self.assertIsNone(cap["nai_i2i"])
 
     def test_text2img_still_has_no_snapshot(self):
         out, cap = self._run(prompt="a cat", skill="nai")
         self.assertIn("任务已提交", out)
         self.assertNotIn("垫的是", out)
+        self.assertNotIn("不再垫图", out)
         self.assertIsNone(cap["nai_i2i"])
 
-    def test_without_quote_refuses_instead_of_degrading(self):
-        """没引用就报错让对方引用，绝不悄悄退回文生图。"""
+    def test_without_quote_no_longer_asks_for_one(self):
+        """以前「没引用就报错让对方引用」；现在根本不垫，所以也不会去取图。"""
         out, cap = self._run(
             prompt="x", skill="nai", source_image="1",
             resolve_result=RuntimeError("没看到引用的图片，垫不了图。"))
-        self.assertIn("引用", out)
-        self.assertNotIn("已经在画", out)
-        self.assertEqual(cap, {})
+        self.assertIn("任务已提交", out)
+        self.assertIn("不再垫图", out)
+        self.assertNotEqual(cap, {})
+        self.assertEqual(cap["workflow"], "x")
 
     def test_gate_refusal_covers_i2i_too(self):
         """NAI 闸没过，i2i 和 t2i 拒法一致——不新增开关。"""
@@ -1294,11 +1303,12 @@ class NaiI2ITest(unittest.TestCase):
         self.assertEqual(cap, {})
 
     def test_i2i_size_follows_the_source_not_the_channel(self):
-        """垫图尺寸取自源图比例——同一个横屏渠道垫竖图，快照里仍是竖的。"""
-        _, cap = self._run(prompt="x", skill="nai_wide", source_image="1",
-                           prepared=("QUJD-B64", 832, 1216))
-        self.assertEqual((cap["nai_i2i"]["width"], cap["nai_i2i"]["height"]),
-                         (832, 1216))
+        """2026-12-05 起 NAI 不再垫图：给了源图也不会有快照、尺寸当然也不跟源图。"""
+        out, cap = self._run(prompt="x", skill="nai_wide", source_image="1",
+                             prepared=("QUJD-B64", 832, 1216))
+        self.assertIn("任务已提交", out)
+        self.assertIn("不再垫图", out)
+        self.assertIsNone(cap["nai_i2i"])
 
     def test_wide_and_portrait_are_separate_intents(self):
         """同一个 prompt 走两个渠道不该被当成重复提交（指纹含 skill）。"""

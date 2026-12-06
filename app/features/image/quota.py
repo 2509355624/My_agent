@@ -186,3 +186,38 @@ def reset():
         _state["date"] = ""
         _state["used"] = {}
         _unsynced = False
+
+
+def clear_all():
+    """把今天的账整本清空，返回清掉多少张（管理页「全部重置」，2026-12-06）。
+
+    用户的场景：限额**第一次上线**那天上午已经有人在画（有人到 34 张），
+    不清零的话一上线就被拦，等于拿上线前的用量惩罚新规则。清完不影响任何
+    人的图，只把「今天已用」归零，从这一刻重新算。
+
+    **只动账本**，不动 settings（上限多少、谁免额原样）。别把它写成
+    「顺便把日期也改掉」——跨天归零是 `_sync_locked` 的事，这里改日期会让
+    账本落到一个不存在的日期上。
+    """
+    with _lock:
+        _sync_locked()
+        n = sum(int(v) for v in _state["used"].values())
+        _state["used"] = {}
+        _write_disk()
+        return n
+
+
+def clear_one(target_id):
+    """把某个人今天的计数清零，返回清掉几张（管理页行内「重置」）。
+
+    跟 `refund` 的区别：refund 是「退一张」（下限 0，给出图失败补账用），
+    这个是「整条抹掉」，不管他今天画了多少张。
+    """
+    key = str(target_id or "")
+    if not key:
+        return 0
+    with _lock:
+        _sync_locked()
+        n = int(_state["used"].pop(key, 0))
+        _write_disk()
+        return n

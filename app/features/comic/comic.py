@@ -429,9 +429,15 @@ _FIELD_RE = re.compile(
     r"^\s*(画面|场景|scene|prompt"
     r"|气泡2|台词2|bubble2|气泡|台词|bubble|dialogue"
     r"|说话人2|speaker2|说话人|speaker"
+    r"|人物\d*|出场\d*|who\d*"
     r"|标签\d*|状态\d*|label\d*|stat\d*)"
     r"\s*[:：]\s*(.*)$", re.I)
+# `人物:`（2026-12-06 第六档 pov_switch 新增）：这一格画面里是谁，写角色名
+# （`妹妹` / `闺蜜`）。**不渲染、不进 prompt**——它只给校验层用（同格两个名字
+# = 两个女主同框，该报错），以及给补正 AI 一个明确的替换目标。
+# 老剧本没有这一行，所有消费方必须按「可选字段」读（`.get("who")`）。
 _FIELD_MAP = {"画面": "scene", "场景": "scene", "scene": "scene", "prompt": "scene",
+              "人物": "who", "出场": "who", "who": "who",
               "气泡": "bubble", "台词": "bubble", "bubble": "bubble",
               "dialogue": "bubble",
               "气泡2": "bubble2", "台词2": "bubble2", "bubble2": "bubble2",
@@ -563,7 +569,7 @@ def parse_script_text(text):
         if m:
             cur = {"no": "%02d" % int(m.group(1)), "scene": "",
                    "bubble": "", "bubble2": "", "label": "",
-                   "speaker": "", "speaker2": ""}
+                   "speaker": "", "speaker2": "", "who": ""}
             panels.append(cur)
             field = None
             pending_speaker = ""

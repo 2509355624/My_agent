@@ -88,6 +88,40 @@
   /* 会话列顶部只放两个入口（批量人设 / 清除人设），一行放得下，不用换行 */
   .sessCol .sess-foot { margin-top: 0; flex-wrap: wrap; gap: 8px; }
 
+  /* ── 右栏两套内容：会话（默认）/ 生图额度（私聊页）─────────────────
+     2026-12-06 用户要求：「右边那个会话列表不应该是会话列表，而是不同用户
+     之间的一个生图额度」。会话列表按「有会话记录的人」出（那天只有 3 条），
+     而当天真画过图的有 16 人——拿它当额度面板会漏掉一大半人，所以私聊页
+     换成账本驱动的看板，其余页照旧显示会话列表。 */
+  .sessPane { display: none; flex-direction: column; gap: 10px;
+              flex: 1; min-height: 0; }
+  html[data-view="private"] #sessPaneSessions { display: none; }
+  html:not([data-view="private"]) #sessPaneQuota { display: none; }
+  html[data-view="private"] #sessPaneQuota { display: flex; }
+  html:not([data-view="private"]) #sessPaneSessions { display: flex; }
+  .sessPane .sess-list { flex: 1; overflow-y: auto; min-height: 0; }
+
+  /* 免额名单 / 额度看板共用的一张表：昵称 + QQ + 用量 + 一个按钮
+     （用户嫌原来「QQ 号 ×」的点删方式别扭，改成罗列出来） */
+  .quota-table { margin: 0 2px 8px 2px; max-height: 300px; overflow-y: auto;
+                 background: var(--bg-elev); border: 1px solid var(--border-soft);
+                 border-radius: var(--radius); }
+  .quota-row { display: flex; align-items: center; gap: 8px;
+               padding: 6px 8px; font-size: 12px;
+               border-bottom: 1px solid var(--border-soft); }
+  .quota-row:last-child { border-bottom: 0; }
+  .quota-row:hover { background: rgba(124, 92, 255, 0.08); }
+  .quota-row .qmain { flex: 1 1 auto; min-width: 0; }
+  .quota-row .qnm { overflow: hidden; text-overflow: ellipsis;
+                    white-space: nowrap; }
+  .quota-row .qq { font-size: 11px; color: var(--text-mute); }
+  .quota-row .qused { font-size: 11px; color: var(--text-dim);
+                      white-space: nowrap; }
+  .quota-row .qused.full { color: #ff8a8a; }
+  .quota-row > button { padding: 2px 8px; font-size: 11px; flex: 0 0 auto; }
+  /* 右栏的看板要撑满剩余高度（左栏那张免额名单表限高 300 就够） */
+  .sessPane .quota-table { flex: 1; min-height: 0; max-height: none; }
+
   /* ── 批量人设弹窗 ──────────────────────────────────────────────
      2026-10-04 用户反馈：面板原来渲染在中间列「会话管理」卡片里，而按钮在
      右列——中间列内容长，点完按钮面板常弹在屏幕外，找不到输入框在哪。
@@ -633,7 +667,10 @@ textarea { min-height: 180px; }
           <span class="hint">一键关闭 / 恢复这个 agent 在所有 QQ 会话的生图（网页端不受影响）。
             单独某个群不想让它画，用群行里的「生图」开关。</span>
         </div>
-        <div class="sess-foot" style="margin-bottom: 8px;">
+        <!-- 2026-12-06 封存：NAI 账号已停用，这块总闸先藏起来（不是删）。
+             账号接回来时：去掉这里的 display:none，并把 JS 开头的
+             NAI_VISIBLE 改回 true（行内「NAI」开关才会跟着回来）。 -->
+        <div class="sess-foot" style="margin-bottom: 8px; display:none;">
           <button class="toggle" id="naiAll">NAI·关</button>
           <span class="hint">NAI（群主独立的 NovelAI 账号）全局总闸：开 = 允许给白名单里的群用；
             关 = 全部群都不走 NAI。单独的群要「开 NAI」仍用群行里的「NAI」开关，且全局必须开着才生效。
@@ -718,13 +755,16 @@ textarea { min-height: 180px; }
           <button class="ghost" id="privQuotaSave">保存</button>
           <span class="hint">0 = 不限量。只算私聊，群聊一张都不占。</span>
         </div>
-        <div class="sess-foot" style="margin-bottom: 8px;">
+        <div class="sess-foot" style="margin-bottom: 6px;">
           <label class="hint" for="privQuotaUser">免额名单</label>
           <input id="privQuotaUser" placeholder="QQ 号" style="width:110px;"
                  spellcheck="false" autocomplete="off">
           <button class="ghost" id="privQuotaAdd">添加</button>
-          <span id="privQuotaWl" style="margin-left:6px;"></span>
+          <span class="hint" id="privQuotaWlCount"></span>
         </div>
+        <!-- 2026-12-06：原来是「QQ 号 ×」的小按钮堆，用户说点 × 删的方式太别扭，
+             改成一张表罗列：昵称 / QQ / 今天画了几张 / 移除。 -->
+        <div id="privQuotaWl" class="quota-table"></div>
         <div class="hint" style="margin:0 0 8px 2px;">名单里的 QQ 私聊生图不限量；
           其余人每天最多上面那个张数。跑失败的那张会退还，跨天自动归零（按本机日期）。
           额度是「接单就扣」，所以连点刷队列也拦得住。
@@ -864,6 +904,7 @@ textarea { min-height: 180px; }
     </div>
 
     <aside class="sessCol" id="sessCol">
+      <div class="sessPane" id="sessPaneSessions">
       <h2>会话列表 <span class="hint" id="sessSearchCount"></span></h2>
       <div class="sess-foot" id="sessSearchBar">
         <input id="sessSearch" type="text" autocomplete="off" spellcheck="false"
@@ -887,6 +928,23 @@ textarea { min-height: 180px; }
       <div class="sess-foot" style="margin-top:0;">
         <button class="ghost" id="sessReload">刷新</button>
         <span class="status" id="sessStatus"></span>
+      </div>
+      </div>
+
+      <!-- 私聊页专属：今天每个人画了多少、能不能单独重置（2026-12-06） -->
+      <div class="sessPane" id="sessPaneQuota">
+        <h2>今日生图额度 <span class="hint" id="quotaBoardCount"></span></h2>
+        <div class="sess-foot" style="margin:0;">
+          <button class="ghost" id="quotaBoardAll">全部重置</button>
+          <button class="ghost" id="quotaBoardReload">刷新</button>
+          <span class="status" id="quotaBoardStatus"></span>
+        </div>
+        <div class="quota-table" id="quotaBoardList"></div>
+        <div class="hint" style="font-size:11px;color:var(--text-mute);">
+          数据来自账本（今天真画过图的人 + 免额名单），不是会话列表。
+          「重置」只把今天已用清零，上限、免额名单、开关都不动；
+          机器人每次扣额前都读盘，所以点完立刻从 0 算。
+        </div>
       </div>
     </aside>
   </div>
@@ -917,6 +975,11 @@ let agents = [];
 let cur = null;
 let snap = null;
 let detail = null;
+
+// 2026-12-06 封存：NAI 账号已停用，管理页不再显示它（不是删代码）。
+// 后端同一个开关在 app/core/config/image.py 的 NAI_VISIBLE——两边都改回 true
+// 才算真恢复（这里只负责「不渲染总闸和行内开关」）。
+const NAI_VISIBLE = false;
 
 function status(msg, cls) {
   const el = $('status');
@@ -1529,21 +1592,24 @@ function buildTools(s) {
 
   // 「NAI」开关：把群 / QQ 加入或移出群主的 NovelAI 白名单（全局总闸优先）。
   // 群主要求只给特定群用，所以这是个「加白名单」语义，不在名单就不可用。
-  if (s.kind === 'group' || s.kind === 'private') {
+  // 2026-12-06 封存：NAI 账号停用，这段先不渲染（NAI_VISIBLE 改回 true 即恢复）。
+  if (NAI_VISIBLE && (s.kind === 'group' || s.kind === 'private')) {
     const ng = document.createElement('button');
     ng.className = 'toggle' + (s.nai ? ' on' : '');
     ng.textContent = s.nai ? 'NAI·开' : 'NAI·关';
     ng.addEventListener('click', () => toggleNai(s, ng));
     row.appendChild(ng);
-
+  }
+  if (s.kind === 'group' || s.kind === 'private') {
     // 「审核」开关已经挪到行内了（见 renderSessions）——这里不再重复放一个。
 
     // 「格式」按钮：这条的图发 jpg 还是 png；没单独设过就跟全局。
     addImageFmtButton(s, row);
 
     if (s.kind === 'private') {
-      // 「今日 3/10」：这个人的私聊生图额度用量（只读；改额度在上面的私聊区）。
+      // 「今日 7/30」：这个人的私聊生图额度用量（只读；改额度在上面的私聊区）。
       // 用满时标红——用户来问「怎么画不了了」时，一眼就能看出是这个原因。
+      // 赞助用户（免额名单）显示 `7/∞`，跟回执里那行同一个写法（2026-12-06）。
       const q = s.image_quota;
       if (q) {
         const badge = document.createElement('span');
@@ -1551,7 +1617,7 @@ function buildTools(s) {
         if (q.limit <= 0) {
           badge.textContent = '生图不限量';
         } else if (q.whitelisted) {
-          badge.textContent = '生图免额（今日已 ' + q.used + '）';
+          badge.textContent = '今日 ' + q.used + '/∞（赞助）';
         } else {
           badge.textContent = '今日 ' + q.used + '/' + q.limit;
           if (q.used >= q.limit) badge.style.color = 'var(--danger, #e24b4a)';
@@ -3119,21 +3185,167 @@ function renderPrivateQuota() {
   const inp = $('privQuotaLimit');
   // 正在输入时别抢——renderPrivate 会在这轮刷新里被调，覆盖掉用户没敲完的数字很烦
   if (document.activeElement !== inp) inp.value = privState.quotaLimit;
+  renderQuotaWhitelist();
+  // 昵称要从看板接口借（账本里只有 QQ 号），第一次渲染时顺手拉一次
+  if (!quotaBoard && !quotaBoardLoading) loadQuotaBoard();
+}
+
+// 免额名单：表格（2026-12-06 用户嫌 chips 点 × 的删法别扭）。
+// 昵称和「今日几张」都从看板接口借——一个接口喂两处，省一次请求。
+function renderQuotaWhitelist() {
   const box = $('privQuotaWl');
+  if (!box) return;
+  const wl = privState.quotaList || [];
+  const cnt = $('privQuotaWlCount');
+  if (cnt) cnt.textContent = wl.length ? '共 ' + wl.length + ' 人' : '';
   box.textContent = '';
-  if (!privState.quotaList.length) {
-    box.textContent = '（空 = 谁都不免额）';
+  if (!wl.length) {
+    box.innerHTML = '<div class="quota-row"><span class="qmain" '
+      + 'style="color:var(--text-mute);">（空 = 谁都不免额）</span></div>';
     return;
   }
-  privState.quotaList.forEach((uid) => {
-    const chip = document.createElement('button');
-    chip.className = 'ghost';
-    chip.style.marginRight = '6px';
-    chip.textContent = uid + ' ×';
-    chip.title = '点击从免额名单移除 ' + uid;
-    chip.addEventListener('click', () => quotaWlEdit('remove', uid));
-    box.appendChild(chip);
+  const byQq = {};
+  ((quotaBoard && quotaBoard.rows) || []).forEach(function (r) { byQq[r.qq] = r; });
+  wl.forEach(function (uid) {
+    const info = byQq[uid] || null;
+    const row = document.createElement('div');
+    row.className = 'quota-row';
+    const main = document.createElement('div');
+    main.className = 'qmain';
+    const nm = document.createElement('div');
+    nm.className = 'qnm';
+    nm.textContent = (info && info.name) ? info.name : ('QQ ' + uid);
+    const sub = document.createElement('div');
+    sub.className = 'qq';
+    sub.textContent = uid + (info ? ' · 今日 ' + info.used + ' 张' : '');
+    main.appendChild(nm);
+    main.appendChild(sub);
+    row.appendChild(main);
+    const del = document.createElement('button');
+    del.className = 'ghost';
+    del.textContent = '移除';
+    del.title = '从免额名单移除 ' + uid;
+    del.addEventListener('click', function () { quotaWlEdit('remove', uid); });
+    row.appendChild(del);
+    box.appendChild(row);
   });
+}
+
+// ── 今日生图额度看板（2026-12-06）─────────────────────────────
+// 用户原话：「右边那个会话列表不应该是会话列表，而是不同用户之间的一个
+// 生图额度，我可以重置它的额度，或者全部重置」。所以这里由**账本**驱动
+// （见 /api/agent/<id>/image_quota/board），不是会话列表。
+// 用 var 不用 let：renderPrivate 在初始化早期就会被调，let 会踩 TDZ。
+var quotaBoard = null;
+var quotaBoardLoading = false;
+
+function quotaUsedText(r) {
+  const cap = r.whitelisted ? '∞' : (r.limit ? r.limit : '∞');
+  return r.used + ' / ' + cap;
+}
+
+function qStatus(msg, kind) {
+  const st = $('quotaBoardStatus');
+  if (!st) return;
+  st.textContent = msg;
+  st.className = 'status' + (kind ? ' ' + kind : '');
+}
+
+async function loadQuotaBoard() {
+  if (quotaBoardLoading) return;
+  quotaBoardLoading = true;
+  try {
+    quotaBoard = await api('/api/agent/' + encodeURIComponent(cur)
+      + '/image_quota/board');
+  } catch (e) {
+    quotaBoardLoading = false;
+    qStatus(e.message, 'err');
+    return;
+  }
+  quotaBoardLoading = false;
+  renderQuotaBoard();
+  renderQuotaWhitelist();
+}
+
+function renderQuotaBoard() {
+  const box = $('quotaBoardList');
+  if (!box || !quotaBoard) return;
+  const d = quotaBoard;
+  const cnt = $('quotaBoardCount');
+  if (cnt) cnt.textContent = '今日共 ' + d.total_used + ' 张 · ' + d.rows.length + ' 人';
+  box.textContent = '';
+  if (!d.rows.length) {
+    box.innerHTML = '<div class="quota-row"><span class="qmain" '
+      + 'style="color:var(--text-mute);">今天还没人画图</span></div>';
+    return;
+  }
+  d.rows.forEach(function (r) {
+    const row = document.createElement('div');
+    row.className = 'quota-row';
+    const main = document.createElement('div');
+    main.className = 'qmain';
+    const nm = document.createElement('div');
+    nm.className = 'qnm';
+    nm.textContent = r.name || ('QQ ' + r.qq);
+    const sub = document.createElement('div');
+    sub.className = 'qq';
+    sub.textContent = r.qq + (r.whitelisted ? ' · 免额' : '');
+    main.appendChild(nm);
+    main.appendChild(sub);
+    row.appendChild(main);
+    const used = document.createElement('span');
+    used.className = 'qused'
+      + ((!r.whitelisted && r.limit && r.used >= r.limit) ? ' full' : '');
+    used.textContent = quotaUsedText(r);
+    row.appendChild(used);
+    const btn = document.createElement('button');
+    btn.className = 'ghost';
+    btn.textContent = '重置';
+    btn.title = '把 ' + r.qq + ' 今天的计数清零';
+    btn.addEventListener('click', function () { resetQuotaFor(r.qq, btn); });
+    row.appendChild(btn);
+    box.appendChild(row);
+  });
+}
+
+async function resetQuotaFor(qq, btn) {
+  if (!confirm('把 ' + qq + ' 今天的生图计数清零？\n\n'
+      + '只清「今天已用」，上限、免额名单和开关都不动。')) return;
+  if (btn) btn.disabled = true;
+  try {
+    const d = await api('/api/agent/' + encodeURIComponent(cur)
+      + '/image_quota/reset',
+      { method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target_id: qq }) });
+    qStatus('已重置 ' + qq + '（清掉 ' + d.cleared + ' 张），今日剩 '
+      + d.total_used + ' 张', 'ok');
+    await loadQuotaBoard();
+  } catch (e) {
+    qStatus(e.message, 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function resetQuotaAll() {
+  if (!confirm('把今天所有人的生图计数清零？\n\n'
+      + '只清「今天已用」，上限、免额名单和开关都不动。')) return;
+  const btn = $('quotaBoardAll');
+  btn.disabled = true;
+  try {
+    const d = await api('/api/agent/' + encodeURIComponent(cur)
+      + '/image_quota/reset',
+      { method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ all: true }) });
+    qStatus('已全部重置（清掉 ' + d.cleared + ' 张），现在从 0 开始算', 'ok');
+    await loadQuotaBoard();
+  } catch (e) {
+    qStatus(e.message, 'err');
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 async function togglePrivateQuota() {
@@ -3529,6 +3741,12 @@ $('privWlFOff').addEventListener('click', () => {
 $('privQuotaOn').addEventListener('click', togglePrivateQuota);
 $('privQuotaSave').addEventListener('click', savePrivateQuotaLimit);
 $('privQuotaAdd').addEventListener('click', () => quotaWlEdit('add'));
+// 额度看板（右栏，只在私聊页显示）
+$('quotaBoardAll').addEventListener('click', resetQuotaAll);
+$('quotaBoardReload').addEventListener('click', () => loadQuotaBoard());
+$('privQuotaUser').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') quotaWlEdit('add');
+});
 $('privUser').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') privEdit('add');
 });
@@ -3741,6 +3959,12 @@ boot();
       el.classList.toggle("is-on", el.getAttribute("data-view") === view);
     });
     layout.classList.toggle("view-sessions", view === "sessions");
+    // 右栏两套内容靠这个属性切：私聊页显示「今日生图额度」，其余页照旧是
+    // 会话列表（2026-12-06 用户要求）。
+    document.documentElement.dataset.view = view;
+    if (view === "private" && typeof loadQuotaBoard === "function") {
+      loadQuotaBoard();
+    }
     var guide = document.getElementById("viewGuide");
     if (guide) guide.textContent = GUIDE[view] || "";
   }

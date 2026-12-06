@@ -95,11 +95,11 @@ class StatusPageWebQueueTest(unittest.TestCase):
         with open(os.path.join(root, *parts), encoding="utf-8") as f:
             return f.read()
 
-    def test_status_page_renders_web_queue(self):
+    def test_status_page_renders_local_global_queue(self):
         html = self._read("web", "status.html")
-        self.assertIn("tbodyWebJobs", html)
-        self.assertIn("renderWebJobs", html)
-        self.assertIn("网页端队列空闲", html)
+        self.assertIn("tbodyLocalJobs", html)
+        self.assertIn("renderLocalQueue", html)
+        self.assertIn("本地卡队列空闲", html)
 
     def test_api_status_exposes_web_snapshot(self):
         src = self._read("app", "main.py")

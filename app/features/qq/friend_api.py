@@ -65,11 +65,11 @@ bp = Blueprint("friend", __name__)
 # 只开这一条渠道（用户 2026-10-30：「暴露在公网的就只有这个 moss 预设网页」）
 SKILL = "moss-qunyou"
 
-# 每人在途上限（2026-11-25 用户拍板）：和 `image_jobs.MAX_INFLIGHT` 一个口径——
-# 一个会话最多同时在途 5 张，**没有高峰期**（时段限制已整条删除）。
-# 真正判定走 `image_jobs.inflight_limit()`，任何时间都返回 5。
+# 每人在途上限（2026-12-05 拍板）：和 `image_jobs.MAX_INFLIGHT` 一个口径——
+# 一个会话最多同时在途 2 张，**没有高峰期**（时段限制已整条删除）。
+# 真正判定走 `image_jobs.inflight_limit()`，任何时间都返回 2。
 # 留这个常量只是给别处引用/核对用，别在这里写死判定。
-PER_INFLIGHT = 5            # 每人在途上限（恒 5，不分时段）
+PER_INFLIGHT = 2            # 每人在途上限（恒 2，不分时段）
 ALL_INFLIGHT = 6            # 群友合计在途上限
 GALLERY_CAP = 1 << 30       # 图库总量 1GB，超了删最老
 # 群友页提示词上限（2026-10-30 按用户要求 2000 → 20000）。
@@ -328,6 +328,16 @@ def api_submit():
         return jsonify({"ok": False, "error": err}), 400
     send_qq = bool(data.get("send_qq", True))
 
+    # 私聊每日额度并入同一本账（2026-12-06 站主拍板「每天额度统一」）：
+    # 群友页从 QQ 号进来、画的也是同一台机器，此前是**唯一不进账**的登录
+    # 入口——同一个人在 QQ 里画到 30 张被拦，换这个网页照画，账本对不上。
+    # 免额名单、上限都走 `agents` 那套，口径与 QQ 私聊完全同源。
+    from app.config import QQ_AGENT_ID
+    from app.core.agents import image_quota_allowed
+    ok, why = image_quota_allowed(QQ_AGENT_ID, "private", qq)
+    if not ok:
+        return jsonify({"ok": False, "quota": True, "error": why}), 429
+
     with _SUBMIT_LOCK:
         mine, total = _inflight(qq)
         limit, _label, _window = image_jobs.inflight_limit()
@@ -363,6 +373,9 @@ def api_submit():
             out_dir="工作台/群友页_" + qq, quiet=not send_qq)
         if job is None:
             return jsonify({"ok": False, "error": reason or "队列拒收"}), 429
+        # 接单成功才扣（拒收一张不扣）；失败由 `jobs._finish` 按
+        # `job.quota_charged` 原路退回，和 QQ 私聊同一条规则。
+        generate_image._charge_quota(job, "private", qq)
         tag = job.tag
         with _JOBS_LOCK:
             _JOBS[tag] = {"qq": qq, "job": job, "ts": time.time(), "done": False,

@@ -273,7 +273,8 @@ def image_quota_allowed(agent_id, target, target_id):
     from app.features.image import quota as image_quota
     used = image_quota.used(target_id)
     if used >= limit:
-        return False, ("今天私聊生图的额度用完了（%d/%d 张）" % (used, limit))
+        return False, ("今天的免费额度用完了（%d/%d 张），明天 0 点恢复"
+                       % (used, limit))
     return True, ""
 
 
@@ -312,7 +313,7 @@ def image_quota_line(agent_id, target, target_id):
         return ("[私聊生图额度] 管理员**已经把限流关掉**（或还没设上限），"
                 "这个人不限张数，直接画。" + tail)
     if str(target_id) in private_image_quota_whitelist(agent_id):
-        state = "这个人在免额名单里，**不限量**，可以直接画。"
+        state = "这个人在免额名单里（赞助用户，无限量），**不限量**，可以直接画。"
     else:
         from app.features.image import quota as image_quota
         used = image_quota.used(target_id)

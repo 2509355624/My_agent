@@ -303,11 +303,13 @@ class RoleplayFallbackUiTest(unittest.TestCase):
             self.assertIn(needle, self.html, "少了 %s" % needle)
 
     def test_relay_popup_uses_the_agreed_wording(self):
-        # 标题里的模型名由后端下发（2026-11-24），这里只钉结构与口碑那几句
-        for needle in ('id="relayPubTitle"', "站主承担不起自掏腰包",
-                       "12 亿的免费 token", "连续三次", "模型选择（自定义）</button>"):
+        # 标题里的模型名由后端下发（2026-11-24），这里只钉结构与口径。
+        # 2026-12-05 用户拍板收紧：不再拿站主付费的官方给免费玩家兜底，
+        # 只留「接自己的模型」和「用充值余额」两条路，所以旧文案断言同步换掉。
+        for needle in ('id="relayPubTitle"', "不再用站主付费的官方模型兜底",
+                       "接你自己的模型", "充过余额", "模型选择（自定义）</button>"):
             self.assertIn(needle, self.html, "少了 %s" % needle)
-        for banned in ("不再回退官方", "赞助", "站主不再承担费用"):
+        for banned in ("12 亿的免费 token", "不再回退官方"):
             self.assertNotIn(banned, self.html, "弹窗不该出现 %s" % banned)
 
     def test_api_opens_the_popup_and_prints_the_model_used(self):

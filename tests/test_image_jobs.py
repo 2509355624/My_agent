@@ -8,6 +8,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime
 from unittest import mock
@@ -478,19 +479,19 @@ class QueueTest(_Base):
         self.assertIsNone(job)
         self.assertIn("在画" if image_jobs.MAX_INFLIGHT <= 1 else "排着", reason)
 
-    def test_one_session_can_hold_five_slots(self):
-        """2026-11-25 用户拍板：用户量小，一个人一次最多排 5 张（恢复旧值）。
+    def test_one_session_can_hold_cap_slots(self):
+        """一个会话最多排 MAX_INFLIGHT 张；跑完一张名额立刻归还，能再排一张。
 
-        这条**故意写死 5**，不引用 `MAX_INFLIGHT`——常量被悄悄改成别的值时
-        上面那条符号化的用例照样绿，只有这条能抓住口径变化。改需求就改这里。"""
+        条数跟随常量走（2026-12-05 上限 5 → 2）。"""
+        cap = image_jobs.MAX_INFLIGHT
         jobs = []
-        for i in range(5):
+        for i in range(cap):
             job, reason = self._enqueue(wf={"1": {"p": i + 1}})
-            self.assertIsNone(reason, "前 5 张不该被拒")
+            self.assertIsNone(reason, "前 %d 张不该被拒" % cap)
             jobs.append(job)
-        sixth, reason = self._enqueue(wf={"1": {"p": 99}})
-        self.assertIsNone(sixth, "第 6 张必须被拒：一人最多 5 张")
-        self.assertIn("排着", reason)
+        over, reason = self._enqueue(wf={"1": {"p": 99}})
+        self.assertIsNone(over, "超出名额必须被拒：一人最多 %d 张" % cap)
+        self.assertIn("排着" if cap > 1 else "在画", reason)
         # 跑完一张，名额立刻还回来，能再排一张。
         image_jobs._take_nowait()
         image_jobs._finish(jobs[0])
@@ -2448,7 +2449,15 @@ class HeavySwitchRestartTest(unittest.TestCase):
 
     def setUp(self):
         self.prev_last = image_jobs._COMFY.last_skill
+        self.prev_gap = image_jobs._COMFY.last_restart_try
         self.calls = []
+        # 2026-12-06 加了「冷却」和「显存够就不重启」两条闸，这里的默认前提是
+        # 「很久没重启过 + 问不到显存」（= 保守，按老口径重启），单独测这两条
+        # 闸的用例自己改。
+        image_jobs._COMFY.last_restart_try = 0.0
+        p0 = mock.patch.object(image_jobs, "_free_vram_gb", return_value=None)
+        p0.start()
+        self.addCleanup(p0.stop)
 
         def _restart():
             self.calls.append("restart")
@@ -2460,6 +2469,7 @@ class HeavySwitchRestartTest(unittest.TestCase):
 
     def tearDown(self):
         image_jobs._COMFY.last_skill = self.prev_last
+        image_jobs._COMFY.last_restart_try = self.prev_gap
 
     def _run(self, skill, prev):
         image_jobs._COMFY.last_skill = prev
@@ -2472,9 +2482,12 @@ class HeavySwitchRestartTest(unittest.TestCase):
 
     def test_prefix_covers_the_whole_family(self):
         for s in ("krea2", "krea2-real", "qwen_image_v1", "qwen-hd",
-                  "moss", "moss-light", "moss-qunyou", "moss8", "moss_page"):
+                  "moss", "moss-light", "moss-qunyou", "moss8", "moss_page",
+                  # 2026-12-06 按 peak_mb 实测扩列（见 HEAVY_SKILL_PREFIXES 注释）
+                  "miao", "image_gen_v1",
+                  "anima-real", "anima-line", "anima-2s"):
             self.assertTrue(image_jobs._is_heavy_skill(s), s)
-        for s in ("anima-line", "sd", "silver", "miao", "nai", "", None):
+        for s in ("sd", "silver", "hd_3_clear", "rs29", "nai", "", None):
             self.assertFalse(image_jobs._is_heavy_skill(s), s)
 
     def test_light_to_heavy_restarts(self):
@@ -2497,8 +2510,12 @@ class HeavySwitchRestartTest(unittest.TestCase):
         self.assertEqual(self._run("moss", None), [])
 
     def test_light_to_light_never_restarts(self):
-        """轻→轻两边都不沾重渠道，不重启（2026-11-14 口径）。"""
-        self.assertEqual(self._run("sd", "anima-line"), [])
+        """轻→轻两边都不沾重渠道，不重启（2026-11-14 口径）。
+
+        2026-12-06 换掉原来的 `("sd", "anima-line")` 样例：anima-line 已按实测
+        归到重渠道（均值 11488MB、76% 贴顶），现在两边都得挑真的轻渠道。
+        """
+        self.assertEqual(self._run("hd_3_clear", "silver"), [])
 
     def test_heavy_to_light_restarts(self):
         """重→轻也要重启：krea2 跑完切 silver，旧进程里还压着 krea2 权重。"""
@@ -2509,6 +2526,32 @@ class HeavySwitchRestartTest(unittest.TestCase):
         """重启被漫画台占用挡下时只记日志，不抛、不阻断这一张。"""
         with mock.patch.object(image_jobs, "_restart_comfy", return_value=False):
             self.assertEqual(self._run("moss", "anima-line"), [])
+
+    # ── 2026-12-06 蓝屏复盘后加的两条闸 ────────────────────────────────
+    def test_recent_restart_suppresses_the_next_one(self):
+        """两分钟内刚重启过就不再重启——当天 16 次强杀就是没有这条闸。"""
+        image_jobs._COMFY.last_restart_try = time.time() - 30
+        self.assertEqual(self._run("moss", "anima-line"), [])
+        # 冷却过去了照旧重启
+        image_jobs._COMFY.last_restart_try = (
+            time.time() - image_jobs.HEAVY_SWITCH_RESTART_GAP - 1)
+        self.assertEqual(self._run("moss", "anima-line"), ["restart"])
+
+    def test_enough_free_vram_skips_the_restart(self):
+        """显存还富裕就不重启（残留不脏，重启纯属白杀）。"""
+        with mock.patch.object(image_jobs, "_free_vram_gb",
+                               return_value=image_jobs.HEAVY_SWITCH_MIN_FREE_VRAM_GB + 1):
+            self.assertEqual(self._run("moss", "anima-line"), [])
+        # 差一点点就不够，重启
+        with mock.patch.object(image_jobs, "_free_vram_gb",
+                               return_value=image_jobs.HEAVY_SWITCH_MIN_FREE_VRAM_GB - 0.5):
+            self.assertEqual(self._run("moss", "anima-line"), ["restart"])
+
+    def test_qwen_has_a_higher_vram_threshold(self):
+        """qwen 权重 10.5GB：8GB 余量够 moss 跑、不够 qwen 跑。"""
+        with mock.patch.object(image_jobs, "_free_vram_gb", return_value=8.0):
+            self.assertEqual(self._run("moss", "anima-line"), [])
+            self.assertEqual(self._run("qwen_image_v1", "anima-line"), ["restart"])
 
 
 class _TickingClock:
@@ -2586,7 +2629,18 @@ class RestartOnLowRamTest(unittest.TestCase):
                 return resp
             raise AssertionError("测试没预期的 URL：" + url)
 
-        for name, repl in (("requests", mock.Mock(get=_get)),
+        def _post(url, json=None, timeout=None):
+            # 2026-12-06 起 `_manager_reboot` 先试 Manager 4.x 的
+            # `POST /v2/manager/reboot`，404 才退回老的 GET。这里默认按「没有
+            # v2」应答，让这批用例继续走原来那套 GET 断言；v2 自己那条路径
+            # 由 `ManagerV2RebootTest` 单独测。
+            if url.endswith("/v2/manager/reboot"):
+                resp = mock.Mock()
+                resp.status_code = 404
+                return resp
+            raise AssertionError("测试没预期的 URL：" + url)
+
+        for name, repl in (("requests", mock.Mock(get=_get, post=_post)),
                            ("time", _FakeTime(clock))):
             p = mock.patch.object(image_jobs, name, repl)
             p.start()
@@ -2749,6 +2803,64 @@ class RestartOnLowRamTest(unittest.TestCase):
         """
         self.assertEqual(self._drive_worker(image_jobs._NAI),
                          ["take", "process", "finish"])
+
+
+class ManagerRebootEndpointTest(unittest.TestCase):
+    """`_manager_reboot` 该打哪个接口（2026-12-06）。
+
+    ComfyUI 0.43 的 `--enable-manager` 开后，内核内置集成只注册
+    `POST /v2/manager/reboot`，而且 handler 第一句就是 `reject_non_json_post`
+    —— 不带 JSON body 会直接 400。老版本装成 custom node 时才是
+    `GET /manager/reboot`。两个都得试，否则还是会掉回 taskkill。
+    """
+
+    def _patch(self, post_status=200, post_exc=None, get_status=200):
+        self.posted = []
+        self.got = []
+
+        def _post(url, json=None, timeout=None):
+            self.posted.append((url, json))
+            if post_exc is not None:
+                raise post_exc
+            resp = mock.Mock()
+            resp.status_code = post_status
+            return resp
+
+        def _get(url, timeout=None):
+            self.got.append(url)
+            resp = mock.Mock()
+            resp.status_code = get_status
+            return resp
+
+        p = mock.patch.object(image_jobs, "requests",
+                              mock.Mock(post=_post, get=_get))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_v2_post_is_tried_first_with_a_json_body(self):
+        self._patch(post_status=200)
+        self.assertEqual(image_jobs._manager_reboot(), 200)
+        self.assertEqual(len(self.posted), 1)
+        self.assertTrue(self.posted[0][0].endswith("/v2/manager/reboot"))
+        self.assertEqual(self.posted[0][1], {})   # 空 dict 也必须是 JSON body
+        self.assertEqual(self.got, [])            # 命中了就别再打老接口
+
+    def test_falls_back_to_the_legacy_get(self):
+        self._patch(post_status=404, get_status=200)
+        self.assertEqual(image_jobs._manager_reboot(), 200)
+        self.assertEqual(len(self.posted), 1)
+        self.assertEqual(len(self.got), 1)
+        self.assertTrue(self.got[0].endswith("/manager/reboot"))
+
+    def test_both_missing_returns_404(self):
+        self._patch(post_status=404, get_status=404)
+        self.assertEqual(image_jobs._manager_reboot(), 404)
+
+    def test_connection_reset_means_it_restarted(self):
+        """`os.execv` 会掐断连接——那是「已经发出去了」，不是失败。"""
+        self._patch(post_exc=ConnectionResetError(10054, "reset"))
+        self.assertIsNone(image_jobs._manager_reboot())
+        self.assertEqual(self.got, [])
 
 
 class ReleaseOnLowVramTest(unittest.TestCase):
@@ -4275,9 +4387,10 @@ class AbortBatchTest(_Base):
         job, _ = image_jobs.enqueue(None, None, {"1": {}}, skill="krea2",
                                     batch="comic")
         chan = image_jobs._channel_of("krea2")
-        self.assertEqual(chan.per_session.get(job.lock_key), 1)
+        pk = image_jobs._person_of_job(job)
+        self.assertEqual(chan.per_session.get(pk), 1)
         image_jobs.cancel_batch("comic")
-        self.assertNotIn(chan.per_session.get(job.lock_key), (1, 2),
+        self.assertNotIn(chan.per_session.get(pk), (1, 2),
                          "摘掉之后名额要还回去")
 
     def test_running_batch_finds_the_taken_job(self):

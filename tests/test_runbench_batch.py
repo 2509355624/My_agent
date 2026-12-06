@@ -237,13 +237,13 @@ class NoLimitTest(unittest.TestCase):
         import app.features.image.jobs as image_jobs
         self.assertFalse(hasattr(image_jobs, "PEAK_WINDOWS"),
                          "jobs 里的时段表必须删掉")
-        self.assertEqual(image_jobs.MAX_INFLIGHT, 5,
-                         "唯一规则：一个会话最多同时在途 5 张")
-        # inflight_limit 保留（三处调用点在用），但任何时间都必须是 5。
+        cap = image_jobs.MAX_INFLIGHT
+        self.assertEqual(cap, 2, "唯一规则：一个会话最多同时在途 2 张")
+        # inflight_limit 保留（三处调用点在用），任何时间都必须是同一个 cap。
         for hour in (0, 9, 10, 11, 21, 22, 23):
             ts = time.mktime((2026, 11, 25, hour, 30, 0, 0, 0, -1))
-            self.assertEqual(image_jobs.inflight_limit(ts)[0], 5,
-                             "%d 点也该是 5 张，不该有高峰" % hour)
+            self.assertEqual(image_jobs.inflight_limit(ts)[0], cap,
+                             "%d 点也该是 %d 张，不该有高峰" % (hour, cap))
 
 
 class DrawFiveTest(unittest.TestCase):
@@ -308,27 +308,31 @@ class BatchEndpointTest(unittest.TestCase):
         return self.c.post("/api/runbench/gen-many", json=dict(body, k=self.tok))
 
     def test_duplicate_in_same_mode_is_accepted(self):
-        # 2026-11-26「抽卡」：一图多风 5 格全选同一渠道也收单，各跑不同种子。
+        # 一图多风全选同一渠道也收单，各跑不同种子；张数跟随在途上限 cap。
+        from app.features.image import jobs as image_jobs
+        cap = image_jobs.MAX_INFLIGHT
         r = self._post({"mode": "same", "prompt": "", "items": [
-            {"skill": self.ids[0], "image": IMG} for _ in range(5)]})
+            {"skill": self.ids[0], "image": IMG} for _ in range(cap)]})
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.get_json()["count"], 5)
+        self.assertEqual(r.get_json()["count"], cap)
 
     def test_same_channel_twice_is_ok_in_each_mode(self):
-        # 五图各画：同渠道 3 张应当正常收单，不被重复校验拦。
+        # 五图各画：同渠道多张应当正常收单，不被重复校验拦；张数跟随 cap。
+        from app.features.image import jobs as image_jobs
+        cap = image_jobs.MAX_INFLIGHT
         r = self._post({"mode": "each", "prompt": "", "items": [
-            {"skill": self.ids[0], "image": IMG},
-            {"skill": self.ids[0], "image": IMG},
-            {"skill": self.ids[0], "image": IMG}]})
+            {"skill": self.ids[0], "image": IMG} for _ in range(cap)]})
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.get_json()["count"], 3)
+        self.assertEqual(r.get_json()["count"], cap)
 
     def test_five_in_a_row_all_accepted(self):
-        # 用户原话：「5 张就是 5 张」——连跑 5 张全部收单，不再有额度和在途闸。
+        # 连跑 cap 张全部收单，不再有额外额度和在途闸。
+        from app.features.image import jobs as image_jobs
+        cap = image_jobs.MAX_INFLIGHT
         r = self._post({"mode": "each", "prompt": "", "items": [
-            {"skill": self.ids[i], "image": IMG} for i in range(5)]})
+            {"skill": self.ids[i], "image": IMG} for i in range(cap)]})
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.get_json()["count"], 5)
+        self.assertEqual(r.get_json()["count"], cap)
 
     def test_repeat_submit_is_not_blocked(self):
         # 原来「上一批没跑完不让开下一批」，删掉后连着提交第二批必须放行。
@@ -621,34 +625,87 @@ class DoubleEnqueueFixTest(unittest.TestCase):
         # 真跑接口层：把 inflight_count 打桩成已满，应 429 且不入队。
         import app.features.image.jobs as image_jobs
         from unittest import mock
+        cap = image_jobs.MAX_INFLIGHT
         self.app = _app()
         self.c = self.app.test_client()
         body = {"k": _tok(), "mode": "text", "prompt": "一只猫",
-                "items": [{"skill": s} for s in _chan_ids(5)]}
+                "items": [{"skill": s} for s in _chan_ids(cap + 1)]}
         with mock.patch.object(rb, "_run_batch") as run_batch, \
-             mock.patch.object(image_jobs, "inflight_count", return_value=3):
+             mock.patch.object(image_jobs, "inflight_count", return_value=cap):
             r = self.c.post("/api/runbench/gen-many", json=body)
         self.assertEqual(r.status_code, 429, r.get_json())
         j = r.get_json()
         self.assertFalse(j["ok"])
-        self.assertIn("最多 5 张", j["error"])
-        self.assertIn("3 张", j["error"])
+        self.assertIn("最多 %d 张" % cap, j["error"])
+        self.assertIn("%d 张" % cap, j["error"])
         run_batch.assert_not_called()
 
     def test_precheck_allows_when_room(self):
-        # 在途 0、这批 5 张：照常放行。
+        # 在途 0、这批刚好 cap 张：照常放行。
         import app.features.image.jobs as image_jobs
         from unittest import mock
+        cap = image_jobs.MAX_INFLIGHT
         self.app = _app()
         self.c = self.app.test_client()
         body = {"k": _tok(), "mode": "text", "prompt": "一只猫",
-                "items": [{"skill": s} for s in _chan_ids(5)]}
+                "items": [{"skill": s} for s in _chan_ids(cap)]}
         with mock.patch.object(rb, "_run_batch") as run_batch, \
              mock.patch.object(image_jobs, "inflight_count", return_value=0):
             r = self.c.post("/api/runbench/gen-many", json=body)
         self.assertEqual(r.status_code, 200, r.get_json())
         self.assertTrue(r.get_json()["ok"])
         run_batch.assert_called_once()
+
+
+class CustomCharEndpointTest(unittest.TestCase):
+    """自定义角色持久化：存/读回/按身份隔离/清除/超长拒绝/无效令牌。"""
+
+    def setUp(self):
+        self.app = _app()
+        self.c = self.app.test_client()
+        from app.gateways import friend_auth
+        self.tok = friend_auth.make_runbench_token("private", "123456789")
+        self.tok_b = friend_auth.make_runbench_token("private", "999999999")
+        self.tok_g = friend_auth.make_runbench_token("group", "555555555")
+        rb._CUSTOM_CACHE = {}                               # 每用例清空，跳过读文件
+
+    def tearDown(self):
+        rb._CUSTOM_CACHE = None
+
+    def _save(self, tok, text):
+        return self.c.post("/api/runbench/custom-char",
+                           json={"k": tok, "text": text})
+
+    def _load(self, tok):
+        return self.c.get("/api/runbench/custom-char",
+                          query_string={"k": tok}).get_json()
+
+    def test_save_and_read_back(self):
+        r = self._save(self.tok, "银发, 红瞳, 校服")
+        self.assertEqual(r.status_code, 200, r.get_json())
+        j = self._load(self.tok)
+        self.assertTrue(j["ok"])
+        self.assertEqual(j["text"], "银发, 红瞳, 校服")
+
+    def test_isolated_by_identity(self):
+        self._save(self.tok, "A 的角色")
+        self.assertEqual(self._load(self.tok_b)["text"], "")
+        self.assertEqual(self._load(self.tok_g)["text"], "")
+
+    def test_clear_with_empty_text(self):
+        self._save(self.tok, "要被清掉")
+        self._save(self.tok, "")
+        self.assertEqual(self._load(self.tok)["text"], "")
+
+    def test_too_long_rejected(self):
+        r = self._save(self.tok, "x" * (rb._CUSTOM_CHAR_MAX + 1))
+        self.assertEqual(r.status_code, 400)
+        self.assertFalse(r.get_json()["ok"])
+
+    def test_invalid_token_rejected(self):
+        r = self.c.post("/api/runbench/custom-char",
+                        json={"k": "bad", "text": "x"})
+        self.assertEqual(r.status_code, 401)
 
 
 if __name__ == "__main__":

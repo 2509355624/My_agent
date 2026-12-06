@@ -261,17 +261,32 @@ def _comfy_state():
 # 的请求，那时前端不一定会把模式带上。不读这个文件，补正员会拿着 POV 硬规则把
 # 作者刚写好的双人剧本又改回单人——这是模式切换最容易踩的坑。
 # 三档：pov 全篇第一人称 / free 机位自选 / third 第三人称旁观（双人为常态）。
-_POV_MODES = ("pov", "free", "third", "pov_multi")
+# 2026-12-01 加 pov_multi（第一人称多角色）；2026-12-05 加 pov_v2（第一人称 V2：
+# 原规则原样继承 + 画外第三方走旁白 + 反应向 + 服饰锚）；2026-12-06 加 pov_switch
+# （第一人称逐格换人：多女主名册，每格只有一位，翻页切换）。**pov 那档一个字
+# 没动**，用户明确要求「不想动原来那套」，所以新口径一律只做新增档位。
+_POV_MODES = ("pov", "free", "third", "pov_multi", "pov_v2", "pov_switch")
+
+# 默认档（2026-12-05 用户拍板）：新任务不选就是 V2；原 `pov`（V1）仍可显式选回来。
+_DEFAULT_POV_MODE = "pov_v2"
+# 老任务的兜底：它们没有 mode.json，可它们确实是 V1 剧本——不能按新默认读成 V2，
+# 否则「重新补正」「修订助手」会拿 V2 规则去改一本 V1 的稿子。
+_LEGACY_POV_MODE = "pov"
 
 # 画风卡的进程内缓存（见 `_channel_cards`）：49 个渠道 × 读 md 太重。
 _CHANNEL_CARDS_CACHE = {}
 _CHANNEL_CARDS_TTL = 60
 
 
-def _norm_pov_mode(v):
-    """归一成一个合法模式，认不出来就当 pov（默认永远是保守那一侧）。"""
+def _norm_pov_mode(v, default=_DEFAULT_POV_MODE):
+    """归一成一个合法模式；没传 / 认不出就用 `default`。
+
+    两个调用点的默认值**故意不同**，别合并：
+      - POST /api/comic/script 带来的值 → 新任务默认 `pov_v2`；
+      - 读任务目录 mode.json → 缺文件 / 坏 JSON 退回 `pov`（那些稿子就是 V1）。
+    """
     v = str(v or "").strip().lower()
-    return v if v in _POV_MODES else "pov"
+    return v if v in _POV_MODES else default
 
 
 def _write_pov_mode(path, mode):
@@ -284,13 +299,13 @@ def _write_pov_mode(path, mode):
 
 
 def _read_pov_mode(path):
-    """读任务的视角模式；没有 / 坏了 / 值不认识都退回 pov（老任务全是 POV）。"""
+    """读任务的视角模式；没有 / 坏了 / 值不认识都退回 pov（老任务全是 V1）。"""
     try:
         with open(os.path.join(path, "mode.json"), encoding="utf-8") as f:
             m = json.load(f).get("pov_mode")
     except (OSError, ValueError):
-        return "pov"
-    return _norm_pov_mode(m)
+        return _LEGACY_POV_MODE
+    return _norm_pov_mode(m, _LEGACY_POV_MODE)
 
 
 # 编剧任务：{job_id: {...}}。与 _JOBS 分开——_JOBS 以**任务目录**为键（要等
@@ -912,6 +927,11 @@ def api_comic_script():
         no_search = no_search.strip().lower() not in ("", "0", "false", "no", "off")
     else:
         no_search = bool(no_search)
+    if qq:
+        # 群友版（2026-12-05 用户拍板）：查库开关已从群友页面撤掉，这里**写死
+        # 不查库**——前端传什么都不算数。挡的是旧缓存页面 / 手搓请求把查库打开：
+        # 那是十几轮 LLM，烧的是站主那侧的中转站额度。
+        no_search = True
     # 视角模式（2026-10-22）：pov = 全篇第一人称硬规则（默认，与之前完全一样）；
     # free = 不加 POV 硬性规则，机位由编剧按规范自己挑（可以双人同框）。
     pov_mode = _norm_pov_mode(data.get("pov_mode"))

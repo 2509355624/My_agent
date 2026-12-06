@@ -876,6 +876,27 @@ def candidates(provider=None, model=None, require_vision=False, strict=False):
                     or str(settings.get("model") or "").strip()
                     or PROVIDERS[g_pid]["model"])
 
+    # 2026-12-05 用户拍板：网页扮演里**没充值的人一律不许打站主付费的官方**。
+    # 12-04 那次只撤掉了「链尾兜底」，挡不住「链头本来就是官方」——
+    # 玩家没自选模型时 current_model() 跟全局文本槽（= deepseek 官方），
+    # 或前端缓存了旧的 model 值，head 就直接落在官方上，一天烧 1.9 元
+    # （12-05 实测 398 次调用全在 deepseek/deepseek-flash）。这里在拼链之前
+    # 就掐死：没余额 → PersonaChainExhausted → 503 relay_down → 前端弹提示。
+    # 已充值玩家不受影响：paid_enabled() 为真时照旧走他自己的余额。
+    if persona_chain_active() and head:
+        paid_pid, paid_ok = "", False
+        try:
+            from app.features.persona import billing as persona_billing
+            paid_pid = persona_billing.paid_target()[0]
+            paid_ok = persona_billing.paid_enabled()
+        except Exception:                # noqa: BLE001  账本挂了按没余额处理
+            log.warning("[persona] 计费闸门读取失败，按未充值处理", exc_info=True)
+        if paid_pid and head[0] == paid_pid and not paid_ok:
+            raise PersonaChainExhausted(
+                "网页扮演不再提供免费的官方模型额度，"
+                "请接一个你自己的模型，或充值后再用官方",
+                has_custom=bool(persona_customs()))
+
     # 严格模式：只有链头，一条链尾都不接。_DEAD 也不查——用户明确选了它，
     # 之前失败过是上一轮的事，这一轮照样发。
     if head and strict:
@@ -939,6 +960,12 @@ def candidates(provider=None, model=None, require_vision=False, strict=False):
         seen.add(item)
         ordered.append(item)
     if not ordered:
+        # 扮演链路空表不能返回给 `_chain_targets`——那里会补
+        # `get_effective_config()` 的默认值，而默认值正是站主付费的官方。
+        if persona_chain_active():
+            raise PersonaChainExhausted(
+                "网页扮演没有可用的模型：请接一个你自己的模型，或充值后再试",
+                has_custom=bool(persona_customs()))
         return []
 
     if require_vision:

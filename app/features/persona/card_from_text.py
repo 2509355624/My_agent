@@ -134,11 +134,16 @@ def generate(text, who, ask=None):
     if not body:
         return None, "没贴原文", {}
     if ask is None:
+        from app.config import PERSONA_MODEL, PERSONA_PROVIDER
         from app.features.persona import llm_bridge
 
         def ask(messages):                          # noqa: F811 —— 生产实现
-            return llm_bridge.call(messages, {},
-                                   max_tokens=MAX_OUT_TOKENS, timeout=TIMEOUT)
+            # 2026-12-05：固定公用中转站。空 pick 会「跟随全局」，而全局槽是
+            # 站主付费的官方——生成一张卡不该烧这份钱。
+            return llm_bridge.call(
+                messages,
+                {"id": PERSONA_MODEL, "provider": PERSONA_PROVIDER},
+                max_tokens=MAX_OUT_TOKENS, timeout=TIMEOUT)
     prompt = build_prompt(body, who)
     raw = None
     last_err = ""

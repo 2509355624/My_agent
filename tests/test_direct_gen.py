@@ -1591,22 +1591,28 @@ class RevisionPipelineTest(unittest.TestCase):
         self.assertNotIn("seed", m_gen.call_args.kwargs)
 
     def test_foreign_image_ignores_last_job(self):
-        # 引用别人的图：上一轮任务的原提示词**绝不冒充这张图的提示词**
-        # （锚死事故的根因）。2026-10-17 起它会以「本会话最近一次生图」的
-        # 形态当**旁证**出现，并明确标注「可能无关、自己判」——事实给足，
-        # 判断权归模型。
-        out, m_describe, _, m_gen, _ = self._decide(
+        # 引用别人的图 / 自己发的图：上一轮任务的原提示词**绝不冒充这张图的
+        # 提示词**，也不再当旁证（2026-12-06 用户拍板：「只要有图就不给上一单」）。
+        # 来路：怀远 1486431795 引用自己发的图 + 说需求，模型抓了
+        # 「本会话最近一次生图」那段当原词，只在上面追加几个词组，
+        # 连跑四张上一单的翻版（账本 00317 → 00318 可查）。
+        out, _d, _m, m_gen, m_text = self._decide(
             "手改成插兜",
             '{"skill": "hd_3_clear", "prompt": "1girl, fixed"}',
             last_job={"skill": "hd_3_clear", "prompt": "1girl, old"})
         self.assertEqual(out, "")
-        sent = m_describe.call_args.kwargs["prompt"]
-        self.assertIn("忽略此项", sent)
+        # 改图管道 2026-11-29 起走 `call_llm` 多模态（不走 `vision.describe`），
+        # 所以这里从 call_llm 的入参里取模板。
+        msgs = m_text.call_args[0][0]
+        sent = "".join(p.get("text", "") for p in msgs[0]["content"]
+                       if isinstance(p, dict))
         # 「原提示词」那一格必须还是空的，没被 `_LAST_JOB` 顶上
         self.assertIn("原提示词（渠道 （无））：\n（无）", sent)
-        # 但旁证在，且标明来源可疑
-        self.assertIn("本会话最近一次生图", sent)
-        self.assertIn("1girl, old", sent)
+        # 上一单的词一个都不许出现——连旁证都不给
+        self.assertNotIn("本会话最近一次生图", sent)
+        self.assertNotIn("1girl, old", sent)
+        # 并且明确要求照画面重写
+        self.assertIn("不许把本会话最近任何一单的词当成这张的", sent)
         m_gen.assert_called_once()
 
     def test_bare_at_with_image_is_not_taken_over(self):
@@ -2362,6 +2368,59 @@ class NamedChannelBeatsComicTest(unittest.TestCase):
         m_comic.assert_not_called()
         self.assertEqual(m_desc.call_count, 2)
         self.assertEqual(m_gen.call_args.kwargs["skill"], "krea2-guizhencao")
+
+
+class NamedChannelBeatsModelGuessTest(unittest.TestCase):
+    """原话点名渠道压过模型猜的渠道（2026-12-06）。
+
+    实录：私聊 1294417693 原话 `anima-line` + 引用图，链路模型把 `-line` 当
+    后缀漏掉、按「anima = 三档」那条换算成 `hd_3_clear`，白名单校验直接放行，
+    最后出一张完全换个画风的图（HT-20261206-194000-851）。模板已把独立配方
+    排到三档前面并写死「整串照填、不许拆」，代码这里再兜一道：**原话里完整
+    出现白名单渠道 id 就以原话为准**。
+    """
+
+    def setUp(self):
+        direct_gen._LAST_JOB.clear()
+        direct_gen._LAST_DESC.clear()
+
+    def _run(self, text, llm_reply):
+        with mock.patch.object(direct_gen.qq_api, "current_session_key",
+                               return_value="private_1294417693"), \
+             mock.patch.object(direct_gen.qq_api, "current_quoted_text",
+                               return_value=""), \
+             mock.patch.object(direct_gen.image_log, "lookup",
+                               return_value=None), \
+             mock.patch("app.integrations.vision.describe",
+                        return_value="1girl, solo"), \
+             mock.patch("app.integrations.llm.call_llm",
+                        return_value=llm_reply), \
+             mock.patch.object(gi, "_generate_image",
+                               return_value=RECEIPT) as m_gen:
+            out = direct_gen.decide(text, [], False,
+                                    data_urls=["data:image/jpeg;base64,A"],
+                                    at_me=True)
+        return out, m_gen
+
+    def test_anima_line_in_text_beats_models_hd_3_clear(self):
+        out, m_gen = self._run(
+            "anima-line", '{"skill": "hd_3_clear", "prompt": "1girl, solo"}')
+        self.assertEqual(out, "")                        # 回执已直发 → 闭嘴
+        self.assertEqual(m_gen.call_args.kwargs["skill"], "anima-line")
+
+    def test_text_without_a_channel_keeps_the_models_choice(self):
+        """回归护栏：原话没点渠道时，模型判的渠道一个字都不动。"""
+        _out, m_gen = self._run(
+            "改成蓝色头发",
+            '{"skill": "anima-real", "prompt": "1girl, blue hair"}')
+        self.assertEqual(m_gen.call_args.kwargs["skill"], "anima-real")
+
+    def test_composite_id_next_to_a_sentence_still_parses(self):
+        """「anima-line 原图动作不变仅改变画风」这种整串后面跟正文的也认。"""
+        _out, m_gen = self._run(
+            "anima-line原图动作不变仅改变画风",
+            '{"skill": "hd_3_clear", "prompt": "1girl, solo"}')
+        self.assertEqual(m_gen.call_args.kwargs["skill"], "anima-line")
 
 
 class ComicRoutingTest(unittest.TestCase):
@@ -4191,6 +4250,63 @@ class ReviseSearchTest(unittest.TestCase):
     def test_revise_without_doc_leaves_no_section(self):
         prompt = self._run_revise()
         self.assertNotIn("【标签库资料】", prompt)
+
+
+class ReviseQuoteOwnerTest(unittest.TestCase):
+    """改图基底判据只有一条：被引消息是不是机器人自己发的（2026-12-06）。
+
+    怀远 1486431795 实录两单：引用**自己发的图** + 需求，被引正文只剩
+    「（图片）」、账本查不到，旧判据（私聊 + 占位）把它误认成「自家回执」，
+    于是拿本会话上一单的提示词顶上 → 模型照上一单（吃汉堡）加词重跑。
+    现在只认 QQ 层按被引消息 sender QQ 号判好的事实（`quoted_from_bot`）。
+    """
+
+    LAST = {"skill": "anima-real", "prompt": "burger, 1girl, eating"}
+
+    def _revise_prompt(self, quoted="（图片）", from_bot=False, own_images=()):
+        seen = {}
+
+        def fake_llm(messages, **kw):
+            seen["prompt"] = messages[0]["content"][0]["text"]
+            return '{"skill": "anima-real", "prompt": "1girl, new"}'
+
+        with mock.patch("app.integrations.llm.call_llm", side_effect=fake_llm), \
+             mock.patch("app.config.provider_vision", return_value=True), \
+             mock.patch.object(direct_gen.qq_api, "current_session_key",
+                               return_value="private_1486431795"), \
+             mock.patch.object(direct_gen.qq_api, "current_quoted_text",
+                               return_value=quoted), \
+             mock.patch.object(direct_gen.qq_api, "current_quoted_from_bot",
+                               return_value=from_bot), \
+             mock.patch.object(direct_gen.qq_api, "current_own_images",
+                               return_value=list(own_images)), \
+             mock.patch.object(direct_gen, "_last_job",
+                               return_value=dict(self.LAST)), \
+             mock.patch.object(direct_gen.image_log, "find_tags",
+                               return_value=[]), \
+             mock.patch.object(direct_gen, "_enqueue",
+                               return_value="ok") as m_gen, \
+             mock.patch.object(direct_gen, "_remember_job"):
+            direct_gen._revise("krea2 闪亮，画这张", ["http://x/1.png"], [])
+        return seen.get("prompt", ""), m_gen
+
+    def test_own_image_quote_never_borrows_last_job(self):
+        # 引用的是用户自己的图（sender 不是机器人）→ 照画面重写，上一单的词
+        # 一个字都不许进模板。
+        prompt, m_gen = self._revise_prompt(quoted="（图片）", from_bot=False)
+        self.assertNotIn("burger", prompt)
+        m_gen.assert_called_once()
+
+    def test_bot_image_quote_still_falls_back_to_last_job(self):
+        # 引用的确实是机器人发的图，只是编号没读回来 → 仍允许拿上一张顶。
+        prompt, _ = self._revise_prompt(quoted="（图片）", from_bot=True)
+        self.assertIn("burger", prompt)
+
+    def test_own_image_wins_even_if_quote_is_from_bot(self):
+        # 引用机器人一条文字、另发一张自己的图：图是他的，就按他的图走。
+        prompt, _ = self._revise_prompt(
+            quoted="（图片）", from_bot=True, own_images=["http://x/2.png"])
+        self.assertNotIn("burger", prompt)
 
 
 if __name__ == "__main__":

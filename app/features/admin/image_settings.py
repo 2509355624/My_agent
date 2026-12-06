@@ -504,6 +504,77 @@ def set_agent_private_image_quota_whitelist(agent_id, qq_id):
         return jsonify({"error": "写入 settings.json 失败"}), 500
     return jsonify({"ok": True, "agent": aid, "qq": str(qq_id),
                     "whitelisted": body["enabled"]})
+@bp.route("/api/agent/<agent_id>/image_quota/board", methods=["GET"])
+def get_agent_image_quota_board(agent_id):
+    """今日私聊生图**额度看板**（2026-12-06 用户要求）。
+
+    跟 `/sessions` 那个列表不是一回事：那个按「有会话的人」出，这里按
+    **账本里今天真画过的人**出，再并上免额名单（名单里的人今天可能 0 张，
+    但管理员要知道他还在名单里）。
+
+    为什么必须另起一个接口：会话列表只有 3 人（有会话记录的），而今天实际
+    画过图的有 16 人——拿它当额度面板会漏掉一大半人。
+    """
+    if not _admin_allowed():
+        return jsonify({"error": "管理接口默认只允许本机访问，"
+                                 "如需远程改 .env 的 ADMIN_ALLOW_REMOTE"}), 403
+    aid, err = _agent_or_400(agent_id)
+    if err:
+        return err
+    from app.features.image import quota as image_quota
+    from app.features.qq import names as qq_names
+    settings = agent_store.load_settings(aid)
+    limit = agent_store.private_image_daily_limit(aid)
+    wl = set(agent_store.private_image_quota_whitelist(aid))
+    used = image_quota.snapshot()
+    rows = []
+    for qq in sorted(set(used) | wl):
+        rows.append({
+            "qq": qq,
+            "name": qq_names.name_for("private", qq) or "",
+            "used": int(used.get(qq, 0)),
+            "limit": limit,
+            "whitelisted": qq in wl,
+        })
+    # 画得多的排前面：管理员要找的就是「谁在猛刷」。免额的往后放——
+    # 他们不看数字（∞），堆在最上面只会把要处理的人挤下去。
+    rows.sort(key=lambda r: (r["whitelisted"], -r["used"], r["qq"]))
+    return jsonify({"ok": True, "agent": aid,
+                    "date": image_quota._today(),
+                    "quota_on": settings.get("private_image_quota_on") is not False,
+                    "limit": limit,
+                    "total_used": sum(r["used"] for r in rows),
+                    "rows": rows})
+
+
+@bp.route("/api/agent/<agent_id>/image_quota/reset", methods=["POST"])
+def reset_agent_image_quota(agent_id):
+    """重置今日私聊生图计数：`{target_id: "123"}` 单个，`{all: true}` 全部。
+
+    **只清账本，不动配置**——上限、免额名单、开关全都原样。热生效：机器人
+    每次扣额前都会先读盘（`_sync_locked` 优先信磁盘），所以清完立刻从 0 算。
+    """
+    if not _admin_allowed():
+        return jsonify({"error": "管理接口默认只允许本机访问，"
+                                 "如需远程改 .env 的 ADMIN_ALLOW_REMOTE"}), 403
+    aid, err = _agent_or_400(agent_id)
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    from app.features.image import quota as image_quota
+    if body.get("all") is True:
+        cleared = image_quota.clear_all()
+        return jsonify({"ok": True, "agent": aid, "all": True,
+                        "cleared": cleared,
+                        "total_used": sum(image_quota.snapshot().values())})
+    qq = str(body.get("target_id") or "").strip()
+    if not qq.isdigit():
+        return jsonify({"error": "要给纯数字 target_id，或 all=true"}), 400
+    cleared = image_quota.clear_one(qq)
+    return jsonify({"ok": True, "agent": aid, "qq": qq, "cleared": cleared,
+                    "total_used": sum(image_quota.snapshot().values())})
+
+
 @bp.route("/api/agent/<agent_id>/private_whitelist", methods=["PUT"])
 def edit_agent_private_whitelist(agent_id):
     """私聊白名单增删（op: add / remove）。热生效。

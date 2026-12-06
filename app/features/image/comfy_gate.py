@@ -85,6 +85,11 @@ LOCK_NAME = "comfy.lock"
 # 排队号目录名（state/ 下）。文件名即顺序，谁最小谁是队首。
 QUEUE_NAME = "comfy.queue"
 
+# 全局单调号源（2026-12-05 方案 A）：跨进程共享的递增序号，入队即领号，
+# 闸门按号 FIFO。号落盘持久化，重启后续号不重置。
+SEQ_NAME = "comfy.nextseq"
+SEQ_LOCK_NAME = "comfy.seq.lock"
+
 # 待跑计数目录名（state/ 下）。每个进程一个文件，内容是「我还有几张没跑」。
 # 见文件末尾「待跑计数」那一节。
 PENDING_NAME = "comfy.pending"
@@ -182,6 +187,142 @@ def _drop_ticket(fp):
         os.remove(fp)
     except OSError:
         pass
+
+
+def drop_ticket(fp):
+    """公开摘票接口（2026-12-05）：任务终结 / 取消时由 jobs 调。幂等。"""
+    _drop_ticket(fp)
+
+
+# ─── 全局单调号源（2026-12-05 方案 A）─────────────────────────
+#
+# 老机制票是「worker 取到任务、准备开跑」才登记，跨进程先后 ≠ 提交先后：
+# 对方 worker 一忙，队里老单一张票都没有，这边空转就能连续拿锁。改成入队
+# 即领全局号、入队即出票，闸门按号 FIFO，后来者必须等前面排完。
+#
+# 号源是跨进程共享的一个整数：读改写用 mkdir 目录锁串行（和 comfy.lock
+# 同一套原子手法），写盘走 tmp + os.replace。失败一律不拒单——号是公平性
+# 优化，不是出图前提。
+
+def _seq_path():
+    return state_path(SEQ_NAME)
+
+
+def _seq_lock_dir():
+    return state_path(SEQ_LOCK_NAME)
+
+
+def _read_seq():
+    try:
+        with open(_seq_path(), encoding="utf-8") as f:
+            return max(0, int((f.read() or "0").strip() or 0))
+    except (OSError, ValueError):
+        return 0
+
+
+def _write_seq(n):
+    tmp = _seq_path() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(str(int(n)))
+    os.replace(tmp, _seq_path())
+
+
+def _seq_critical(fn):
+    """目录锁串行化读改写；拿不到锁兜底直接跑一次（单进程内几乎不会到这）。"""
+    lock = _seq_lock_dir()
+    for _ in range(50):
+        try:
+            os.mkdir(lock)
+        except FileExistsError:
+            time.sleep(0.02)
+            continue
+        try:
+            return fn()
+        finally:
+            try:
+                os.rmdir(lock)
+            except OSError:
+                pass
+    return fn()
+
+
+def alloc_seq():
+    """领一个全局递增号，返回整数。写盘失败从 1 起也不抛。"""
+    def _():
+        n = _read_seq() + 1
+        _write_seq(n)
+        return n
+    try:
+        return _seq_critical(_)
+    except OSError:
+        log.warning("全局号源读写失败——本次用进程内临时号")
+        return _read_seq() + 1
+
+
+def note_seq(n):
+    """保证号源不小于 n（恢复旧任务后调用，避免新单领到老号前面）。"""
+    n = int(n or 0)
+    if n <= 0:
+        return
+    def _():
+        if n > _read_seq():
+            _write_seq(n)
+    try:
+        _seq_critical(_)
+    except OSError:
+        pass
+
+
+def _ticket_seq(name):
+    """票文件名里的全局号（去掉优先票 `!` 前缀后的第一段定长数字）。
+
+    老票第一段是纳秒时间戳；解析不出数字返回 None，排序/报数时跳过。
+    """
+    s = name[1:] if name.startswith("!") else name
+    head = s.split("-", 1)[0]
+    try:
+        return int(head)
+    except ValueError:
+        return None
+
+
+def ticket_ahead(gseq):
+    """全局号比 gseq 小的存活票数（「前面还有几张」的全局口径）。"""
+    gseq = int(gseq or 0)
+    if gseq <= 0:
+        return 0
+    n = 0
+    for name in _tickets():
+        s = _ticket_seq(name)
+        if s is not None and s < gseq:
+            n += 1
+    return n
+
+
+def register_ticket(gseq, priority=False):
+    """入队即占全局位，返回票路径；失败返回 ""（调用方退回纯抢占）。
+
+    文件名前缀是定长 20 位全局号，字典序即号序。优先票仍带 `!` 前缀，
+    排到所有普通票前面——漫画台独占通道的插队例外保留。
+    """
+    gseq = int(gseq or 0)
+    head = "!" if priority else ""
+    for _ in range(2):
+        fp = os.path.join(queue_dir(),
+                          "%s%020d-%08d-%s.ticket"
+                          % (head, gseq, os.getpid(), uuid.uuid4().hex[:8]))
+        try:
+            os.makedirs(queue_dir(), exist_ok=True)
+            with open(fp, "x", encoding="utf-8"):
+                pass
+            return fp
+        except FileExistsError:
+            continue
+        except OSError as e:
+            log.warning("全局排队号登记失败（%s）——本次退回纯抢占", e)
+            return ""
+    log.warning("全局排队号文件名连撞——本次退回纯抢占")
+    return ""
 
 
 def _sweep_tickets():
@@ -391,10 +532,13 @@ class Gate:
         return False
 
 
-def hold(label="", timeout=DEFAULT_WAIT, priority=False):
+def hold(label="", timeout=DEFAULT_WAIT, priority=False, ticket=""):
     """拿锁（阻塞直到拿到或超时）。返回 Gate；超时抛 TimeoutError。
 
     label 只用于日志/排查（`state/comfy.lock/owner.json` 里能看到「谁在跑」）。
+
+    `ticket`（2026-12-05 方案 A）：入队时已经登记好的全局票路径。传了就复用，
+    不传（老调用方 / 测试直接 hold）才在这儿现登一张，行为与从前一致。
 
     排队（2026-10-26）：进来先登记一张票，**队首才有资格 mkdir**。票在自己
     拿到锁时移交给 Gate（持锁期间留着），超时/异常路径在 finally 里摘掉——
@@ -406,16 +550,20 @@ def hold(label="", timeout=DEFAULT_WAIT, priority=False):
     """
     start = time.time()
     warned = False
-    ticket = ""
     ticket_tried = False
     swept_at = 0.0
+    # 票路径必须是字符串：测试替身 / 手搓 Job 上这一项可能是 Mock 或别的非串，
+    # 一律按「没带票」处理、由下面现登一张；否则 os.utime 收到 Mock 会崩掉 worker 线程。
+    if not isinstance(ticket, str):
+        ticket = ""
     try:
         while True:
             if not ticket_tried:
                 # 只试一次：登记失败（权限/磁盘）就老老实实退回纯抢占，
                 # 别每轮 POLL 都重试一遍把日志刷满。
                 ticket_tried = True
-                ticket = make_ticket(priority)
+                if not ticket:
+                    ticket = make_ticket(priority)
             if ticket:
                 _touch(ticket)              # 排队中也要刷，别被当僵尸
                 now = time.time()
@@ -646,6 +794,31 @@ def _live_pending_files():
     return out
 
 
+def _beat_tickets():
+    """刷本进程占着的排队票心跳（2026-12-05 方案 A）。
+
+    票改成入队即登记后，任务还在本地队列排队、worker 还没接手的这段空档，
+    没人刷票的 mtime，超过 TICKET_STALE 会被当成僵尸票清掉。这里跟 pending
+    计数同一个后台线程，每轮把本进程 pid 段的票摸一遍。持锁 / 排队等待中的票
+    本来就有各自的心跳在刷，这里重复摸一遍无害。
+    """
+    mine = "%08d" % os.getpid()
+    try:
+        names = os.listdir(queue_dir())
+    except OSError:
+        return
+    for name in names:
+        if not name.endswith(".ticket"):
+            continue
+        body = name[1:] if name.startswith("!") else name
+        parts = body.split("-")
+        if len(parts) >= 2 and parts[1] == mine:
+            try:
+                os.utime(os.path.join(queue_dir(), name), None)
+            except OSError:
+                pass
+
+
 def _beat_pending():
     """后台心跳：每 PENDING_BEAT 秒把自己那几个计数文件的 mtime 刷一下。
 
@@ -660,6 +833,7 @@ def _beat_pending():
                     fp = _pending_file(s)
                     if os.path.isfile(fp):
                         os.utime(fp, None)
+            _beat_tickets()
         except OSError:
             pass
 

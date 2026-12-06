@@ -1250,6 +1250,26 @@ class PromptTest(unittest.TestCase):
         self.assertIn("blue skirt", f)
         self.assertIn("blue pleated skirt", f)
 
+    def test_fix_prompt_audits_composition_occlusion(self):
+        """补正员要审构图与遮挡（2026-12-06 用户拍板）。
+
+        现场：用户要「面对面坐、画面下半部分全是桌子、不露腿」，补正员没动，
+        出图把女生的腿和短裤画了出来（`upper body` 配了 `blue sports shorts`，
+        模型为了露出短裤把画面拉远）。根因是模型不认自然语言长句，而补正员的
+        权限里没有「构图改写」这一类。这条钉住新加的那一节。
+        """
+        f = comic_agent._fix_system_prompt()
+        self.assertIn("构图与遮挡审计", f)
+        self.assertIn("被前景完全挡住", f)
+        self.assertIn("filling the bottom of the frame", f)
+        self.assertIn("sitting across the table from viewer", f)
+        self.assertIn("legs, thighs, bare legs, knees", f)
+        # 例外必须带边界：只改这一格画面行，账本与后续格照旧，不算换装
+        self.assertIn("只改这一格的 `画面:` 行", f)
+        self.assertIn("不算换装", f)
+        # 和第十八条的分工要写清，避免两条规则互相打架
+        self.assertIn("改构图，绝不删服饰", f)
+
     def test_narrator_lock_viewer_is_camera_body(self):
         """旁白锁 A（2026-10-12 晚拍板）：`标签:` 里的「我」＝观众＝镜头本体，
         不是女主的自称；她的内心走气泡（（女）前缀）+ 表情标签。"""
@@ -2136,6 +2156,118 @@ class FreeViewModeTest(unittest.TestCase):
                                   return_value=(True, "")) as chk:
             comic_agent.write_script("x", panels=1, pov_mode="free")
         self.assertEqual(chk.call_args.kwargs.get("pov_mode"), "free")
+
+
+class PovV2ModeTest(unittest.TestCase):
+    """POV 第一人称 V2 档（2026-12-05 用户新增第五档）。
+
+    用户拍板的是三件事：
+      1. **不动原 `pov` 档**——「我怕它到时候出什么问题，又得改来改去」，
+         所以 V2 是从原规则段**派生**出来的新档，原档一个字不改；
+      2. 在 V2 里追加三条：画外第三方只走旁白、反应向、服饰锚；
+      3. 群友漫画台和自己的跑图台都切到 V2。
+
+    这里钉死：
+      ① 原档 prompt 里没有 V2 的内容，`_POV_RULES_SECTION` 常量也没被改动；
+      ② V2 prompt 继承规则 14–20，并带上 21V2 / 22V2 / 23V2；
+      ③ 规范全文不裁 POV 章节，末尾追加 V2 补充章；
+      ④ 判据：V2 里第三方被写成气泡、`1other` 没配 `pov hands` 都要报，
+         而同样两段在 `pov` 档**不报**（原档行为不变）；
+      ⑤ 补正员 / 修订助手也切到 V2 版。
+    """
+
+    OK = ("# 标题：x\n\n## 01\n"
+          "画面: 1girl, solo, pov, black short hair, amber eyes, "
+          "red kimono top, white inner collar, red ribbon at chest, "
+          "red pleated skirt, white tabi, sitting, shrine\n"
+          "气泡: （女）下一位\n"
+          "标签1: 第一个许愿者要的是暴富\n")
+
+    OFFSTAGE_BUBBLE = ("# 标题：x\n\n## 01\n"
+                       "画面: 1girl, solo, pov, black short hair, "
+                       "red kimono top, white inner collar, red ribbon at "
+                       "chest, red pleated skirt, white tabi, shrine\n"
+                       "气泡: （许愿者B）我想胜过全世界\n"
+                       "标签1: 第二个许愿者开口了\n")
+
+    STRAY_OTHER = ("# 标题：x\n\n## 01\n"
+                   "画面: 1girl, 1other, pov, black short hair, "
+                   "red kimono top, white inner collar, red ribbon at "
+                   "chest, red pleated skirt, white tabi, shrine\n"
+                   "气泡: 一\n"
+                   "标签1: 有人在门口排队\n")
+
+    def test_original_pov_branch_is_untouched(self):
+        pov = comic_agent._system_prompt(3, pov_mode="pov")
+        self.assertIn("POV 视角硬规则（规则 14–20）开始", pov)
+        for kw in ("21V2", "22V2", "23V2", "画外第三方", "服饰锚"):
+            self.assertNotIn(kw, pov)
+        # 派生只发生在 V2 常量上，原常量本身不许被改写
+        self.assertNotIn("21V2", comic_agent._POV_RULES_SECTION)
+        self.assertIn("POV 视角硬规则（规则 14–20）开始",
+                      comic_agent._POV_RULES_SECTION)
+
+    def test_v2_inherits_and_appends_three_rules(self):
+        p = comic_agent._system_prompt(3, pov_mode="pov_v2")
+        # 规则 14–20 原样继承（抽查几处只有原文才有的句子）
+        self.assertIn("POV 第一人称 V2 硬规则", p)
+        for kw in ("pov hands", "female_pov", "1other", "镜头就是「我」的眼睛"):
+            self.assertIn(kw, p)
+        # 三条新口径各自的内核都在
+        self.assertIn("21V2", p)
+        self.assertIn("原样印到图上", p)      # 第三方气泡会被印到图上
+        self.assertIn("22V2", p)
+        self.assertIn("表情是本模式的命门", p)
+        self.assertIn("23V2", p)
+        self.assertIn("camisole", p)
+
+    def test_v2_keeps_spec_and_adds_chapter(self):
+        spec = comic_agent._story_spec_text("pov_v2")
+        self.assertIn("十一、镜头人称", spec)      # POV 章节不裁
+        self.assertIn("十一·V2", spec)             # 追加了 V2 章
+        self.assertIn("画外第三方不进画面", spec)
+        self.assertIn("服饰锚", spec)
+        # 对照组：free 仍然把那章裁掉（原行为不变）
+        self.assertNotIn("十一、镜头人称", comic_agent._story_spec_text("free"))
+
+    def test_check_flags_offstage_bubble_and_stray_other(self):
+        ok, why = comic_agent.check(self.OK, 1, pov_mode="pov_v2")
+        self.assertTrue(ok, why)
+        ok, why = comic_agent.check(self.OFFSTAGE_BUBBLE, 1, pov_mode="pov_v2")
+        self.assertFalse(ok)
+        self.assertIn("画外第三方", why)
+        ok2, why2 = comic_agent.check(self.STRAY_OTHER, 1, pov_mode="pov_v2")
+        self.assertFalse(ok2)
+        self.assertIn("1other", why2)
+
+    def test_new_judges_do_not_fire_in_original_pov(self):
+        """原档不许被带上新判据——用户明确要求「原来的提词不会被改变」。"""
+        kinds = {i["kind"] for i in
+                 comic_agent.collect_issues(self.OFFSTAGE_BUBBLE, pov_mode="pov")}
+        self.assertNotIn("offstage_bubble", kinds)
+        # 原档对 1other 无手本来就不报（这条要到 V2 才启用）
+        kinds2 = {i["kind"] for i in
+                  comic_agent.collect_issues(self.STRAY_OTHER, pov_mode="pov")}
+        self.assertNotIn("stray_other", kinds2)
+        v2 = {i["kind"] for i in
+              comic_agent.collect_issues(self.STRAY_OTHER, pov_mode="pov_v2")}
+        self.assertIn("stray_other", v2)
+
+    def test_offstage_bubbles_detector(self):
+        got = comic_agent.offstage_bubbles(self.OFFSTAGE_BUBBLE)
+        self.assertEqual(got, [("01", "许愿者B")])
+        # 词表里的说话人（女 / 我 / 妹妹 / 左女）都不算第三方
+        for legal in ("（女）一", "（我）一", "（妹妹）一", "（左女）一"):
+            t = self.OK.replace("（女）下一位", legal)
+            self.assertEqual(comic_agent.offstage_bubbles(t), [])
+
+    def test_fix_and_chat_prompt_follow_v2(self):
+        for fn in (comic_agent._fix_system_prompt, comic_agent._chat_system_prompt):
+            v2 = fn("pov_v2")
+            self.assertIn("21V2", v2)
+            self.assertIn("画外第三方", v2)
+            # 原档对照：不许被污染
+            self.assertNotIn("21V2", fn("pov"))
 
 
 class ThirdViewModeTest(unittest.TestCase):

@@ -149,6 +149,26 @@
     } catch (e) { return false; }
   }
 
+  // flex 的 gap：`CSS.supports("gap","1rem")` 这招不准——grid 的 gap 在
+  // Chrome 57 就有了，老内核也会答「支持」，但 flex 容器上的 gap 要 84+。
+  // 只能真摆一个 flex 容器量两个子元素的实际间距（2026-12-06 加）。
+  function flexGapOK() {
+    try {
+      var d = document.createElement("div");
+      d.style.cssText = "display:flex;gap:10px;position:absolute;" +
+                        "left:-9999px;top:0;visibility:hidden;";
+      var a = document.createElement("i"), b = document.createElement("i");
+      a.style.cssText = "width:10px;height:10px;display:block;flex:none;";
+      b.style.cssText = a.style.cssText;
+      d.appendChild(a); d.appendChild(b);
+      document.body.appendChild(d);
+      var ok = b.getBoundingClientRect().left -
+               a.getBoundingClientRect().left > 15;
+      document.body.removeChild(d);
+      return ok;
+    } catch (e) { return false; }
+  }
+
   function run() {
     rows = { view: [], css: [], api: [], env: [] };
 
@@ -183,11 +203,14 @@
     var feats = [
       ["CSS 变量 var()", "color", "var(--x)", "--x"],
       ["CSS Grid", "display", "grid"],
-      ["flex 的 gap", "gap", "1rem"],
+      ["flex 的 gap", "gap", "1rem", flexGapOK],
       ["dvh 单位", "height", "100dvh"],
       ["env(safe-area-inset-*)", "padding-bottom", "env(safe-area-inset-bottom)"],
       ["position: fixed", "position", "fixed"],
       ["aspect-ratio", "aspect-ratio", "1 / 1"],
+      // 2026-12-06 补：跑图台抽卡卡片的词条色靠它，Chrome 111 以下全失效
+      // （薛定谔的猫 1379675234 报「卡片没正常显示」就是这条 + flex gap）。
+      ["color-mix()", "color", "color-mix(in srgb, red 50%, blue)"],
       ["@supports", null, null]
     ];
     feats.forEach(function (f) {
@@ -200,7 +223,8 @@
         add("css", f[0], yn(ok)[0], yn(ok)[1]);
         return;
       }
-      var r = yn(cssSupports(f[1], f[2]));
+      // f[3] 是自定义实测函数（目前只有 flex gap 用），没有就走 CSS.supports
+      var r = yn(typeof f[3] === "function" ? f[3]() : cssSupports(f[1], f[2]));
       add("css", f[0], r[0], r[1]);
     });
 

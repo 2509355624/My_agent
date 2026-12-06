@@ -103,6 +103,11 @@
     display: inline-block; padding: 1px 6px; border-radius: 4px;
     background: var(--bg-input); color: var(--text-dim); font-size: 11px;
   }
+  .seat {
+    display: inline-block; padding: 1px 8px; border-radius: 10px;
+    background: rgba(74,222,128,.14); color: var(--success);
+    font-size: 11px; font-weight: 600; white-space: nowrap;
+  }
   .meta-id {
     display: inline-block; margin-top: 2px;
     font-size: 10px; color: var(--text-mute);
@@ -243,24 +248,20 @@ h1 { font-size: 20px; }
   </div>
 
   <div class="card page-panel" data-panel="jobs">
-    <h2>生图队列 · QQ 进程</h2>
-    <div class="hint">两条进程内队列（QQ bot / 网页端）各自串行，跨进程靠 ComfyUI 独占锁排先后。</div>
+    <h2>本地卡队列 · 全局 FIFO（QQ + 网页）</h2>
+    <div class="hint">两条进程内队列已按全局票号合并成一条，号位即全局先后。「采样中」=已提交到 ComfyUI；「等锁」=worker 已取到、正等独占锁；「排队」=还在本地队列里。「已等」从入队算起（含排队和等锁），「已跑」从 ComfyUI 收下这张、开始采样算起。「等锁」还没开始画，所以「已跑」是「—」。</div>
     <table>
       <thead>
-        <tr>
-          <th>目标</th><th>渠道</th><th>已等</th><th>前面</th><th>提示词</th>
-        </tr>
+        <tr><th>来源</th><th>目标</th><th>渠道</th><th>已等</th><th>已跑</th><th>号位</th><th>状态</th><th>提示词</th></tr>
       </thead>
-      <tbody id="tbodyJobs"></tbody>
+      <tbody id="tbodyLocalJobs"></tbody>
     </table>
-    <h2 style="margin-top:16px">生图队列 · 网页端（跑图台 / 漫画台 / moss 漫画）</h2>
+    <h2 style="margin-top:16px">云端通道（NAI，不抢本地卡）</h2>
     <table>
       <thead>
-        <tr>
-          <th>来源</th><th>渠道</th><th>已等</th><th>前面</th><th>提示词</th>
-        </tr>
+        <tr><th>来源</th><th>目标</th><th>渠道</th><th>已等</th><th>已跑</th><th>提示词</th></tr>
       </thead>
-      <tbody id="tbodyWebJobs"></tbody>
+      <tbody id="tbodyNaiJobs"></tbody>
     </table>
   </div>
 </div>
@@ -322,69 +323,80 @@ function renderSessions(list) {
   }
 }
 
-function renderJobs(jobs) {
-  var tbody = document.getElementById("tbodyJobs");
+function collectLocal(snap, src) {
+  var out = [];
+  if (snap && snap.running) out.push({ j: snap.running, running: true, src: src });
+  (snap && snap.queued || []).forEach(function (j) {
+    out.push({ j: j, running: false, src: src });
+  });
+  return out;
+}
+
+function renderLocalQueue(d) {
+  var tbody = document.getElementById("tbodyLocalJobs");
   tbody.innerHTML = "";
-  var rows = [];
-  if (jobs && jobs.running) rows.push([jobs.running, true]);
-  (jobs && jobs.queued || []).forEach(function (j) { rows.push([j, false]); });
-  // 云端通道（NAI）有自己的队列和 worker（2026-10-03 拆出来的），
-  // 它的 running 是列表——并发 NAI_CONCURRENCY 个。
-  if (jobs && jobs.nai) {
-    (jobs.nai.running || []).forEach(function (j) { rows.push([j, true]); });
-    (jobs.nai.queued || []).forEach(function (j) { rows.push([j, false]); });
-  }
+  // QQ 进程快照 + 网页进程快照的本地卡任务，合并成一条全局队列
+  var rows = collectLocal(d.jobs, "QQ").concat(collectLocal(d.web, "网页"));
+  // 按全局票号升序；老格式没号(0)排末尾，同号按已等时长兜底
+  rows.sort(function (a, b) {
+    var ga = a.j.gseq || 0, gb = b.j.gseq || 0;
+    if (ga !== gb) return ga - gb;
+    return (a.j.age || 0) - (b.j.age || 0);
+  });
   if (!rows.length) {
-    tbody.innerHTML = '<tr><td colspan="5" class="empty">队列空闲</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="8" class="empty">本地卡队列空闲</td></tr>';
     return;
   }
-  rows.forEach(function (pair) {
-    var j = pair[0], isRunning = pair[1];
+  rows.forEach(function (pair, idx) {
+    var j = pair.j, running = pair.running;
     var tr = document.createElement("tr");
-    var prefix = j.target === "private" ? "私聊 " : "群 ";
-    var who = prefix + (j.name || j.target_id);
+    var prefix = j.target === "private" ? "私聊 " : (j.target === "group" ? "群 " : "");
+    var who = prefix + (j.name || j.target_id || j.src || "");
     var whoHtml = esc(who);
-    if (j.name) whoHtml += '<br><span class="meta-id">' + esc(j.target_id) + '</span>';
-    var cloud = (j.skill || "").indexOf("nai") === 0;
+    if (j.name && j.target_id) whoHtml += '<br><span class="meta-id">' + esc(j.target_id) + '</span>';
+    // 状态：有 ComfyUI 提交编号 = 采样中；running 但没提交 = 等锁；其余排队
+    var stateTag;
+    if (running && j.pid) stateTag = '<span class="tag" style="color:var(--success)">采样中</span>';
+    else if (running) stateTag = '<span class="tag" style="color:var(--warn)">等锁</span>';
+    else stateTag = '<span class="tag">排队</span>';
     tr.innerHTML =
+      '<td class="who">' + esc(pair.src) + '</td>' +
       '<td class="who">' + whoHtml + '</td>' +
-      '<td class="st">' + esc(j.skill || "—") +
-        (cloud ? ' <span class="tag">云端</span>' : '') +
-        (isRunning ? ' <span class="tag">进行中</span>' : '') + '</td>' +
+      '<td class="st">' + esc(j.skill || "—") + '</td>' +
       '<td class="num">' + fmtAgo(j.age) + '</td>' +
-      '<td class="num">' + (isRunning ? "—" : (j.ahead + " 张")) + '</td>' +
+      '<td class="num">' + fmtAgo(j.run || null) + '</td>' +
+      '<td class="num"><span class="seat">' + (idx + 1) + ' 号位</span></td>' +
+      '<td class="st">' + stateTag + '</td>' +
       '<td class="preview">' + (j.prompt ? esc(j.prompt) : "—") + '</td>';
     tbody.appendChild(tr);
   });
 }
 
-function renderWebJobs(web) {
-  var tbody = document.getElementById("tbodyWebJobs");
+function renderNaiQueue(d) {
+  var tbody = document.getElementById("tbodyNaiJobs");
   tbody.innerHTML = "";
   var rows = [];
-  if (web && web.running) rows.push([web.running, true]);
-  (web && web.queued || []).forEach(function (j) { rows.push([j, false]); });
-  // 云端通道（NAI）在网页端进程里也有自己的并发队列
-  if (web && web.nai) {
-    (web.nai.running || []).forEach(function (j) { rows.push([j, true]); });
-    (web.nai.queued || []).forEach(function (j) { rows.push([j, false]); });
-  }
+  [["QQ", d.jobs], ["网页", d.web]].forEach(function (pair) {
+    var src = pair[0], snap = pair[1] && pair[1].nai;
+    if (!snap) return;
+    (snap.running || []).forEach(function (j) { rows.push({ j: j, running: true, src: src }); });
+    (snap.queued || []).forEach(function (j) { rows.push({ j: j, running: false, src: src }); });
+  });
   if (!rows.length) {
-    tbody.innerHTML = '<tr><td colspan="5" class="empty">网页端队列空闲</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="6" class="empty">云端通道空闲</td></tr>';
     return;
   }
   rows.forEach(function (pair) {
-    var j = pair[0], isRunning = pair[1];
+    var j = pair.j;
     var tr = document.createElement("tr");
-    // 来源标签由后端算好（moss漫画 / 漫画台 / 换装 / 扮演配图 / 网页），
-    // 前端不再猜 —— 入队特征只有后端知道全。
+    var prefix = j.target === "private" ? "私聊 " : (j.target === "group" ? "群 " : "");
+    var who = prefix + (j.name || j.target_id || j.src || "");
     tr.innerHTML =
-      '<td class="who">' + esc(j.src || "网页") + '</td>' +
-      '<td class="st">' + esc(j.skill || "—") +
-        ((j.skill || "").indexOf("nai") === 0 ? ' <span class="tag">云端</span>' : '') +
-        (isRunning ? ' <span class="tag">进行中</span>' : '') + '</td>' +
+      '<td class="who">' + esc(pair.src) + '</td>' +
+      '<td class="who">' + esc(who) + '</td>' +
+      '<td class="st">' + esc(j.skill || "—") + '</td>' +
       '<td class="num">' + fmtAgo(j.age) + '</td>' +
-      '<td class="num">' + (isRunning ? "—" : (j.ahead + " 张")) + '</td>' +
+      '<td class="num">' + fmtAgo(j.run || null) + '</td>' +
       '<td class="preview">' + (j.prompt ? esc(j.prompt) : "—") + '</td>';
     tbody.appendChild(tr);
   });
@@ -446,8 +458,8 @@ async function refresh() {
   }
 
   renderSessions(d.sessions);
-  renderJobs(d.jobs);
-  renderWebJobs(d.web);
+  renderLocalQueue(d);
+  renderNaiQueue(d);
 }
 
 refresh();

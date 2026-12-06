@@ -97,17 +97,31 @@ def set_model_override(model_id):
 def current_model():
     """本线程此刻真正会用哪个模型（白名单里的那条记录）。
 
-    优先级：玩家在本线程自选的白名单模型 → **跟随管理页「全局文本模型调度」**。
+    优先级：玩家在本线程自选的白名单模型 → **公用中转站（免费）**。
 
-    2026-12-02 起不再回落到写死的 PERSONA_MODEL_DEFAULT：那条钉在中转站上，
-    前台已经切到 DeepSeek 官方，角色扮演/编剧/记忆提炼照样去撞中转站——
-    12:09 那次 401 就是这么把一整批压缩记忆丢掉的。空 provider 表示「跟随全局」，
-    llm_bridge 见到空值就不会覆盖链头，由 candidates() 用全局槽。
+    2026-12-02 曾改成「跟随全局文本模型调度」，但全局槽后来被设成了站主付费
+    的官方 DeepSeek，等于所有没自选模型的人每轮都在烧站主的钱（2026-12-05
+    实测：一天网页扮演 1.92 元，398 次调用全落在 deepseek/deepseek-flash）。
+    现在固定落公用中转站：中转站挂了就 503 弹「接一个你自己的模型」，
+    绝不再默认落到官方。
+
+    选了付费官方那条的玩家，必须余额 > 0 才真的走官方；余额 0 直接回落
+    公用中转站（后端兜底，防止前端缓存了旧的 model 值）。
     """
     got = persona_model_of(getattr(_MODEL_LOCAL, "model", ""))
-    if got:
+    if got and not got.get("paid"):
         return got
-    return {"id": "", "label": "跟随全局", "provider": ""}
+    if got:
+        try:
+            from app.features.persona import billing as persona_billing
+            if persona_billing.paid_enabled():
+                return got
+        except Exception:                # noqa: BLE001  账本挂了按没余额处理
+            pass
+    public = persona_model_of(PERSONA_MODEL)
+    if public:
+        return public
+    return {"id": "", "label": "公用中转站", "provider": PERSONA_PROVIDER}
 
 
 def display_model():

@@ -20,10 +20,14 @@ AI 它自己去判断」「没有兜底没有问题。因为大模型它自己�
      ⚠️ 2026-10-10 起**默认渠道 `silver` 不再落在这条上**——它进了锁构图组
      （`_I2I_LLLITE_SKILLS`），所以「引用图 + 不点名渠道」现在能直接跑通；
   4. 「什么时候该传」只写在文案里（工具描述 / `_TOOL_HINTS` / direct_gen 两个
-     模板）。2026-10-11 口径再翻转：**明说「图生图 / 照着画 / 复刻」才填
-     `source_image`**（渠道不变，LLLite 锁住构图）；**引用 / 附图 + 只是提需求
-     = 照这张改词重画、不垫图**。只有「在这张图上改」那条路依旧只给 qwen。
-     动漫档的**垫图重绘**已经从文案里撤掉，但后端 `_I2I_SKILLS` 照旧放行。
+     模板）。**2026-12-05 二次拍板：默认一律不垫图**——引用 / 附图只当看图 +
+     反推提示词的素材，出图走文生图重新画；**只有原话明确要在原图上改**（图生图 /
+     垫图 / 在这张上改 / 照着画 / 复刻 / 改这张）才填 `source_image`；
+     **唯一自动例外**是「修复 / 修清楚 / 去糊」→ `qwen-restore`。
+     改文字、转真人、点名 Qwen / 极光、细化质感、换画风都不再单独构成垫图理由。
+     **2026-12-05 三度收紧：后端也一起关**——`_I2I_SKILLS` 只剩 qwen 两个 +
+     `krea2-jiguang`，动漫档 / silver 系 / rs29 / anima 系的垫图全部封存，填了
+     一律降级文生图（见文件末尾 `BackendSealedTest`）。
 
 （文件名还叫 `test_image_i2i_gate.py`：里面已经没有任何 gate 了。改名要删旧
 文件，按规矩得先经用户点头，所以先把名字留着、内容换成新契约。）
@@ -216,13 +220,15 @@ class CapabilityRefusalTest(unittest.TestCase):
 
 
 class PromptSurfaceTest(unittest.TestCase):
-    """闸拆了，口径就得在文案里说死——四处文案跟「交 AI 判」这条边界一起改。
+    """闸拆了，口径就得在文案里说死（2026-12-05 二次拍板：**默认不垫图**）。
 
-    钉的是**新口径**（2026-10-11 再翻转：明说「图生图 / 照着画 / 复刻」才填
-    `source_image`、渠道不用改；**引用 / 附图 + 只是提需求 = 照这张改词重画、
-    不垫图**；只有「只改一处、其余原样」才走 qwen 系），以及**旧口径不许回来**：
-    「两条入口」「默认走动漫重绘」「引用图要画就填」那套是旧口径的产物，
-    留着就是教模型去垫一张人家没让垫的图。
+    钉的是新口径：引用 / 附图只当「看图 + 反推提示词」的素材，出图走文生图重新画；
+    **只有原话明确要在原图上改**（图生图 / 垫图 / 在这张上改 / 照着画 / 复刻 / 改这张）
+    才传 `source_image`；**唯一自动例外**是「修复 / 修清楚 / 去糊」。
+
+    旧口径不许回来：把「改文字 / 转真人 / 点名 Qwen / 细化质感 / 换画风」当成
+    自动垫图理由那几句，留着就是教模型去垫一张人家没让垫的图（2026-12-05
+    怀远那次 anima-real 垫图翻车的直接成因）。
     """
 
     @staticmethod
@@ -239,53 +245,48 @@ class PromptSurfaceTest(unittest.TestCase):
         props = gi.tool["parameters"]["properties"]
         return self._flat(props[name]["description"])
 
-    def test_hints_teach_both_paths(self):
+    def test_hints_teach_default_no_i2i(self):
         h = self._hints()
         self.assertTrue(h, "generate_image 的使用提示不见了")
-        for key in ("`source_image` 明说「图生图」才传",
-                    # 2026-10-17 用户拍板「图生图就走 qwen 这一条路」：
-                    # 原渠道 / 点名渠道都没有时配 qwen，不再是「渠道不用改」
-                    "两样都没有就配",
-                    # 2026-10-11：引用 / 附图 + 只是提需求 = 改词重画，不垫图
-                    "照这张改词重画",
-                    "只是让你看图点评",
-                    "没有骨架",
-                    # 2026-10-10：口径翻转后 qwen 那条降级成「只改一处」的编辑路
-                    "qwen 系两条路",
-                    "`skill=qwen-hd`",
-                    "动漫档（anima_* / hd_*）的垫图重绘已从用法里撤掉",
+        for key in ("引用图默认不垫图",
+                    "只当「看图 + 反推提示词」的素材",
+                    "都走这条文生图重画",
+                    "只有原话明确要在原图上改才传 1",
+                    "只是让你看图点评 / 反推提示词",
+                    # 修复是唯一保留的自动例外
+                    "qwen-restore",
                     "1~2 分钟"):
             self.assertIn(key, h)
         # 旧口径不许回来
-        self.assertNotIn("要画就填", h)
+        for dead in ("只有这几类才垫图", "点名极光」垫图重画"):
+            self.assertNotIn(dead, h)
 
     def test_source_image_param_teaches_the_same(self):
         p = self._param("source_image")
-        for key in ("明说「图生图」才填", "两样都没有就配",
-                    "只是提需求", "沿用原渠道文生图重画",
-                    "只改一处", "`skill=qwen_image_v1`",
-                    "只是让你看图点评", "没有骨架", "用法上已撤掉"):
+        for key in ("默认不填（2026-12-05 二次拍板）",
+                    "只有原话明确要在原图上改才填 1",
+                    "图生图 / 垫图 / 在这张上改 / 照着画 / 复刻 / 改这张",
+                    "保留的唯一自动例外",
+                    "修复 / 修清楚 / 去糊",
+                    "skill=qwen-restore",
+                    # 2026-12-05 三度收紧：渠道白名单只剩三个
+                    "能垫图的只有三个（2026-12-05 三度收紧）",
+                    "silver / silver-hd / hd_3_* / rs29 / anima 系",
+                    "填了会被退回文生图"):
             self.assertIn(key, p)
         self.assertNotIn("要画就填", p)
+        # 「换画风就自动垫图」这条也撤了（换画风现在连垫图渠道都没了）
+        self.assertIn("想「在这张上换画风」也不再垫图", p)
 
     def test_direct_gen_templates_teach_the_same(self):
+        """两份模板都要说「默认不垫图 + 明说才垫 + 修复例外」。"""
         for name in ("_MASTER_TEMPLATE", "_REVISE_TEMPLATE"):
             text = self._flat(getattr(direct_gen, name))
-            self.assertIn("【图生图：明说才垫", text, name)
-            # 新口径那半句：引用 / 附图 + 只提需求 = 改词重画，不垫图
-            self.assertIn("照这张改词重画", text, name)
-            self.assertNotIn("引用/附图 + 要画", text, name)
-            self.assertIn("qwen 图生图", text, name)
-        # 明说垫图时渠道怎么走，两份模板的落点不同：
-        #   _MASTER_TEMPLATE 是**没图轮**，① 那句只是兜住「用户嘴上说图生图
-        #   但没给图」，照旧「渠道不用改」；
-        #   _REVISE_TEMPLATE 是**带图轮**，2026-10-17 起改成「沿用原渠道 /
-        #   用户点名渠道，两样都没有（或原渠道没骨架）才落 qwen_image_v1」——
-        #   用户拍板把 10-06 的「图生图只走 qwen 这一条路」改回来。
-        self.assertIn("渠道不用改", self._flat(direct_gen._MASTER_TEMPLATE))
-        revise = self._flat(direct_gen._REVISE_TEMPLATE)
-        self.assertIn("沿用原渠道或用户点名的渠道", revise)
-        self.assertIn("qwen_image_v1", revise)
+            self.assertIn("默认不垫图", text, name)
+            self.assertIn("只有原话明确要在原图上改才垫图", text, name)
+            self.assertIn("唯一自动例外", text, name)
+            self.assertIn("修复", text, name)
+            self.assertNotIn("只有这几类才垫图", text, name)
 
     def test_retired_wording_stays_out(self):
         surfaces = (self._hints(), self._param("source_image"),
@@ -296,35 +297,39 @@ class PromptSurfaceTest(unittest.TestCase):
                 self.assertNotIn(dead, text)
 
 
-class BackendUnchangedTest(unittest.TestCase):
-    """「关掉 Anima 的图生图」= 提示词里不写它，**不是**后端把能力删了。
+class BackendSealedTest(unittest.TestCase):
+    """2026-12-05 拍板翻转：这次**后端也关**。
 
-    用户原话：「关掉其实很简单，就提示词里面跟 AI 说一下就行了，你不需要后端
-    这边去关，你只要提示词不要有这个 Anima 就行了。」所以这里钉住后端没被顺手
-    拆掉：动漫档的垫图骨架照旧在放行名单里，重绘强度还是那个实测值。
+    前一天的口径是「只改提示词、后端别动」（用户当时说关掉其实很简单，提示词里
+    跟 AI 说一声就行）。但群友实测踩坑——模型没按提示词走的时候照样垫了图，
+    出来一张废一张。所以这次直接把 `_I2I_SKILLS` 收到 qwen 两个 + 极光，
+    其余渠道填 `source_image` 一律退回文生图。
+    骨架文件**一个没删**，要开回来把名字加回元组即可。
     """
 
-    def test_anima_i2i_capability_is_still_declared(self):
-        self.assertIn("anima_clear", gi._I2I_SKILLS)
-        self.assertIn("hd_2_gloss", gi._I2I_SKILLS)
-        self.assertIn("qwen_image_v1", gi._I2I_SKILLS)
+    def test_only_qwen_and_jiguang_can_take_a_source_image(self):
+        self.assertEqual(
+            gi._I2I_SKILLS,
+            ("qwen_image_v1", "qwen-restore", "krea2-jiguang"))
 
-    def test_hd_3_now_goes_through_the_lllite_route(self):
-        """三档 2026-10-10 起给了 i2i——但走的是**锁构图**那条，不是垫图重绘。
+    def test_anima_and_lllite_skills_are_sealed(self):
+        for skill in ("anima_clear", "hd_2_gloss", "anima-line", "anima-real",
+                      "anima-2s", "rs29", "silver", "silver-hd"):
+            self.assertNotIn(skill, gi._I2I_SKILLS)
 
-        当年「不给」的理由（1.5× + 二段 10 步 ≈ 150 秒）是在 3060 笔记本上量的；
-        5070 上实测 ~50 秒，用户明确要求上。`_I2I_ANIMA_SKILLS`（垫图重绘那 12 份）
-        里**依旧没有**它——两组的骨架形状正好相反。
-        """
+    def test_hd_3_skills_are_sealed_too(self):
+        """三档当年走的是**锁构图**那条（LLLite，不垫图），现在一起封存。"""
         for style in ("clear", "soft", "gloss", "curvy"):
             skill = "hd_3_" + style
-            self.assertIn(skill, gi._I2I_SKILLS)
+            self.assertNotIn(skill, gi._I2I_SKILLS)
+            # 封存表本身还在，回滚时能直接用
             self.assertIn(skill, gi._I2I_LLLITE_SKILLS)
             self.assertNotIn(skill, gi._I2I_ANIMA_SKILLS)
 
     def test_redraw_strength_unchanged(self):
-        """垫图重绘那 12 档的强度没动。**锁构图那 6 档不吃这个数**（denoise 写死 1）。"""
+        """`I2I_DENOISE` 没动：极光垫图仍按 0.6 走。**锁构图那 6 档不吃这个数**。"""
         self.assertEqual(0.6, gi.I2I_DENOISE)
+        self.assertEqual({"qwen_image_v1": 1.0}, gi.I2I_DENOISE_BY_SKILL)
 
 
 if __name__ == "__main__":

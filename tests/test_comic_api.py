@@ -27,6 +27,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.features.comic import portrait as comic_portrait
+from app.features.comic import quota as comic_quota
 from app.features.comic import render_opts as comic_render_opts
 from app.features.comic import routes as comic_api
 from app.features.comic import comic
@@ -131,8 +132,23 @@ class ComicScriptApiTest(unittest.TestCase):
             self._wait(d["job"])
         self.assertIs(m.call_args.kwargs.get("no_search"), True)
 
+    def test_friend_cannot_turn_search_back_on(self):
+        """群友版写死不查库（2026-12-05 用户拍板）：前端传 false 也不算数。"""
+        fake = {"text": GOOD_SCRIPT, "issues": [], "diff": [], "adopted": False,
+                "status": "nochange", "warnings": [], "audit": [],
+                "skipped": False, "model": ""}
+        with mock.patch.object(comic_api, "_qq", return_value="546587874"), \
+                mock.patch.object(comic_quota, "limits",
+                                  return_value={"script": 99, "max_panels": 30}), \
+                mock.patch.object(comic_agent, "write_script",
+                                  return_value=GOOD_SCRIPT) as m, \
+                mock.patch.object(comic_agent, "fix_script", return_value=fake):
+            d = self._post(panels=1, no_search=False)
+            self._wait(d["job"])
+        self.assertIs(m.call_args.kwargs.get("no_search"), True)
+
     def test_skip_search_can_be_turned_off(self):
-        """显式传 false 才走原来的查库流程（前端取消勾选）。"""
+        """显式传 false 才走原来的查库流程（站主页面取消勾选）。"""
         with mock.patch.object(comic_agent, "write_script",
                                return_value=GOOD_SCRIPT) as m:
             d = self._post(panels=1, no_search=False)
@@ -147,11 +163,19 @@ class ComicScriptApiTest(unittest.TestCase):
             self._wait(d["job"])
         self.assertIs(m.call_args.kwargs.get("no_search"), False)
 
-    def test_pov_mode_defaults_to_pov(self):
-        """不传视角模式 = POV（与 2026-10-22 之前的行为完全一致）。"""
+    def test_pov_mode_defaults_to_v2(self):
+        """不传视角模式 = V2（2026-12-05 用户拍板换的默认档；V1 仍可显式选）。"""
         with mock.patch.object(comic_agent, "write_script",
                                return_value=GOOD_SCRIPT) as m:
             d = self._post(panels=1)
+            self._wait(d["job"])
+        self.assertEqual(m.call_args.kwargs.get("pov_mode"), "pov_v2")
+
+    def test_pov_v1_can_still_be_chosen(self):
+        """原版 POV 只是不再是默认，显式选它必须原样传下去。"""
+        with mock.patch.object(comic_agent, "write_script",
+                               return_value=GOOD_SCRIPT) as m:
+            d = self._post(panels=1, pov_mode="pov")
             self._wait(d["job"])
         self.assertEqual(m.call_args.kwargs.get("pov_mode"), "pov")
 
@@ -236,13 +260,31 @@ class ComicScriptApiTest(unittest.TestCase):
                   encoding="utf-8") as fh:
             self.assertEqual(_json.load(fh)["pov_mode"], "third")
 
-    def test_unknown_pov_mode_falls_back_to_pov(self):
-        """认不出来的值一律退回 pov——默认永远走保守那一侧。"""
+    def test_pov_v2_is_a_valid_mode(self):
+        """V2 是独立第五档：要原样传给编剧 / 补正，并落盘（不能被退回 pov）。"""
+        fake = {"text": GOOD_SCRIPT, "issues": [], "diff": [], "adopted": False,
+                "status": "nochange", "warnings": [], "audit": [],
+                "skipped": False, "model": ""}
+        with mock.patch.object(comic_agent, "write_script",
+                               return_value=GOOD_SCRIPT) as w, \
+                mock.patch.object(comic_agent, "fix_script",
+                                  return_value=fake) as f:
+            d = self._post(panels=1, pov_mode="pov_v2")
+            self._wait(d["job"])
+        self.assertEqual(w.call_args.kwargs.get("pov_mode"), "pov_v2")
+        self.assertEqual(f.call_args.kwargs.get("pov_mode"), "pov_v2")
+        import json as _json
+        with open(os.path.join(self.tmp, "C20261011-01", "mode.json"),
+                  encoding="utf-8") as fh:
+            self.assertEqual(_json.load(fh)["pov_mode"], "pov_v2")
+
+    def test_unknown_pov_mode_falls_back_to_v2(self):
+        """认不出来的值一律退回默认档（2026-12-05 起默认是 pov_v2）。"""
         with mock.patch.object(comic_agent, "write_script",
                                return_value=GOOD_SCRIPT) as m:
             d = self._post(panels=1, pov_mode="乱写")
             self._wait(d["job"])
-        self.assertEqual(m.call_args.kwargs.get("pov_mode"), "pov")
+        self.assertEqual(m.call_args.kwargs.get("pov_mode"), "pov_v2")
 
     def test_prev_story_forwarded(self):
         """接上一集：后端抽它的气泡+旁白当前情，画面行不许带进去。

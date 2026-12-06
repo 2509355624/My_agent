@@ -716,23 +716,25 @@ assert.equal(again, 1, "同一颗重画按钮连点只收一次");
             capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_inflight_limit_restored_to_five(self):
+    def test_inflight_limit_restored_to_cap(self):
+        from app.features.image import jobs as image_jobs
         api = os.path.join(ROOT, "app", "features", "qq", "friend_api.py")
         with open(api, encoding="utf-8") as f:
             py = f.read()
-        self.assertIn("PER_INFLIGHT = 5", py)
+        self.assertIn("PER_INFLIGHT = 2", py)
         # 群友页不自己写判定，两处都读 jobs 的同一口径，提示也共用。
         self.assertIn("image_jobs.inflight_limit()", py)
         self.assertIn("image_jobs.inflight_busy_text", py)
         jobs = os.path.join(ROOT, "app", "features", "image", "jobs.py")
         with open(jobs, encoding="utf-8") as f:
-            py = f.read()
-        self.assertIn("MAX_INFLIGHT = 5", py)
+            jp = f.read()
+        self.assertEqual(image_jobs.MAX_INFLIGHT, 2,
+                         "唯一规则：一个会话最多同时在途 2 张")
         # 2026-11-25 用户拍板：高峰时段那条整条删掉（10–12 / 22–24 收紧到 1
-        # 是后加的，之前从来没有）。现在任何时间都是 5 张。
-        self.assertNotIn("PEAK_WINDOWS", py)
-        self.assertNotIn("早高峰", py)
-        self.assertIn("if cur >= chan.max_inflight and not priority:", py)
+        # 是后加的，之前从来没有）。现在任何时间都跟随 MAX_INFLIGHT。
+        self.assertNotIn("PEAK_WINDOWS", jp)
+        self.assertNotIn("早高峰", jp)
+        self.assertIn("if cur >= chan.max_inflight and not priority:", jp)
 
     def test_download_has_no_panel_and_failure_is_one_line(self):
         hide = _read("js/hide.js")

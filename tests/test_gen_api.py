@@ -41,17 +41,19 @@ class ChannelsTest(unittest.TestCase):
     def setUp(self):
         self.c = main.app.test_client()
 
-    def test_list_includes_nai_and_local_channels_require_workflow(self):
+    def test_list_hides_the_sealed_nai_channels(self):
+        """2026-12-06 封存：NAI 账号停用，跑图台不再列 nai / nai_wide。
+
+        「隐藏不是删除」——`app/features/image/nai.py`、jobs 里的云端分支、
+        管理页那边的白名单配置全都还在，把 `config.NAI_VISIBLE` 改回 True
+        就整条回来（那时这条测试也要跟着改回原样）。
+        """
         d = self.c.get("/api/gen/channels").get_json()
         self.assertTrue(d["ok"])
         by_id = {c["id"]: c for c in d["channels"]}
         self.assertIn("silver", by_id)
-        self.assertIn("nai", by_id)
-        self.assertIn("nai_wide", by_id)
-        self.assertTrue(by_id["nai"]["cloud"])
-        self.assertTrue(by_id["nai_wide"]["cloud"])
-        self.assertIn("竖版", by_id["nai"]["summary"])
-        self.assertIn("横版", by_id["nai_wide"]["summary"])
+        self.assertNotIn("nai", by_id)
+        self.assertNotIn("nai_wide", by_id)
         for cid, meta in by_id.items():
             if meta.get("cloud"):
                 continue
@@ -97,6 +99,21 @@ class SubmitTest(unittest.TestCase):
         self.assertEqual(r.status_code, 400)
         self.assertIn("太长", r.get_json()["error"])
 
+    def test_artist_prefix_is_ignored_on_local_channels(self):
+        """画师串只对 NAI 有意义；本机渠道带了也不能漏进 prompt。
+
+        （NAI 那一半在 2026-12-06 封存后没法测了——跑图台不再受理 nai 渠道。）
+        """
+        def finish(job):
+            job["state"] = "done"
+
+        with mock.patch.object(gen_api, "_run", side_effect=finish):
+            r = self._submit(skill="silver", prompt="1girl, solo",
+                             artist_prefix="@must_not_leak")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["job"]["prompt"], "1girl, solo")
+
+    @unittest.skip("2026-12-06 NAI 封存：跑图台不再受理 nai；恢复 NAI_VISIBLE 后去掉本行")
     def test_artist_prefix_is_accepted_only_for_nai(self):
         def finish(job):
             job["state"] = "done"
@@ -116,6 +133,7 @@ class SubmitTest(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.get_json()["job"]["prompt"], "1girl, solo")
 
+    @unittest.skip("2026-12-06 NAI 封存：跑图台不再受理 nai；恢复 NAI_VISIBLE 后去掉本行")
     def test_artist_prefix_too_long_is_400(self):
         r = self._submit(skill="nai", artist_prefix="x" * (gen_api._NAI_PREFIX_MAX + 1))
         self.assertEqual(r.status_code, 400)
@@ -160,6 +178,7 @@ class SubmitTest(unittest.TestCase):
         self.assertIsNone(r2.get_json()["job"]["cfg"])
         self.assertIsNone(r2.get_json()["job"]["negative"])
 
+    @unittest.skip("2026-12-06 NAI 封存：跑图台不再受理 nai；恢复 NAI_VISIBLE 后去掉本行")
     def test_cfg_and_negative_ignored_for_cloud_channel(self):
         def finish(job):
             job["state"] = "done"
@@ -214,6 +233,7 @@ class SubmitTest(unittest.TestCase):
             self.assertEqual(r2.status_code, 200)
             self.assertIsNone(r2.get_json()["job"]["steps"])
 
+    @unittest.skip("2026-12-06 NAI 封存：跑图台不再受理 nai；恢复 NAI_VISIBLE 后去掉本行")
     def test_steps_ignored_for_cloud_channel(self):
         """NAI 是云端参数，本地步数没有意义：传了也不往 job 上挂。"""
         def finish(job):
@@ -448,6 +468,7 @@ class RunTest(unittest.TestCase):
             self.assertFalse(row["ok"])
             self.assertIn("连不上", row["error"])
 
+    @unittest.skip("2026-12-06 NAI 封存：跑图台不再受理 nai；恢复 NAI_VISIBLE 后去掉本行")
     def test_nai_success_uses_artist_prefixed_prompt(self):
         class FakeJob:
             def wait(self):
@@ -466,6 +487,7 @@ class RunTest(unittest.TestCase):
             row = next(r for r in gen_api._ledger_rows() if r["tag"] == jid)
             self.assertEqual(row["prompt"], "@artist_a, 1girl, solo")
 
+    @unittest.skip("2026-12-06 NAI 封存：跑图台不再受理 nai；恢复 NAI_VISIBLE 后去掉本行")
     def test_nai_success_uses_cloud_queue_and_records_controlled_ref(self):
         class FakeJob:
             def wait(self):

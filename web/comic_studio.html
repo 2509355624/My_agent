@@ -257,9 +257,11 @@
       </label>
       <span class="spacer" style="flex:1"></span>
       <label id="povModeWrap" style="font-size:12px;white-space:nowrap;color:var(--text-dim)"
-             title="POV 第一人称：镜头＝观众的眼睛，画面里只有女主。POV 多角色：同样第一人称，但允许两位女主同框（左右站位锁死，男性仍只出手）。自由视角：机位由编剧按剧情自己挑，可以双人同框。第三人称：镜头站在旁边看两个人，双人同框是常态、禁止一切 POV 标签——想稳定画出「男生女生都在画面里」选这个">
+             title="POV 第一人称：镜头＝观众的眼睛，画面里只有女主。POV 第一人称 V2：同样只有女主一个人，但镜头外那些人（许愿者 / 路人 / 围观者）只走旁白、不进画面，一格一拍她的反应——适合一个人守着柜台面对一堆来客的题材。POV 逐格换人：同样是第一人称、画面里同样只有一个人，但可以有一份多女主名册，这一格看妹妹、下一格看闺蜜，靠翻页换人、旁白转场——两位永远不同框。POV 多角色：同样第一人称，但允许两位女主同框（左右站位锁死，男性仍只出手）。自由视角：机位由编剧按剧情自己挑，可以双人同框。第三人称：镜头站在旁边看两个人，双人同框是常态、禁止一切 POV 标签——想稳定画出「男生女生都在画面里」选这个">
         <select id="povMode" style="width:auto" onchange="rememberPovMode()">
-          <option value="pov">POV 第一人称</option>
+          <option value="pov_v2">POV 第一人称 V2（画外第三方走旁白）</option>
+          <option value="pov_switch">POV 逐格换人（多女主翻页切换）</option>
+          <option value="pov">POV 第一人称（原版）</option>
           <option value="pov_multi">POV 多角色（两位女主同框）</option>
           <option value="free">自由视角（自选机位）</option>
           <option value="third">第三人称（双人同框）</option>
@@ -610,23 +612,28 @@ function restoreSkipSearch() {
   document.getElementById('skipSearch').checked = (v !== '0');
 }
 
-// 「视角模式」（2026-10-22）：pov = 全篇第一人称硬规则（默认，与之前完全一样）；
-// free = 不加 POV 限制，机位由编剧按规范自己挑，可以双人同框。
+// 「视角模式」（2026-10-22）：pov = 全篇第一人称硬规则；free = 不加 POV 限制，
+// 机位由编剧按规范自己挑，可以双人同框。
 // 记住上次选择：连着画同一部就是同一个模式，别每集重选。
-const LS_POV_MODE = 'comic_pov_mode';
+// ⚠️ 2026-12-05 用户拍板：默认档换成 V2（pov_v2），原版 POV 仍可自己选回来。
+// 存储键一起换成 `comic_pov_mode_v2`——旧键里存着的 'pov' 是「当年没得选」的
+// 结果，继续沿用的话所有人会静默停在 V1，看起来就像这次没生效。换键 = 一次性
+// 回到新默认，之后谁手动选了 V1 就照旧记住。
+const LS_POV_MODE = 'comic_pov_mode_v2';
 
-const POV_MODES = ['pov', 'pov_multi', 'free', 'third'];
+const POV_MODES = ['pov', 'pov_v2', 'pov_switch', 'pov_multi', 'free', 'third'];
+const DEFAULT_POV_MODE = 'pov_v2';
 const LS_SILVER_MODE = 'comic_silver_mode';
 
 function povMode() {
   const v = document.getElementById('povMode').value;
-  return POV_MODES.indexOf(v) >= 0 ? v : 'pov';
+  return POV_MODES.indexOf(v) >= 0 ? v : DEFAULT_POV_MODE;
 }
 
 function setPovMode(v) {
-  // 只在合法值上动，避免把下拉搞成空值（后端认不出会退回 pov，但界面对不上）
+  // 只在合法值上动，避免把下拉搞成空值（后端认不出会退回默认档，但界面对不上）
   document.getElementById('povMode').value =
-    POV_MODES.indexOf(v) >= 0 ? v : 'pov';
+    POV_MODES.indexOf(v) >= 0 ? v : DEFAULT_POV_MODE;
 }
 
 function rememberPovMode() {
@@ -635,6 +642,8 @@ function rememberPovMode() {
   // 结构完全不同，用户得知道自己在切什么。
   const HINT = {
     pov: 'POV 第一人称：镜头＝观众的眼睛，画面里只有女主',
+    pov_v2: 'POV 第一人称 V2：还是只有女主一个人，但许愿者 / 路人只走旁白、不进画面，一格一拍她的反应',
+    pov_switch: 'POV 逐格换人：仍是第一人称、每格仍是一个人，但可以写多位女主——这一格看妹妹、下一格看闺蜜，靠翻页换人、旁白转场',
     pov_multi: 'POV 多角色：还是第一人称，但画面里可以有两位女主，左右站位锁死',
     free: '自由视角：编剧自己挑机位，可以画双人同框',
     third: '第三人称：镜头站在旁边看，双人同框是常态、不写 POV 标签'
@@ -647,7 +656,7 @@ function rememberPovMode() {
 function restorePovMode() {
   let v = null;
   try { v = localStorage.getItem(LS_POV_MODE); } catch (e) { }
-  setPovMode(POV_MODES.indexOf(v) >= 0 ? v : 'pov');
+  setPovMode(POV_MODES.indexOf(v) >= 0 ? v : DEFAULT_POV_MODE);
 }
 
 function silverMode() {

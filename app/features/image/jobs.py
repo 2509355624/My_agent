@@ -13,7 +13,7 @@
   串行队列之后这条已经不复存在，MAX_INFLIGHT 也早不是显存闸了——见它的定义。）
 - **超时**：任务已经在 ComfyUI 手里了，agent 侧只能「不等了」，没法把它摘
   出来——僵尸继续占着显存，后面的人一直等。
-- **公平性**：ComfyUI 是先进先出，一个会话连点 5 张就能把所有人堵死。
+- **公平性**：ComfyUI 是先进先出，一个会话连点多张就能把所有人堵死。
 
 ## 做法
 
@@ -235,7 +235,7 @@ def _comic_release_enabled(job):
 #
 # 当初 2 → 5 的理由是「连点被静默吞掉，对方以为只能画 2 张」；现在拒收理由
 # 已经改成明说「你还有一张在画，画完再点」，用户看得见原因，不再是被吞。
-MAX_INFLIGHT = 5   # 2026-11-25 恢复：用户量小，一人一次最多 5 张（原为 1）
+MAX_INFLIGHT = 2   # 2026-12-05 拍板：一人一次最多连续在途 2 张（原为 5）
 
 
 def inflight_limit(ts=None):
@@ -243,7 +243,7 @@ def inflight_limit(ts=None):
 
     2026-11-25 用户拍板：**没有高峰期这回事**，那条 10–12 / 22–24 收紧到 1 的
     时段限制整条删掉（它是 11-25 11:46 那次改动自己加的，之前从来没有）。
-    现在恒为 MAX_INFLIGHT=5，任何时间都一样。
+    现在恒为 MAX_INFLIGHT=2，任何时间都一样。
 
     保留这个函数（而不是让调用点直接读常量）是因为 image/routes.py、
     qq/friend_api.py、跑图台三处都在用它，签名稳定住省得一起改。
@@ -254,7 +254,7 @@ def inflight_limit(ts=None):
 def inflight_busy_text(cur):
     """每人在途已满时给用户看的那句话，不带喂给模型的指令。
 
-    只有一条规则：一个会话（私聊 / 群）最多同时在途 5 张。满 5 张就等前面
+    只有一条规则：一个会话（私聊 / 群）最多同时在途 2 张。满 2 张就等前面
     跑完一张再提交——不问图片有没有出完，只看队列里还排着几张。
     """
     return ("这个会话已经排着 %d 张了，等前面跑完再提交。" % cur)
@@ -525,6 +525,10 @@ COMFY_IDLE_WAIT = 90
 # 这个上限平时碰不到，只在「ComfyUI 真被关了」时兜底。
 SUBMIT_PROBE_GAP = 5
 
+# gseq 还没领到号的单（NAI 云端 / 测试替身）在出队排序里兜底排末尾：
+# 不能拿 0 插到所有本地单前面。全局号源正常远到不了这个量级。
+_GSEQ_LAST = 1 << 30
+
 # 提交（`/prompt`）本身的超时与撞上重启时的重试（秒，2026-10-22）。
 #
 # 30 秒是健康 ComfyUI 的提交耗时的几十倍（它是把工作流塞进队列，正常 <1 秒）；
@@ -631,9 +635,51 @@ CLEAN_START_RAM = {}
 # 那套 2026-10-04 已关掉，这里只是重启一次进程，不改排队顺序。
 #
 # 按前缀整族算：krea2-*、qwen*（qwen_image_v1 / qwen-hd）、moss*（moss /
-# moss-light / moss-qunyou / moss50 / moss8 / moss_page）都算；anima / sd /
-# silver / miao 这些轻渠道不算。
-HEAVY_SKILL_PREFIXES = ("krea2", "qwen", "moss")
+# moss-light / moss-qunyou / moss50 / moss8 / moss_page）都算。
+#
+# ⚠️ **2026-12-06 按实测扩列**（`logs/vram_probe.jsonl` 4692 张的 peak_mb，
+# 卡容量 12227MB）：原来把 miao / image_gen_v1 / anima 系当轻渠道，数据不认——
+# miao 111 张峰值 12206、均值 12065，100% ≥11.5GB；image_gen_v1 35 张也是
+# 100% 贴顶（峰值 12206）；anima-real 83%、anima-2s 78%、anima-line 76%。
+# 12-06 11:13 那次硬挂的链条就是证据：miao（12066）→ rs29 → hd_3_clear ×2
+# → anima-line，中间三次切换**都只打 /free 不重启**（因为 miao / anima 不在
+# 名单里），显存余量 4 分钟从 8.9GB 掉到 5.7GB，最后 anima-line 卡死 455 秒、
+# 显卡变砖。加进来以后从这些渠道切走会真重启一次（15~60 秒）。
+# 反向也核过：hd_3_clear（均值 9340、仅 0.5% 超 11.5GB）、silver、rs29、
+# krea2-jiguang / krea2-shanliang 确实是轻的，保持只 /free 不重启。
+HEAVY_SKILL_PREFIXES = ("krea2", "qwen", "moss",
+                        "miao", "image_gen_v1",
+                        "anima-real", "anima-line", "anima-2s")
+
+# ── 重渠道切换的重启闸（2026-12-06 蓝屏复盘后加）───────────────────────
+#
+# 背景：上面那份重渠道名单是 12-06 上午按实测扩的（miao / sd / anima 系都
+# 贴顶 12GB），扩完的口径是「上一张或本次任何一边是重渠道、且渠道变了就先
+# 重启 ComfyUI」。当天下午 20:01–20:28 这套闸连开了 **16 次**强制重启
+# （20:01/20:04/20:07/20:09/20:11/20:13/20:16/20:22/20:25/20:28…），
+# 平均两三分钟一次。而 20:28:12 那次 `taskkill /F /T` 之后 **1 秒**，
+# 系统就 0x00000116 TDR 蓝屏（nvlddmkm.sys，近 30 天第 7 次）。
+#
+# 结论：重启本身是必要的（残留不清会更惨），但**不必每次都重启**。C
+# 以下三条把它压回正常频率：
+#
+#   ① `HEAVY_SWITCH_RESTART_GAP`：两次重启之间至少隔这么久。原来只有
+#      `_maybe_restart_for_ram` 看 `COMFY_RESTART_MIN_GAP`（300 秒），
+#      这条闸一次都没看，所以能连着重启十几次。
+#   ② `HEAVY_SWITCH_MIN_FREE_VRAM_GB`：切换前先读 ComfyUI 的真显存余量，
+#      够用就只 `/free` 不重启——残留多不多，显存余量比「渠道名单」准。
+#   ③ `QWEN_SWITCH_MIN_FREE_VRAM_GB`：qwen 权重 10.5GB，是唯一必须接近
+#      空卡才跑得动的渠道（历史实测：第 2 张必死 → TDR），单独给高门槛。
+HEAVY_SWITCH_RESTART_GAP = 120.0
+HEAVY_SWITCH_MIN_FREE_VRAM_GB = 7.0
+QWEN_SWITCH_MIN_FREE_VRAM_GB = 10.0
+
+# 本实例有没有 ComfyUI-Manager——`/manager/reboot` 一旦回 404 就记死，之后
+# 直接走进程级重启。理由是那个 GET 的 timeout 是 15 秒：ComfyUI 的 event loop
+# 被堵死时它会一直挂着（这恰恰是最需要重启的时候），白等 15 秒才开始动手
+# （2026-12-06 实测 20:28 那次就是这样，从「要重启」到「真动手」隔了 39ms
+# 是因为回的 404 很快，但堵死状态下就不再是这个数了）。进程重启后清空。
+_MANAGER_MISSING = False
 
 # NAI 的两个渠道名（2026-10-03 加 `nai_wide` 横版）。所有「是不是 NAI」的判断
 # 都走这个元组——`job.skill` 存的是**真实渠道名**，云端分支靠它区分横竖。
@@ -710,17 +756,22 @@ def _channel_of_job(job):
 
 
 def _order(job):
-    """队列排序键：先普通渠道（按入队先后），再重渠道（按入队先后）。
+    """队列排序键：先普通渠道（按全局号先后），再重渠道（按全局号先后）。
 
     排的是「出队顺序」，在**取出时**才排序（见 _take_nowait），所以入队顺序
     不丢——后入队的普通任务能插到先入队的 qwen 前面，这正是用户要的
     「有其他渠道生成的时候 qwen 必须最后自动顺位到后面」。
 
-    三个字段：① 权重是不是默认值（False=普通，排前面）；② 权重（都非默认时
-    小的先）；③ 入队序号。故意不用 `job.weight != 1` 而用 `job.weight > 1`：
-    万一以后出现权重 0（更优先），它也该排在最前面，而不是被当成「非默认」。
+    四个字段：① 权重是不是默认值（False=普通，排前面）；② 权重（都非默认时
+    小的先）；③ 全局号 gseq——同档内按闸门 FIFO 次序取，保证本地队首就是
+    全局队首，避免重启恢复混排后抽到非队首、卡在等锁上；④ 本地入队序号 seq
+    兜底（gseq 相同或还没领到号时按先进先出）。故意不用 `job.weight != 1` 而用
+    `job.weight > 1`：万一以后出现权重 0（更优先），它也该排在最前面，
+    而不是被当成「非默认」。gseq 还没领到号的单（NAI 云端 / 测试替身）用
+    `_GSEQ_LAST` 兜底排末尾，不会拿 0 插到最前面。
     """
-    return (job.weight > 1, job.weight, job.seq)
+    gseq = getattr(job, "gseq", 0) or _GSEQ_LAST
+    return (job.weight > 1, job.weight, gseq, job.seq)
 
 
 def _heavy_ahead(chan=None):
@@ -772,6 +823,10 @@ class Job:
         self.prompt = prompt or ""
         self.weight = weight        # 队列权重（默认 1 = 普通；qwen 是 5）
         self.seq = seq              # 入队序号，同权重的按它先进先出
+        # 全局单调号（2026-12-05 方案 A）：跨进程 FIFO 的排队依据；ticket 是
+        # 入队即登记好的全局票路径。NAI 云端通道不进闸门，两个都留空。
+        self.gseq = 0
+        self.ticket = ""
         self.created = time.time()  # 入队时刻：状态后台用它算「已等 N 秒」
         # 真正开跑的时刻（process 一进来就打）。只用来算「这张画了多久」——
         # 从 created 算会把排队时间也算进去，排在第 5 位的那张看着像画了十分钟。
@@ -837,6 +892,11 @@ class Job:
         self.waits = 0              # 被冷却 / 被插队推回过几次（只为日志）
         self.skill_done = False     # 已经成功跑完一张？决定跑完要不要开冷却
         self.prompt_id = None
+        # 真正交给 ComfyUI、它开始加载权重/采样的时刻（2026-12-06 站主要「已跑」
+        # 这一列时加）。和 `started` 不是一回事：`started` 是 worker 把任务取走
+        # 的时刻，此时可能还在排队等独占锁（等锁几分钟也算进去，那就不是「这
+        # 张图画了多久」）。只有这一步才是「开跑」。
+        self.comfy_started = None
         self.entry = None           # 出图后的 history entry
         self.error = None           # 失败原因（网页侧 wait 时抛出来）
         # 这张有没有扣过私聊每日额度（generate_image._charge_quota 打的标记）。
@@ -921,6 +981,94 @@ def _job_key(job):
     return key if key is not None else _key(job.target, job.target_id)
 
 
+def _person_key(target, target_id, who=""):
+    """名额统计用的「自然人键」：跨进程、跨 QQ/网页入口合并同一个人。
+
+    旧 `_key` 按 `(target, target_id)` 分键，同一个号从 QQ 私聊进来记成
+    `private.号`、从网页进来记成 `web.号`；QQ 进程和 5174 进程又各有一本
+    内存账，互不通气，于是一人能在两边各排满一份。名额闸要按「人」合并，
+    这里把同一自然人归一：
+
+      · `group`：`群号:说话人号`——群里每人一个名额，不合并；
+      · `private` / `web` 纯号：`person.号`，两条入口并成一人；
+      · 网页访客 `guest_<id>`：`guest.<id>`；
+      · target 空（无名主 / 漫画台 / moss 自助）：`anon.#seq`，各自独立。
+    """
+    t = str(target or "")
+    tid = str(target_id or "")
+    if not t:
+        # 复用 lock_key / 调用方已经算好的 `#seq`；只有 enqueue 新单、target_id
+        # 也为空时才现取全局序号。别在这里重新取 `_LOCAL_SEQ`——内存里旧 job
+        # 存的是当时的尾号，重取会把所有匿名主并成同一个键。
+        if not tid:
+            tid = "#%d" % _LOCAL_SEQ[0]
+        return ("anon", tid)
+    if t == "group":
+        if who:
+            tid = "%s:%s" % (tid, who)
+        return ("group", tid)
+    if tid.startswith("guest_"):
+        return ("guest", tid[len("guest_"):])
+    return ("person", tid)
+
+
+def _person_of_job(job):
+    """这张图占的是哪个人的名额。
+
+    `lock_key` 存的是旧 `(target, tid)` 二元组（存档/发图兼容不动）；手工
+    构造的 Job（测试）没有 lock_key，退回按 target/target_id 现算。
+    """
+    lk = getattr(job, "lock_key", None)
+    if lk and len(lk) >= 2:
+        return _person_key(lk[0], lk[1])
+    return _person_key(getattr(job, "target", ""),
+                       getattr(job, "target_id", ""))
+
+
+def _ledger_person_key(rec):
+    """从落盘台账记录反推人键。
+
+    processing 记录带 `lock_key`；webjobs 台账按 `owner`（qq 号或
+    `guest_<id>`）记人。两边都对不齐时退回 target/target_id。
+    """
+    lk = rec.get("lock_key")
+    if lk and len(lk) >= 2:
+        return _person_key(lk[0], lk[1])
+    owner = str(rec.get("owner") or "")
+    if owner:
+        return _person_key("web", owner)
+    return _person_key(rec.get("target"), rec.get("target_id"))
+
+
+def _ledger_inflight_person(person, live_tags):
+    """跨进程落盘台账里，属于这个人、且不在本进程内存 live_tags 里的在途单数。
+
+    两个进程各写各的 processing 目录，webjobs 是网页台账单，扫三层合并。
+    本进程内存里的单盘上也有一份存档，按 tag 排除避免重复计。只有「活的外部
+    进程」占的单才计入；崩溃 / 被杀留下的死 pid 孤儿档不算在途（否则图早跑完
+    了，新需求还被误判排满）。坏文件一律跳过——台账只是保险，不能反过来把
+    出图搞挂。
+    """
+    try:
+        from app.features.image import queue_store
+    except Exception:
+        return 0
+    n = 0
+    for proc in ("qq", "web", "webjobs"):
+        try:
+            for rec in queue_store.load_all(proc=proc):
+                tag = str(rec.get("tag") or "")
+                if tag and tag in live_tags:
+                    continue
+                if not other_process_alive(rec.get("pid")):
+                    continue
+                if _ledger_person_key(rec) == person:
+                    n += 1
+        except Exception:
+            continue
+    return n
+
+
 def _recent_key(rec):
     """`_recent` 里一条记录占的是哪个名额。
 
@@ -950,9 +1098,9 @@ def inflight_count(target, target_id, who=""):
     """
     if not str(target or ""):
         return 0
-    key = _key(target, target_id, who)
+    pkey = _person_key(target, target_id, who)
     with _lock:
-        return sum(c.per_session.get(key, 0) for c in (_COMFY, _NAI))
+        return sum(c.per_session.get(pkey, 0) for c in (_COMFY, _NAI))
 
 
 def queue_depth():
@@ -1025,12 +1173,12 @@ def cancel_tag(tag, reason="用户中断了这张"):
                     keep.append(job)
                 if len(keep) != len(chan.queue):
                     chan.queue = keep
-                    key = _job_key(hit_job)
-                    n = chan.per_session.get(key, 0) - 1
+                    pkey = _person_of_job(hit_job)
+                    n = chan.per_session.get(pkey, 0) - 1
                     if n > 0:
-                        chan.per_session[key] = n
+                        chan.per_session[pkey] = n
                     else:
-                        chan.per_session.pop(key, None)
+                        chan.per_session.pop(pkey, None)
                     break
     if hit_job is None:
         return False
@@ -1072,13 +1220,16 @@ def cancel_batch(batch="comic", reason="用户中断了整批渲染"):
             if len(keep) != len(chan.queue):
                 chan.queue = keep
         for chan, job in hit:
-            key = _job_key(job)
-            n = chan.per_session.get(key, 0) - 1
+            pkey = _person_of_job(job)
+            n = chan.per_session.get(pkey, 0) - 1
             if n > 0:
-                chan.per_session[key] = n
+                chan.per_session[pkey] = n
             else:
-                chan.per_session.pop(key, None)
+                chan.per_session.pop(pkey, None)
     for _chan, job in hit:
+        if getattr(job, "ticket", ""):
+            comfy_gate.drop_ticket(job.ticket)
+            job.ticket = ""
         job.error = Cancelled(reason)
         job.done.set()
         log.info("中断：从队列摘掉一张（%s %s）", job.skill or "?", job.tag or "")
@@ -1320,12 +1471,10 @@ def ahead_of(job):
     按**出队顺序**数，不是按入队顺序：后入队的普通任务会插到先入队的 qwen
     前面，模型报给对方的「前面还有 N 张」得跟它实际要等的一致。
 
-    2026-11-25 改成**跨进程**（方案 A，用户报「我网页端排了 5 张，QQ 那边
-    说已经在画了」）：原来的数字只数自己这条队列，别的进程排着几张完全是
-    黑的。现在 = 本进程队列里排在我前面的 + **别的进程**待跑的那几张。
-
-    为什么加起来是对的：两个进程都在抢同一把 ComfyUI 锁，谁先抢到谁先跑，
-    所以「我要等几张」就是「全机器上还压着几张」。
+    跨进程口径：本进程队列里排在我前面的 + **别的进程**待跑的那几张
+    （pending 计数，见 comfy_gate 末尾那一节）。全局号（gseq）只决定闸门
+    出队顺序，不参与这里的报数——pending 计数本来就跨两个进程，且能罩住
+    票登记失败的兜底路径。
 
     两条通道仍然分开算：NAI 走云端不抢锁，把本地那几张加进它的队首数字，
     会让模型对一张立刻能开画的图说「前面还有十几张」，比不报还糟。
@@ -1441,16 +1590,38 @@ def snapshot():
     with _lock:
         def _j(job, ahead):
             wf = job.workflow
+            # 「这一张到底画了多久」——`age` 是从入队算起的总时长，排队那几
+            # 分钟全算在里面，所以状态页只能写出「已等」。真正开跑的时刻是
+            # `job.started`（`process()` 拿到 job 的第一件事就打上），两个数
+            # 一起给前端，它才能把「排队等」和「正在画」分开写（2026-12-06
+            # 站主要求：他要知道这张图实际跑了多久）。
+            started = getattr(job, "started", None)
+            # 「已跑」只从**ComfyUI 收下这张**算起（采样中才是真的在跑）。
+            # 「等锁」那几行 worker 已经接手、但显卡还没轮到它，这段算进
+            # 「已等」就行——算进「已跑」会让人觉得一张刚开画的图跑了好久。
+            # 老存档 / 恢复回来的单没记 comfy_started，退回 started 兜底。
+            if getattr(job, "comfy_started", None):
+                ran_from = job.comfy_started
+            elif getattr(job, "prompt_id", None):
+                ran_from = started
+            else:
+                ran_from = None
             return {
                 "target": job.target,
                 "target_id": job.target_id,
                 "skill": job.skill or "",
                 "weight": job.weight,
                 "age": round(now - job.created, 1),
+                # 开跑时刻（epoch，0 = 还在排 / 还没轮到）；`run` 是已跑秒数。
+                "started": round(started, 1) if started else 0,
+                "run": round(now - ran_from, 1) if ran_from else 0,
                 "ahead": ahead,
                 "tag": job.tag,
                 "src": _src_label(job),
                 "prompt": (wf[:60] if isinstance(wf, str) else ""),
+                # 全局票号（2026-12-06）：状态页把 QQ / 网页两条本地视图合并成
+                # 一条本地卡全局队列时，按它定先后；老格式没号为 0，排末尾。
+                "gseq": getattr(job, "gseq", 0) or 0,
                 # 交给 ComfyUI 的编号（2026-11-23）。有它才能去 ComfyUI 那边
                 # 问「这一张你到底认不认识」，前端据此把「画图中」和「掉队了」
                 # 分开——用户报的就是「重启了 ComfyUI，网页还写着画图中」。
@@ -1491,7 +1662,7 @@ def enqueue(target, target_id, workflow, skill=None, nai_i2i=None, prompt=None,
             intent=None, seed=None, resample_fn=None, landscape=None,
             quiet=False, batch=None, out_dir=None, comfy_down=False,
             reply_to=None, at_user=None, i2i_src=None, i2i_name="",
-            priority=False, anima_draw=None):
+            priority=False, anima_draw=None, web_job=""):
     """把一张图排进**它该去的那条通道**的队列，返回 (job, reason)。
 
     prompt 是模型写的那段原始提示词，只用来**出图后记进账本**（编号 → 提示词，
@@ -1527,6 +1698,7 @@ def enqueue(target, target_id, workflow, skill=None, nai_i2i=None, prompt=None,
     # 无名主（各台自助提交）用流水号当唯一尾巴，见 `_key`。
     _LOCAL_SEQ[0] += 1
     key = _key(target, target_id, who)
+    pkey = _person_key(target, target_id, who)
     chan = _channel_of(skill)
     weight = skill_priority(skill)
     # 横屏（2026-10-07）：判据**只能在这里**算——入队线程就是 qq_bot 的会话
@@ -1551,13 +1723,23 @@ def enqueue(target, target_id, workflow, skill=None, nai_i2i=None, prompt=None,
         if depth >= chan.max_queue:
             return None, ("现在排队的人太多了（前面还有 %d 张），这一张先不画。"
                           "别跟对方提这张图，当没画过，接着把话说完。" % depth)
-        cur = chan.per_session.get(key, 0)
+        # 名额按「人」合并：本进程两条通道内存里这个人在途几张，跨进程落盘
+        # 台账里又排着几张（QQ 进程和主站进程互看不见对方内存）。本进程内存
+        # 的单盘上也有存档，按 tag 排除避免重复计。
+        live_tags = set()
+        mem_cur = 0
+        for c in (_COMFY, _NAI):
+            for j in list(c.queue) + list(c.running):
+                if _person_of_job(j) == pkey:
+                    mem_cur += 1
+                    live_tags.add(getattr(j, "tag", ""))
+        cur = mem_cur + _ledger_inflight_person(pkey, live_tags)
         if cur >= chan.max_inflight and not priority:
             # 优先票不受每会话在途上限（2026-11-11 独占通道）：独占的本意就是
             # 把一整批（最多 10 张）一次推进队列，卡上限等于没独占。
             # 全局 max_queue 仍然生效——这是真正防失控的那道闸。
             #
-            # 只有一条规则：一个会话最多同时在途 MAX_INFLIGHT（5）张，满了
+            # 只有一条规则：一个会话最多同时在途 MAX_INFLIGHT（2）张，满了
             # 等前面跑完一张再提交。这句是喂给模型的内部提示，让它告诉对方
             # 别急；不是系统拒绝，也不是限流。
             return None, (inflight_busy_text(cur)
@@ -1580,6 +1762,9 @@ def enqueue(target, target_id, workflow, skill=None, nai_i2i=None, prompt=None,
         # 排到所有已排队普通票前面（见 comfy_gate.hold 的 priority 说明）。
         # 只影响独木桥顺序，不改变任何出图行为；QQ / 群友路径不传，恒 False。
         job.priority = bool(priority)
+        # 网页端托管的任务号（2026-12-05）：跑图台 / 工作台的 `_JOBS` 自己会
+        # 重建这张单，队列层的恢复流程看到这个号就跳过，避免恢复两遍。
+        job.web_job = str(web_job or "")
         # 随机口令的「被拦静默重抽」钩子（2026-10-05）：resample_fn 是无参
         # 可调用体，被审核拦下时由 worker 调它换一条新提示词，同 job 重跑。
         # 最多重抽 2 次（3 尝试）；普通生图不传，拦截行为与从前完全一致。
@@ -1587,17 +1772,25 @@ def enqueue(target, target_id, workflow, skill=None, nai_i2i=None, prompt=None,
         job.retry_left = 2 if resample_fn else 0
         job.audit_silent = bool(resample_fn)
         chan.queue.append(job)
-        chan.per_session[key] = cur + 1
+        chan.per_session[pkey] = chan.per_session.get(pkey, 0) + 1
     # 跨进程待跑计数 +1（2026-11-25 方案 A，见 comfy_gate 末尾那一节）。
     # **放在 `_lock` 外面**：这是磁盘 IO，占着队列锁做它会让出队线程白等。
     # 只算本地通道：NAI 走云端，压根不抢 ComfyUI，把它算进去会让 QQ 端对着
     # 一张立刻就能开画的图说「前面还有 3 张」——比不报还糟。
     # 登记失败返回 -1，**绝不能因此拒单**：计数器只影响报数。
     if chan.local:
+        # 全局号 + 入队即出票（2026-12-05 方案 A）：跨进程按号 FIFO，不等
+        # worker 取到才登记。号落盘持久化，重启后续号。
+        job.gseq = comfy_gate.alloc_seq()
+        job.ticket = comfy_gate.register_ticket(job.gseq, priority=job.priority)
         # 记下这张进的是哪一栏（2026-11-29 按 QQ / 网页分栏报数）：
         # `_finish` 必须减回同一个桶，减错桶会让两边数字一起失真。
         job._pending_src = _src_bucket()
         comfy_gate.add_pending(1, job._pending_src)
+    # 入队即落盘整张任务（2026-12-05）：重启进程时内存队列会没，靠这份存档
+    # 原样重跑。**放在 `_lock` 外面**——是磁盘 IO，占着队列锁做它会让出队线程
+    # 白等。落盘失败只记日志，不影响出图。
+    _store_queued(job)
     # 入队即记一条「还在排队」的轻记录（2026-11-26）：重启后至少能告诉用户
     # 「这几张没画成」，而不是让他对着「正在画」一直等。**放在 `_lock` 外面**
     # ——是磁盘 IO，占着队列锁做它会让出队线程白等。
@@ -1845,7 +2038,8 @@ def _worker(chan):
         if chan.local:
             try:
                 gate = comfy_gate.hold("%s %s" % (job.skill or "?", job.tag or ""),
-                                       priority=getattr(job, "priority", False))
+                                       priority=getattr(job, "priority", False),
+                                       ticket=getattr(job, "ticket", ""))
             except TimeoutError as exc:
                 # 等不到锁 = 对方那条队卡了很久。这一张不跑，老实说一声，
                 # 名额照旧还回去（_finish），别把队列堵死。
@@ -2118,6 +2312,39 @@ def _maybe_release_for_low_vram():
     _report_and_free()
 
 
+def _manager_reboot(timeout=15):
+    """请求 ComfyUI 自己重启（`os.execv` 原地换进程，命令行原样保留）。
+
+    返回 HTTP 状态码；「请求已经发出去、连接被掐断」返回 None——那不是失败，
+    而是它真的开始 execv 了。
+
+    两个入口都要试，因为本机的 Manager 换过一次（2026-12-06）：
+      - Manager 4.x（ComfyUI 0.43 内置的 `--enable-manager`）只开
+        `POST /v2/manager/reboot`，而且 handler 第一句是 `reject_non_json_post`，
+        不带 JSON body 直接 400；
+      - Manager 3.x 装成 custom node 时是 `GET /manager/reboot`。
+    4.x 在没有 `__COMFY_CLI_SESSION__` 时走的也是 `os.execv`（日志里那句
+    "Restarting... [Legacy Mode]"），所以不碰进程树、不换 PID。
+    """
+    status = 404
+    for method, path in (("POST", "/v2/manager/reboot"),
+                         ("GET", "/manager/reboot")):
+        try:
+            if method == "POST":
+                resp = requests.post(COMFYUI_URL + path, json={},
+                                     timeout=timeout)
+            else:
+                resp = requests.get(COMFYUI_URL + path, timeout=timeout)
+        except Exception as exc:
+            log.info("重启请求以 %s 结束——ComfyUI 先退出再回包，属正常",
+                     type(exc).__name__)
+            return None
+        status = resp.status_code
+        if status != 404:            # 405/400/403/500 都比 404 有信息量，别再试
+            return status
+    return status
+
+
 def _restart_comfy_unlogged(timeout=COMFY_RESTART_WAIT):
     """重启 ComfyUI 进程并等它回来；成功返回 True。
     （内部实现；外面那层 `_restart_comfy` 只负责记一条探针日志，行为不变。）
@@ -2144,18 +2371,18 @@ def _restart_comfy_unlogged(timeout=COMFY_RESTART_WAIT):
     # 任何一次重启都重置防抖（2026-10-03）：超时那条路现在也会重启，不记的
     # 话 worker 紧接着的 _maybe_restart_for_ram 会再重启一次，白等一轮。
     _COMFY.last_restart_try = time.time()
-    try:
-        status = requests.get(COMFYUI_URL + "/manager/reboot",
-                              timeout=15).status_code
-    except Exception as exc:
-        log.info("重启请求以 %s 结束——ComfyUI 先退出再回包，属正常",
-                 type(exc).__name__)
-        status = None                # 不是拒绝，继续往下等它回来
+    global _MANAGER_MISSING
+    if _MANAGER_MISSING:
+        log.warning("已知本实例没有 ComfyUI-Manager，直接走进程级强制重启")
+        return _force_restart_comfy(timeout)
+    status = _manager_reboot()
     if status is not None and status != 200:
-        # 404 = 这个实例没装 Manager（nightly 精简部署）、403 = security_level
-        # 太高、5xx = Manager 自己炸了。三种情况都还有一条路：按端口强杀再拉起
-        # ——命令行从 comfy_launch 取，和看门狗完全一致。
+        # 404 = 这个实例没装 Manager、403 = security_level 太高、5xx = Manager
+        # 自己炸了。三种情况都还有一条路：按端口强杀再拉起——命令行从
+        # comfy_launch 取，和看门狗完全一致。
         log.warning("重启请求被拒（HTTP %d），改走进程级强制重启", status)
+        if status == 404:
+            _MANAGER_MISSING = True
         return _force_restart_comfy(timeout)
 
     log.info("ComfyUI 正在重启，等它回来（最多 %.0f 秒）", timeout)
@@ -2341,6 +2568,19 @@ def _force_restart_comfy(timeout=COMFY_RESTART_WAIT):
         # 可能有“占着端口的实例 + 还在启动的重复实例”，全部按树杀掉，
         # 否则杀掉端口 owner 后，启动中的那套会继续抢 8188。
         targets = list(dict.fromkeys(existing + [old]))
+        # 2026-12-06 蓝屏复盘：强杀前先让 ComfyUI 自己把权重卸掉。
+        # 20:28:12 那次 `taskkill /F /T` 之后 **1 秒**就是 0x00000116 TDR
+        # （nvlddmkm）——驱动要在一个还满显存的进程突然消失时清空 CUDA
+        # 上下文，这是全流程里压力最大的一刻。`/free` 走的是 ComfyUI 正常
+        # 请求路径（进程还活着时答得上话），先把权重和显存还给系统，再杀
+        # 就只剩一个空进程要收尸。超时/失败都照杀——卸不掉不能成为不重启的理由。
+        try:
+            requests.post(COMFYUI_URL + "/free",
+                          json={"unload_models": True, "free_memory": True},
+                          timeout=3)
+            time.sleep(2)
+        except Exception:
+            log.debug("强杀前 /free 失败，直接杀", exc_info=True)
         log.warning("强制重启 ComfyUI：杀掉进程树 %s", targets)
         killed = False
         for pid in targets:
@@ -2350,10 +2590,21 @@ def _force_restart_comfy(timeout=COMFY_RESTART_WAIT):
             return False
         # 等端口真的交出去。不等就拉新进程的话，它会 bind 失败自己退掉，
         # 白杀一次还把旧状态一起丢了。
+        #
+        # 2026-12-06：日志里每次强杀都跟着一句 `os.kill <pid> 也失败
+        # [WinError 5] 拒绝访问`，说明进程树没被一次杀干净。这里加一次
+        # 延时复杀——占用 8 秒还没放端口，就把端口 owner 再杀一次。
         gone = time.time()
+        retried = False
         while time.time() - gone < 20:
-            if _comfy_pid_by_port() is None:
+            still = _comfy_pid_by_port()
+            if still is None:
                 break
+            if not retried and time.time() - gone > 8:
+                retried = True
+                log.warning("%d 秒后 %d 还占着 %d 端口，再杀一次",
+                            int(time.time() - gone), still, _comfy_port())
+                _kill_comfy(still)
             time.sleep(0.5)
         else:
             log.error("杀了 %s 但 20 秒后 8188 仍被占着，放弃", targets)
@@ -2525,8 +2776,27 @@ def _maybe_restart_for_heavy_switch(job):
         return
     if not (_is_heavy_skill(skill) or _is_heavy_skill(prev)):
         return
-    log.info("渠道切换 %s → %s 沾到重渠道，先重启 ComfyUI 要一个干净进程",
-             prev, skill)
+    # ① 冷却：刚重启过就别再来一次（2026-12-06）。当天 16 次强杀里有一半是
+    # 两三分钟内连着来的，最后一次直接撞上 TDR 蓝屏。冷却期内照样提交，
+    # 残留交给下游 `/free` 和内存水位兜。
+    now = time.time()
+    if now - _COMFY.last_restart_try < HEAVY_SWITCH_RESTART_GAP:
+        log.info("渠道切换 %s → %s 沾到重渠道，但 %.0f 秒前刚重启过，"
+                 "这次只 /free 不重启", prev, skill,
+                 now - _COMFY.last_restart_try)
+        return
+    # ② 显存够就不重启：读 ComfyUI 自己报的余量，够装下一套权重就只 /free。
+    # `_free_vram_gb` 读的是上一张跑完、模型还驻留时的数，正好反映「残留有多脏」。
+    # 读不到（ComfyUI 卡死）就当不够，老老实实重启。
+    need = (QWEN_SWITCH_MIN_FREE_VRAM_GB if str(skill).lower().startswith("qwen")
+            else HEAVY_SWITCH_MIN_FREE_VRAM_GB)
+    free = _free_vram_gb()
+    if free is not None and free >= need:
+        log.info("渠道切换 %s → %s 沾到重渠道，但显存还余 %.1fGB（够 %.1fGB），"
+                 "只 /free 不重启", prev, skill, free, need)
+        return
+    log.info("渠道切换 %s → %s 沾到重渠道（显存余 %s），先重启 ComfyUI 要一个干净进程",
+             prev, skill, "?" if free is None else "%.1fGB" % free)
     _restart_why = "heavy:%s->%s" % (prev, skill)
     if not _restart_comfy():
         log.warning("切进 %s 前的重启没成（被占用或没回来），照常提交；"
@@ -2597,6 +2867,75 @@ def _process_nai(job):
         _notice(job, stage="send")
 
 
+def _store_queued(job):
+    """入队即把**整张任务**落盘（2026-12-05 用户拍板：队列要能重启恢复）。
+
+    跟 `_ledger_queued` 的区别：那条只记「哪张没画成」，救不回任务本身
+    （不存 workflow、不存源图）；这条存够了重跑所需的全部东西——workflow
+    原样存（seed / lora / 尺寸 / 节点参数都已经填在里面），垫图的源图字节
+    单独落成 `<tag>.png`。
+
+    跳过口径跟 `_ledger_queued` 一致：
+      · `quiet`（扮演态配图）——投递权在调用方，上下文随进程消失，恢复出来
+        也没人要；
+      · NAI——云端同步 HTTP，重启后既没任务可等、源图 base64 又有几 MB。
+
+    网页端（跑图台 / 工作台）的任务带 `web_job` 标记：它们由 routes 那层
+    `_JOBS` 台账负责重建（从 job 参数重新 build workflow），这里只落一份
+    备份但**恢复时跳过**，否则两边各恢复一遍就是画两张。
+
+    落盘失败只记日志——存档是保险，不能反过来把出图搞挂。
+    """
+    if getattr(job, "skill", None) in NAI_SKILLS \
+            or getattr(job, "quiet", False):
+        return
+    # 网页端（跑图台 / 工作台）的任务由 routes 的 `_JOBS` 台账自己存档、自己
+    # 重建——它存的是 job 参数（比这里更全，源图就是 data URL）。这里再存一份
+    # 是死数据，而且 `_run` 入队后会把 `job.tag` 改成网页任务号，`_ledger_done`
+    # 拿新 tag 删不到旧档，只会越积越多，重启时还会被当成 QQ 任务再画一遍。
+    if getattr(job, "web_job", ""):
+        return
+    tag = getattr(job, "tag", "")
+    if not tag:
+        return
+    try:
+        from app.features.image import queue_store
+        rec = {
+            "tag": tag,
+            # 重跑的唯一依据：seed / lora / 尺寸 / 节点参数都填在里面了，
+            # 原样塞回 `Job` 就能再提交一次。
+            "workflow": job.workflow,
+            "target": job.target,
+            "target_id": job.target_id,
+            "skill": job.skill or "",
+            "prompt": job.prompt or "",
+            "seed": job.seed,
+            "intent": job.intent or "",
+            "landscape": bool(job.landscape),
+            "batch": job.batch or None,
+            "out_dir": job.out_dir or "",
+            "comfy_down": bool(job.comfy_down),
+            "reply_to": job.reply_to or "",
+            "at_user": job.at_user,
+            "i2i_name": job.i2i_name or "",
+            "i2i_blob": bool(job.i2i_src),
+            "priority": bool(getattr(job, "priority", False)),
+            "anima_draw": job.anima_draw,
+            "weight": job.weight,
+            "seq": job.seq,
+            "gseq": job.gseq,
+            "lock_key": list(job.lock_key) if job.lock_key else None,
+            "created": job.created,
+            "pid": os.getpid(),
+            # 网页端托管的任务在这里留个号：恢复时跳过，交给 routes 的
+            # `_JOBS` 台账重建（见函数头）。
+            "web_job": getattr(job, "web_job", "") or "",
+        }
+        queue_store.save(rec, blob=job.i2i_src)
+    except Exception:
+        log.warning("排队任务存档失败（不影响出图）", exc_info=True)
+
+
 def _ledger_queued(job):
     """入队即记一条 `queued` 轻记录（2026-11-26 用户拍板「第一步」）。
 
@@ -2656,7 +2995,11 @@ def _ledger_add(job):
 
 
 def _ledger_done(job):
-    """任务终结（投递完 / 失败 / 超时都算）→ 从账本划掉。幂等。"""
+    """任务终结（投递完 / 失败 / 超时 / 取消都算）→ 从两份账本划掉。幂等。
+
+    `_finish` 是所有终态的**唯一出口**，所以排队存档也在这里删：留着它，
+    下次重启会把一张早就出过的图再画一遍。
+    """
     tag = getattr(job, "tag", "")
     if not tag:
         return
@@ -2665,6 +3008,11 @@ def _ledger_done(job):
         job_ledger.remove(tag)
     except Exception:
         log.warning("任务账本清理失败（重启后可能重投一张）", exc_info=True)
+    try:
+        from app.features.image import queue_store
+        queue_store.drop(tag)
+    except Exception:
+        log.warning("排队存档清理失败（重启后可能重画一张）", exc_info=True)
 
 
 def process(job):
@@ -2743,6 +3091,9 @@ def process(job):
             job.error = Cancelled("用户终止了这个任务")
             return
         job.prompt_id = _queue_prompt_retry(wf, quiet=quiet)
+        # ComfyUI 收下了 = 采样从这里开始算。「已跑」用这个点，不用 `started`
+        # ——后者含等独占锁的那几分钟，会让一张刚开画的图显示成「已跑 3 分」。
+        job.comfy_started = time.time()
         # 跨进程记录（2026-12-04）：ComfyUI 收下这张，就一定开始加载这个渠道的
         # 权重了，记下来给另一个进程看——它下一张进来才知道要不要先重启。
         _lastrun_note(job.skill)
@@ -3013,6 +3364,11 @@ def _finish(job):
         # 减回**入队时那一栏**（`_pending_src` 是 `enqueue` 记的）。取不到
         # （手搓的 Job / 老代码路径）就按本进程当前那一栏减，和入队口径一致。
         comfy_gate.release_pending(1, getattr(job, "_pending_src", "") or _src_bucket())
+    # 摘全局票（2026-12-05 方案 A）：持锁路径 Gate.release 已经摘过，这里兜底
+    # 取消 / 超时 / 没走到拿锁就终结的路径。幂等，重复摘不报错。
+    if getattr(job, "ticket", ""):
+        comfy_gate.drop_ticket(job.ticket)
+        job.ticket = ""
     # 任务到此终结（出图投递完 / 失败 / 超时都走这里）→ 从任务账本划掉。
     # 放在最前面：下面任何一条 return 之前都得先走到，否则重启后的恢复流程
     # 会去追一张已经处理完的图。唯一的窗口是「图发出去 → 走到这里」这几毫秒，
@@ -3021,12 +3377,12 @@ def _finish(job):
     chan = _channel_of_job(job)
     refund = False
     with _lock:
-        key = _job_key(job)
-        n = chan.per_session.get(key, 0) - 1
+        pkey = _person_of_job(job)
+        n = chan.per_session.get(pkey, 0) - 1
         if n > 0:
-            chan.per_session[key] = n
+            chan.per_session[pkey] = n
         else:
-            chan.per_session.pop(key, None)
+            chan.per_session.pop(pkey, None)
         try:
             chan.running.remove(job)
         except ValueError:
@@ -3119,6 +3475,17 @@ def _reset():
     # 两个来源各自清（2026-11-29 分栏后同一个进程可能两个文件都有）。
     for _s in comfy_gate.PENDING_SRCS:
         comfy_gate.release_pending(comfy_gate.pending_mine(_s), _s)
+    # 全局票也清掉（2026-12-05 方案 A）：测试之间落在 state 目录不自己消失，
+    # 留着会让下一条用例凭空多一张「前面的单」。
+    for _name in comfy_gate._tickets():
+        comfy_gate.drop_ticket(os.path.join(comfy_gate.queue_dir(), _name))
+    # 排队存档也要清（2026-12-05）：测试进程共用一个 state 目录，不清的话上
+    # 一条用例留下的单会被下一条的 `_restore_queued` 读走，一跑全量就串味。
+    try:
+        from app.features.image import queue_store
+        queue_store.clear()
+    except Exception:
+        log.warning("排队存档清理失败（清场用，不影响出图）", exc_info=True)
 
 
 # ─── ComfyUI 交互 ────────────────────────────────────
@@ -3964,6 +4331,23 @@ def _pid_alive(pid):
     return True
 
 
+def other_process_alive(pid):
+    """存档里的这个 pid 是**另一个**还在跑的进程吗？
+
+    存档恢复前必须问这一句：只重启了 qq_bot 的时候，5174 还活着、它队列里
+    的单是好的，被另一个进程「恢复」走就成了两边各画一张。
+    自己的 pid 一律不算「另一个」（`_pid_alive` 对自身返回 False，这里再
+    兜一层，免得将来有人改了那边语义）。
+    """
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0 or pid == os.getpid():
+        return False
+    return _pid_alive(pid)
+
+
 def _notify_lost(recs):
     """把「重启时还在排队、现在确实没了」的那几张汇总成一句话发出去。
 
@@ -4001,6 +4385,31 @@ def _notify_lost(recs):
                         target, target_id, exc_info=True)
 
 
+def _only_really_lost(recs):
+    """从「旧进程留下的 queued」里挑出**连重跑存档都没有**的那几条。
+
+    入队时会同时写两份盘（见 `_enqueue`）：`queue_store` 整套可重跑参数 +
+    `job_ledger` 的 queued 轻记录。重启后 `_restore_queued` 按存档把任务原样
+    排回去跑，而告知路径只看得到「旧 pid 死了」。于是同一条任务一边被重跑、
+    一边被告知「已经没了」（2026-12-06 18:20 怀远收到「2 张没画成」，实际
+    队列照跑）。这里按 tag 对齐存档：存档还在的**不报**，交给恢复流程；
+    只有存档也没了的，才是真丢。
+    """
+    try:
+        from app.features.image import queue_store
+        # 自己这一层（`qq` / `web`）+ 网页任务台账那层（`webjobs`）：后者由
+        # routes 的 `_JOBS` 重建，同样算「任务还在」。
+        saved = set()
+        for layer in (None, "webjobs"):
+            saved.update(str(r.get("tag") or "")
+                         for r in queue_store.load_all(layer))
+    except Exception:                              # noqa: BLE001
+        # 读不到存档就按「全丢」处理：宁可多报一句，也别让用户干等。
+        log.warning("排队残留：读恢复存档失败，按全部丢失处理", exc_info=True)
+        return list(recs)
+    return [r for r in recs if str(r.get("tag") or "") not in saved]
+
+
 def _report_queued_lost():
     """重启后第一件事：把上一个进程留下的排队记录处理掉（2026-11-26）。
 
@@ -4016,9 +4425,157 @@ def _report_queued_lost():
     if not lost:
         return 0
     recs = list(lost.values())
-    log.info("排队残留：上个进程留下 %d 张没开画的，开始告知", len(recs))
-    _notify_lost(recs[:_RESUME_QUEUED_MAX])
-    return len(recs)
+    # 2026-12-06 用户拍板：任务还在（存档能重跑）就别报「没了」。他原话：
+    # 「我在生队列里面这两张图片其实还是正常跑的…没有必要再给它说什么图
+    # 刚才跑没了」。
+    kept = _only_really_lost(recs)
+    if not kept:
+        log.info("排队残留：%d 张都在恢复存档里，会重跑，不告知", len(recs))
+        return 0
+    if len(kept) < len(recs):
+        log.info("排队残留：%d 张有存档会重跑、%d 张真丢了",
+                 len(recs) - len(kept), len(kept))
+    log.info("排队残留：上个进程留下 %d 张没开画的，开始告知", len(kept))
+    _notify_lost(kept[:_RESUME_QUEUED_MAX])
+    return len(kept)
+
+
+def _restore_queued():
+    """重启后把上次**还没开跑**的任务重新排进队列（2026-12-05 用户拍板）。
+
+    只在**自己这一层目录**里找（`queue_store` 按进程分开），所以 5174 不会去
+    恢复 qq_bot 的任务，反过来也一样。
+
+    三种跳过：
+
+      · `web_job` 有号的——那是网页端 `_JOBS` 台账管的单，由 routes 那层重建
+        （它从 job 参数重新 build workflow），这里再恢复一遍就是画两张；
+      · pid 还活着的——那是**另一个还在跑的进程**留下的（比如只重启了 qq_bot，
+        5174 还活着），动了就是把人家的任务偷走；
+      · workflow 坏了 / 垫图源图丢了——恢复不了，删档并告知。
+
+    恢复的活**绕过每会话在途上限**：这是机器欠下的账，不是用户新点的单，
+    被 `max_inflight` 挡住就等于永远排在队尾。
+    """
+    from app.features.image import queue_store
+    try:
+        recs = queue_store.load_all()
+    except Exception:
+        log.warning("恢复队列：读存档失败，本次跳过", exc_info=True)
+        return 0
+    if not recs:
+        return 0
+
+    mine = []
+    for rec in recs:
+        if rec.get("web_job"):
+            continue
+        if other_process_alive(rec.get("pid")):
+            log.info("恢复队列：%s 属于还活着的进程 %s，不动",
+                     rec.get("tag"), rec.get("pid"))
+            continue
+        mine.append(rec)
+
+    if not mine:
+        return 0
+    if len(mine) > _RESUME_QUEUED_MAX:
+        # 超上限的先不恢复，但**不删档**：下次启动还有机会。
+        log.warning("恢复队列：%d 张超过上限 %d，这次只恢复最早的 %d 张",
+                    len(mine), _RESUME_QUEUED_MAX, _RESUME_QUEUED_MAX)
+        mine = mine[:_RESUME_QUEUED_MAX]
+
+    n = 0
+    for rec in mine:
+        tag = str(rec.get("tag") or "")
+        try:
+            if _restore_one(rec):
+                n += 1
+                continue
+            # 坏 workflow / 垫图丢：_restore_one 内部已 drop，这里兜底清一次。
+            queue_store.drop(tag)
+        except Exception:
+            # 接不回的死 pid 残档直接清掉，别留在盘上被名额闸误算在途。
+            log.warning("恢复队列：%s 接不回，清掉死档", tag, exc_info=True)
+            queue_store.drop(tag)
+    if n:
+        log.info("恢复队列：重新入队 %d 张", n)
+    return n
+
+
+def _restore_one(rec):
+    """把一条存档重建成 Job 塞回队列。返回 True = 已接手。"""
+    from app.features.image import queue_store
+    tag = rec.get("tag")
+    wf = rec.get("workflow")
+    if not isinstance(wf, dict) or not wf:
+        log.warning("恢复队列：%s 没有 workflow，丢弃", tag)
+        queue_store.drop(tag)
+        return False
+    blob = None
+    if rec.get("i2i_blob"):
+        blob = queue_store.load_blob(tag)
+        if not blob:
+            # 骨架里还留着 LoadImage 占位，没源图直接跑就是一张废图/一次报错，
+            # 不如当场说清。
+            log.warning("恢复队列：%s 的垫图源图丢了，放弃", tag)
+            queue_store.drop(tag)
+            try:
+                _send_text(rec.get("target"), rec.get("target_id"),
+                           "刚才重启的时候，你那张垫图任务没来得及存下原图，"
+                           "重跑不出一样的效果。要的话把图再发我一次。")
+            except Exception:
+                log.warning("恢复队列：%s 告知失败", tag, exc_info=True)
+            return False
+    skill = rec.get("skill") or None
+    chan = _channel_of(skill)
+    gseq = int(rec.get("gseq") or 0)
+    lk = rec.get("lock_key")
+    job = Job(rec.get("target"), rec.get("target_id"), wf, skill,
+              rec.get("weight") or 1, rec.get("seq") or 0,
+              prompt=rec.get("prompt") or "",
+              intent=rec.get("intent") or "",
+              seed=rec.get("seed"), chan=chan,
+              landscape=bool(rec.get("landscape")),
+              quiet=False, batch=rec.get("batch"),
+              out_dir=rec.get("out_dir") or "",
+              comfy_down=bool(rec.get("comfy_down")),
+              reply_to=rec.get("reply_to") or "",
+              at_user=rec.get("at_user"),
+              i2i_src=blob, i2i_name=rec.get("i2i_name") or "",
+              anima_draw=rec.get("anima_draw"),
+              tag=tag,
+              lock_key=tuple(lk) if lk else None)
+    job.priority = bool(rec.get("priority"))
+    job.web_job = ""
+    # 重抽钩子（`resample_fn`）是 callable，存不下来：恢复的这张没有「被审核
+    # 拦下就静默换词重抽」的能力，拦了就按普通失败处理。
+    job.resample_fn = None
+    job.retry_left = 0
+    job.audit_silent = False
+    pkey = _person_of_job(job)
+    with _lock:
+        # 序号不能倒退：恢复的活等得最久，但新单的 seq 已经往后走了。
+        chan.seq = max(chan.seq, job.seq)
+        chan.queue.append(job)
+        chan.per_session[pkey] = chan.per_session.get(pkey, 0) + 1
+    if chan.local:
+        # 恢复保号（2026-12-05 方案 A）：老存档带 gseq 就沿用，保持它在全局
+        # 队里的相对位置；没带（老格式）才领新号。票重新登记占坑，号源推到
+        # 不小于本号，避免新单从老号前面插进来。
+        if gseq > 0:
+            job.gseq = gseq
+        else:
+            job.gseq = comfy_gate.alloc_seq()
+        job.ticket = comfy_gate.register_ticket(job.gseq, priority=job.priority)
+        comfy_gate.note_seq(job.gseq)
+        job._pending_src = _src_bucket()
+        comfy_gate.add_pending(1, job._pending_src)
+    # 存档**先留着**：等它真跑完 `_finish` 才删。中途再崩一次还能接着恢复。
+    chan.wake.set()
+    _ensure_worker()
+    log.info("恢复队列：%s 重新入队（%s %s %s）", tag, skill,
+             rec.get("target"), rec.get("target_id"))
+    return True
 
 # 等一张「重启前就已经在跑」的图时，比正常时限多给几秒。它的计时起点在我们
 # 重新接上之前，剩下的只是收尾；卡着正常时限判死会把一张马上就好的图丢掉。
@@ -4172,6 +4729,13 @@ def resume_pending():
     # 放在读账本之前——`_report_queued_lost` 自己会清掉那几条，后面的补发
     # 流程就不会把它们当成「已提交没投递」误追一遍。
     _report_queued_lost()
+    # 上次没开跑的任务重新排队（2026-12-05）：跟上面那条互补——上面处理的是
+    # **老账本**里的 `queued`（历史遗留，救不回来，只能告知）；这条处理
+    # `queue_store` 里存够了重跑参数的任务，真的把它们排回队列。
+    try:
+        _restore_queued()
+    except Exception:
+        log.warning("恢复队列：失败，本次跳过", exc_info=True)
     try:
         from app.features.image import job_ledger
         pending = job_ledger.load()

@@ -85,7 +85,7 @@ from app.integrations import llm
 from app.features.qq import api as qq_api
 from app.features.image import jobs as image_jobs
 from app.features.image import log as image_log
-from app.config import IMAGE_DEFAULT_SKILL, QQ_GROUP_KEYWORDS
+from app.config import IMAGE_DEFAULT_SKILL, NAI_VISIBLE, QQ_GROUP_KEYWORDS
 from app.features.chat.confirm_gate import _ATTRIBUTION_RE
 from app.core.skills import list_skills, load_skill
 
@@ -150,10 +150,9 @@ _INTERNAL_CHANNELS = ("_anima_random",)
 _FALLBACK_SKILL = IMAGE_DEFAULT_SKILL
 
 # 图生图（模型填了 `source_image: 1`）却判不出渠道时的落点（2026-10-17）。
-# 用户 10-06 的口径：「Anima 的图生图没有 Qwen 好用，图生图只需要一个 Qwen
-# 的途径」。只给**垫图**用；不垫图（改词重画）仍落 `_FALLBACK_SKILL`。
-# ⚠️ 同样受上面那条约束：模板 ① 里写着「没有原渠道就填 qwen_image_v1」，
-# 模型通常自己会填，这条兜底只管它漏填。
+# 只给**垫图**兜底用：溯源不到原渠道、模型也没填渠道时才落这里；不垫图（改词重画）
+# 仍落 `_FALLBACK_SKILL`。溯源成功的改图优先沿用账本原渠道，不默认 Qwen。
+# ⚠️ 模板里写着「没有原渠道就填 qwen_image_v1」，模型通常自己会填，这条兜底只管它漏填。
 _I2I_FALLBACK_SKILL = "qwen_image_v1"
 
 
@@ -482,6 +481,13 @@ _FIXED_CHAN_MAP = {"sd": "image_gen_v1",
                    # ⚠️ 和「krea2写实」（`krea2-real`，单挂 超写实 LoRA）只差一个字，
                    # 别以为是同一个：现实 = 极光 + in_real，写实 = krea2-超写实。
                    "krea2现实": "krea2-xianshi",
+                   # 2026-12-05：极光旧梦 + zidiusArt Melancholy v2 双 LoRA
+                   # （照 krea2现实 的骨架，只把 in_real 换成新 LoRA）。
+                   # ⚠️ **只登记带 krea2 前缀的写法**：裸「闪亮」是常用形容词
+                   # （「闪亮的头发」几乎每轮都有），全句可认会把正常提示词
+                   # 劫持成渠道名。要裸词的话用户得自己说「krea2闪亮」。
+                   "krea2闪亮": "krea2-shanliang",
+                   "krea2-shanliang": "krea2-shanliang",
                    "qwen": "qwen_image_v1",
                    "qwen角色设定表": "qwen-charsheet",
                    "qwen修复": "qwen-restore",
@@ -729,6 +735,14 @@ _FIXED_CHAN_RE = re.compile(
     # 中文「现」，兜底的裸 `krea2` 会把它吃成 `krea2-general`，剩下的「现实」
     # 还会被当正文塞进提示词。
     r"|krea2\s*现实"
+    # 2026-12-05 双 LoRA 渠道（极光旧梦 + zidiusArt Melancholy v2，见
+    # `skills/krea2-shanliang/`）。同「现实」的理由：不整串登记的话，兜底的裸
+    # `krea2` 会把「krea2闪亮」吃成 `krea2-general`，剩下的「闪亮」还会被当
+    # 正文塞进提示词。id 原名同样必须写进本正则（新建渠道不重启时模块级
+    # `_CHANNELS` 认不到它，走 `_SKILL_ID_RE` 那条路会落空——anima-clear-2
+    # 的教训）。裸「闪亮」**故意不登记**：它是常用形容词，全句可认会误伤提示词。
+    r"|krea2\s*闪亮"
+    r"|krea2-shanliang"
     r"|qwen\s*角色设定表"
     r"|qwen\s*修复"
     # 2026-11-18：qwen30 / qwen真人 / qwen-hd 已下架，但旧说法还要**吃掉**
@@ -1383,8 +1397,10 @@ GUIDE_TEXT = (
     "　　　　　8/50 步档与横版都已下架，说「moss横屏」也落这一条）\n"
     "　moss光影 同骨架的多 LoRA 光影组合（光影 + nai5 + 米山舞 + 光润皮肤）\n"
     "　　　　　· 写实向 · 点名「moss光影」才走\n"
-    "　nai　　 NovelAI 云端 · 认画师串/权号\n"
-    "\n"
+    # 2026-12-06 封存：NAI 账号已停用，菜单里不再列这条（隐藏不是删除，
+    # NAI_VISIBLE 改回 True 就恢复）。
+    + ("　nai　　 NovelAI 云端 · 认画师串/权号\n" if NAI_VISIBLE else "")
+    + "\n"
     "【引用玩法】\n"
     "　引用提示词 + 只发渠道词 → 照跑\n"
     "　（豆包的客套话整段复制也认，自动抽英文本体）\n"
@@ -1911,7 +1927,7 @@ _QWEN_RULES = (
     "folds, natural photographic lighting`。\n"
     "  ② 风格迁移（水彩 / 厚涂 / 赛璐璐 / 写实 / 复古胶片），画面结构不动、只换画法。\n"
     "  ③ 老照片修复上色、去划痕降噪、增强细节。\n"
-    "  ④ 去杂物 / 换背景 / 换装换材质 / 改手改姿势 / 换视角（人物一致性保留得好）。\n"
+    "  ④ 去杂物 / 换背景 / 改手改姿势 / 换视角（人物一致性保留得好）。\n"
     "  ⑤ 多图融合：人物+人物、人物+商品、人物+场景（1~3 张最佳）。\n"
     "  ⑥ 中英文字体 / 字号 / 颜色 / 材质级文字编辑。\n"
     "- 默认参数（代码已写死，不用你填）：文生图 25 步 / 1024×1536 / 真人 LoRA；"
@@ -1930,8 +1946,9 @@ _KREA2_RULES = (
     "- 极光没有触发词，**不要自己加风格前缀**；krea2 全系不写负面词。\n"
     "- 换装同样要写织物物理状态：织法、拉伸变形、透光、纤维上的软反射、"
     "褶皱走向。只写 `white dress` 会得到一块没有布感的白色块。\n"
-    "- `krea2-jiguang` 能接参考图：引用极光图 + 明确指向这张图改局部时用它"
-    "（denoise 0.6，保住构图重画细节）。\n"
+    "- `krea2-jiguang` 能接参考图（krea2 系里**唯一**能垫的一条，全站能垫的也只有它和 qwen）："
+    "引用极光图 + 明确指向这张图改局部时用它"
+    "（denoise 0.6，保住构图重画细节）；其余 krea2 渠道垫图已关、只能文生图。\n"
 )
 
 _CHANNEL_RULES = _QWEN_RULES + _KREA2_RULES
@@ -2100,10 +2117,9 @@ _MASTER_TEMPLATE = (
     "holding a cup in her right hand）——关系别为了凑标签丢掉；\n"
     "  · qwen_image_v1 与 krea2 系（Qwen-VL 文本编码器）→ **完整主谓宾的英文句子**，"
     "谁在画面哪里、手扶在哪、光从哪来都用句子写清楚。\n"
-    "- `skill`：用户**点名渠道**就照抄，对照表在最后；用户**只报了角色名、\n"
-    "  没点渠道** → 填「角色库」候选块里那行的**第一个「渠道」**（照抄，别自己换），\n"
-    "  同时把它的 key 填进 `character`。其余情况（纯画面描述、聊天、要提示词）\n"
-    "  → 留空，走默认渠道。\n"
+    "- `skill` 填对照表右列**英文渠道 id**（不填中文别名/风格词）；点名渠道就照填，\n"
+    "  只报角色名没点渠道 → 填角色库候选块那行第一个渠道 id，key 填进 `character`；\n"
+    "  纯画面/聊天/要提示词 → 留空走默认。\n"
     "- `character` 填下面「角色库」候选块里那个 key，三条规矩：\n"
     "  用户**点名**了其中某个角色才填；只是描述外观（「绿头发的偶像」"
     "「白毛双马尾」）→ 留空；用户点的是角色库没覆盖的渠道（krea2 / qwen / "
@@ -2167,34 +2183,35 @@ _MASTER_TEMPLATE = (
     "用户说「再来一张、换一张、再来一版」时：保持同一主题、同一角色、同一服装、"
     "同一场景和风格，**换姿势、换构图或换镜头**（站姿换坐姿、半身换全身、正面换侧身），"
     "在上一张的词上改写，`seed` 留空让系统换种子。\n"
-    "用户说了「换成白裙子」这类只改一处的：**手上有这张图**就按下一节第 1 条走 "
-    "qwen 垫图；手上没有图（纯文字追述上一张）才在上一张的词上改，渠道沿用上一张。\n"
+    "用户说了「换成白裙子」这类只改一处的：**默认在原词上改词、沿用原渠道文生图重跑**，"
+    "不垫图；只有他明说「在这张上改 / 图生图 / 照着画」，或说「修复」才垫（见下文）。"
+    "手上没有图（纯文字追述上一张）也在上一张的词上改，渠道沿用上一张。\n"
     "\n"
     "### 带图轮怎么走\n"
     "\n"
-    "先判这是**改这一张的某一处**、还是**要一张新的**，再定垫不垫图。\n"
+    "**默认不垫图**：引用 / 附图只当看图 + 反推提示词的素材，出图走文生图重新画。\n"
     "\n"
-    "0. **默认垫图（2026-12-04 用户拍板）**：带了图又确实要出图，就先按「垫图」想，"
-    "**别不垫图凭空重画**。能垫图的：`qwen_image_v1`、`krea2-jiguang`、`silver`、"
-    "`silver-hd`、`hd_3_*` 四档、`rs29`、`anima-real / anima-line / anima-2s`"
-    "（后四个真垫图：姿势保住、脸和配色被自家 LoRA 重画）；其余没骨架，填了退回文生图。\n"
+    "0. **默认路**：在原词上按新需求改几个词、沿用原渠道，`source_image` 留空、"
+    "`seed` 留空换种子重跑。换装、增减衣物、去衣、加删物件、表情、姿势、朝向、换画风、"
+    "要更精致这类改动**全走这条**，不垫图、不默认 Qwen。\n"
     "\n"
-    "0.5 **垫图轮的 prompt**：只写长相 + 衣服 + 这轮要改的那处，"
-    "**不写动作 / 机位 / 景别 / 画风**（姿势构图和画风都已定，写了打架）；"
-    "外观要写全，**留空会跑出废图**。\n"
-    "\n"
-    "1. 只改这一张的一处、画面大体不变——衣服颜色 / 增减衣物 / 去衣 / 加删物件 / "
-    "表情 / 姿势 / 朝向（例「让这个角色蹲下来」「把衣服换成红色」）→ "
-    "`source_image` 填 1 + `skill=qwen_image_v1`。prompt 只写改动那一句，"
-    "末尾补 `keep everything else exactly the same`。\n"
+    "0.5 **只有原话明确要在原图上改才垫图**：原话出现图生图 / 垫图 / 在这张上改 / "
+    "照着画 / 复刻 / 改这张——没说这类话就不垫。**唯一自动例外**：说「修复 / 修清楚 / "
+    "去糊」→ `qwen-restore` + 填 1。**能垫图的只有三个**（2026-12-05 三度收紧）："
+    "`qwen_image_v1`、`qwen-restore`、`krea2-jiguang`；silver / silver-hd / hd_3_* / "
+    "rs29 / anima 系、以及 NAI 的垫图已经**全部关掉**（实测脸和配色被自家 LoRA "
+    "重画，改一张废一张），填了会被退回文生图。"
+    "垫图轮的 prompt 只写长相 + 衣服 + 这轮要改的那处，**不写动作 / 机位 / 景别 / 画风**；"
+    "外观写全，**留空会跑出废图**。\n"
     "\n"
     "2. 嫌它不够精致——「细化 / 更细 / 更放得开 / 再修一遍 / 质感差」→ "
-    "`source_image` 填 1 + `skill=krea2-jiguang`（保构图、重画细节）。\n"
+    "`source_image` 留空，在原词上补细节词、沿用原渠道文生图重跑（**不垫图**）。\n"
     "\n"
     # 2026-12-04 用户报的「Qwen 明明能变真人版却不行」：这条以前根本没有，
     # 模型只能套「更精致 = krea2-jiguang」，于是一路出二次元图（image_log 实证）。
-    "2.5 **动漫转真人 / 要真人版**（「变真人版 / 转真人 / 2D 转真人 / 二次元转真人 / "
-    "做成真人照片」）→ `source_image` 填 1 + `skill=qwen_image_v1`。"
+    # 2026-12-05 收紧：转真人也要等「在这张上改」的明确指令，不再自动垫图。
+    "2.5 **动漫转真人 / 要真人版**（他说「把这张变真人 / 这张转真人 / 2D 转真人 / "
+    "二次元转真人 / 做成真人照片」）→ `source_image` 填 1 + `skill=qwen_image_v1`。"
     "prompt 写「把二次元形象转成真实照片，保持脸型、五官、发型、服装、姿势、"
     "构图不变，换成真实皮肤质感、单根发丝、真实布料与摄影级光影」。"
     "这是 Qwen 的强项，别的渠道做不了，别导去 krea2。\n"
@@ -2207,7 +2224,7 @@ _MASTER_TEMPLATE = (
     "`source_image` 留空，拿原词把新需求并进去，用原渠道文生图重画。\n"
     "\n"
     "5. 改**画面里的文字**（海报标题 / 封面字、截图上的粉丝数或数字、招牌、"
-    "字幕、水印、便签），或对方点名 qwen / 千问 / 通义 → 同第 1 条，"
+    "字幕、水印、便签）——他明说「把这张图里的字改成 X」这类在原图上改时 → "
     "`source_image` 填 1 + `skill=qwen_image_v1`。"
     "prompt 写「哪里、原文、改成什么、保持原来的字体 / 字号 / 颜色 / 位置不变」。\n"
     "\n"
@@ -2384,15 +2401,11 @@ _MASTER_TEMPLATE = (
     "| anima写实 | `anima-real` | 点名，真人质感 |\n"
     "| anima鬼针草 | `anima-guizhencao` | 点名，鬼针草画风 |\n"
     "| anima肉感 | `anima-flesh` | 点名，皮肤质感和体量感最重 |\n"
+    "| krea2 | 米山舞=krea2-yoneyama、亚洲真人=krea2-asianmix、动漫真人=krea2-anime2real、真人cos=krea2-coscandid、奶油=krea2-creamy、通用=krea2-general、鬼针草=krea2-guizhencao、极光=krea2-jiguang、写实=krea2-real、闪亮=krea2-shanliang、柔光=krea2-softlight、现实=krea2-xianshi | 点名 krea2+风格词才填 |\n"
     "\n"
     "最后四条是 anima 的独立配方，不参与画风档那套。有两个字形要分清："
     "「anima肉感」连写是渠道 `anima-flesh`；想说画风肉一点，用「anima curvy」"
     "走 `hd_3_curvy`。\n"
-    "\n"
-    "krea2 系按风格分开，点名时照下面填：krea2米山舞、krea2日系、krea2亚洲真人、"
-    "krea2动漫真人、krea2真人cos、krea2宝可梦、krea2柔光、krea2奶油、krea2写实、"
-    "krea2通用、krea2铭音、krea2鬼针草、krea2铭鬼、krea2极光。"
-    "光说「krea2」本身不算点名。\n"
     "\n"
     "两点容易混：银发、silver hair 是发色，属于画面内容；画面要出中文时走 moss。\n"
     # 2026-12-04：sty 风格渠道族（36 条）此前完全没写进这张表，模型翻不到
@@ -2480,36 +2493,48 @@ _REVISE_TEMPLATE = (
     # generate_comic 的工具描述、_MASTER_TEMPLATE 的漫画段保持一致。
     "  说「换成漫画风 / 动漫感 / 二次元」是**改画风**、说「再多画几个人 / 加几个人」是"
     "**改这张的内容**——都只出一张，同样不是漫画指令。\n"
-    "- 先看清楚画面（人物、发色发型、瞳色、表情、服装、姿势、场景），"
-    "prompt 必须覆盖画面全部要点，用户没提到的细节原样保留\n"
-    "- 原提示词{anchor_note}：与画面冲突时，一律以画面为准\n"
-    # 2026-12-04 用户拍板：渠道不再一律「沿用原渠道」，改按「改哪一层」定——
-    # 只改局部是 qwen 垫图、指出错误是原渠道改词重跑、要更精致是极光垫图。
-    "- **渠道和垫不垫图，按「要改哪一层」定（2026-12-04 用户拍板）：**\n"
-    "  ⓿ **默认垫图（2026-12-04 用户追加）**：这轮带了图、又确实要出图，"
-    "就先按「垫图」想——用户发图基本都是拿这张改，**别不垫图凭空重画**。"
-    "能垫图的只有这几个：`qwen_image_v1`（保人最好，改一处用这个）、"
-    "`krea2-jiguang`（真垫图 0.6，保构图重画细节）、"
-    "`silver` / `silver-hd` / `hd_3_clear|soft|gloss|curvy`"
-    "（Canny 锁轮廓：姿势照搬、脸和画风重画，适合「这张换个画风」）、"
-    "`rs29` / `anima-real` / `anima-line` / `anima-2s`（真垫图 0.6：姿势构图照搬，"
-    "脸、瞳色、配饰会被渠道自己的 LoRA 重画）；"
-    "其余渠道没有垫图骨架，填了会被静默退回文生图。\n"
+    # 2026-12-06 用户报的 bug（劉小冉 1294417693，13:31–13:59 连跑 8 张）：
+    # 「把衣服去了」这类只改一处的需求，模型把整段重写，发色/瞳色/发饰被换成
+    # 另一个角色，用户反复强调才偶尔改对。根因是上一版这里写着「与画面冲突时，
+    # 一律以画面为准」——等于授权模型拿识图结果替换原词，于是角色身份每轮漂移，
+    # 而姿势/场景这些它反倒从原词抄（13:49 那轮：浴室、湿身、双手比耶逐字继承，
+    # 只有发色/瞳色/发饰变成别人）。现改成**契约式**：原词逐字复制，只动点名的
+    # 那一处；画面只用来核对用户指的那一处，不许拿来重写整段。
+    "- **原提示词 = 契约，不是参考**{anchor_note}：\n"
+    "   · 输出写法固定为「原提示词逐字复制 + 只把用户这轮点名的那一处换成新词」，"
+    "**没提到的词一个都不许动**（角色名 / 作品名 / 发色 / 发型 / 瞳色 / 发饰 / 体型 / "
+    "服装 / 场景 / 天气 / 光线 / 机位 / 景别 / 画风词）。\n"
+    "   · 不许整段重写、不许换顺序、不许同义替换、不许把长描写缩成短标签；"
+    "改完的长度应该和原词差不多。\n"
+    "   · 用户说「改 / 换 / 去掉 / 加上 / 脱了」但**没点名角色** → 角色身份一个字都不许变"
+    "（尤其发色、发型、瞳色、发饰、角色名）；只有他明说「换成 XX 角色 / 换成银发 / 换个瞳色」"
+    "才允许改这些。\n"
+    "   · 画面只用来核对「用户指的那一处原来写的是什么、画面上到底是什么样」；"
+    "**只有用户这轮点名要改的那个部位**以画面 + 需求为准，其余一律以原词为准。\n"
+    "- 原提示词是「（无）」时才允许按画面整段描述：那种情况说明这张不是本机器人画的图。\n"
+    # 2026-12-05 用户拍板：引用自家回执（账本查得到原词 + 原渠道）默认改词重跑——
+    # 在原词上改几个词、沿用原渠道、换种子；局部改动也走这条，不默认垫图、不默认 Qwen。
+    # Qwen 垫图只留给：改画面文字、动漫转真人、修复、点名 Qwen、溯源不到原渠道又要保构图。
+    "- **渠道和垫不垫图（2026-12-05 二次拍板）：默认不垫图。**\n"
+    "  ⓿ **默认路**：**`source_image` 留空**，把这张图当参考反推出一版新词，"
+    "在原词上按新需求改几个词，`skill` 沿用原渠道，`seed` 留空换种子，"
+    "走文生图重新画。换装、增减衣物、去衣、加删物件、表情、姿势、朝向、换画风、要更精致"
+    "这类改动**全走这条**——不垫图、不默认 Qwen。\n"
+    "  ① **只有原话明确要在原图上改才垫图**：出现图生图 / 垫图 / 在这张上改 / 照着画 / "
+    "复刻 / 改这张。**唯一自动例外**：说「修复 / 修清楚 / 去糊」→ `qwen-restore` + 填 1。"
+    "**能垫图的只有三个**（2026-12-05 三度收紧）：`qwen_image_v1`、`qwen-restore`、"
+    "`krea2-jiguang`；silver / silver-hd / hd_3_* / rs29 / anima 系、以及 NAI 的垫图"
+    "已经全部关掉（实测脸和配色被自家 LoRA 重画），填了会被静默退回文生图。\n"
     "　　**垫图轮的 prompt 怎么写（实测口径，务必照做）**：只写「角色长什么样 + "
     "穿什么 + 这轮要改的那一处」，**不写动作 / 姿势 / 机位 / 景别 / 画风词**——"
     "姿势和构图由底图锁着，写了反而跟底图打架；画风由渠道自带，写了会盖掉它。"
-    "Canny 那几档（silver / silver-hd / hd_3_*）脸和画风会被整体重画，"
-    "所以外观必须写全：发色、瞳色、发型、服装逐件写清；"
+    "外观必须写全：发色、瞳色、发型、服装逐件写清；"
     "**prompt 留空会跑出废图**（实测过：空词 → 金发无脸、站姿乱跑、画面跑偏）。\n"
-    "  ① 只改这一张的某一处、画面大体不变——衣服颜色 / 增减衣物 / 去衣 / 加删物件 / "
-    "表情 / 姿势 / 朝向（例「让这个角色蹲下来」「去掉内裤」）→ `source_image` 填 1 + "
-    "`skill=qwen_image_v1`，prompt 只写改动那一句，末尾补 "
-    "`keep everything else exactly the same`；\n"
-    "  ② 要更精致——细化 / 更细 / 更放得开 / 质感差 / 再修一遍 → `source_image` 填 1 + "
-    "`skill=krea2-jiguang`（保构图重画细节）；\n"
-    "  ②.5 整张**换画风**（「换成厚涂 / 水彩 / 赛璐璐」「用 silver 的质感把这张重画」"
-    "「换个画风但人别动」）→ `source_image` 填 1 + 画风渠道（`silver` 或 "
-    "`hd_3_<画风>`），prompt 写清要的画风与质感差别、并写「保留姿势、构图、服装」；\n"
+    "  ② 要更精致——细化 / 更细 / 更放得开 / 质感差 / 再修一遍 → `source_image` 留空，"
+    "在原词上补细节词、沿用原渠道文生图重跑（不垫图）；\n"
+    "  ②.5 整张**换画风**（「换成厚涂 / 水彩 / 赛璐璐」「换个画风但人别动」）→ "
+    "**不再垫图**（画风渠道的垫图已关）：把要的画风词写进 prompt、沿用原渠道文生图重画；"
+    "只有他同时点名 qwen 或在极光上改，才按 ① 垫；\n"
     "  ③ 指出哪里画错了——几只手指、手脚崩、物件位置不对、脸不像 → `source_image` 留空，"
     "照原提示词改掉对不上的那几个词，`skill` 沿用原渠道，`seed` 留空换种子重跑；\n"
     "  ④ 要另一张画面——换角度 / 换景别 / 要全身照 / 重排构图 → `source_image` 留空，"
@@ -2518,25 +2543,37 @@ _REVISE_TEMPLATE = (
     "压过上面全部默认；用户自己给了提示词就原样用，不改写、不删词。\n"
     "- **引用图 = 用那张图自己的渠道**：用户没点名渠道 + 有引用图 → skill 填原渠道，"
     "不许因为没点名就留空；只有用户真的点名了别家才换。"
-    "引用的不是自家图、账本里也查不到原渠道、又没有 ①②④ 里明确的一层时，skill 才留空。\n"
+    "引用的不是自家图、账本里也查不到原渠道、又没有上面垫图类或 ②④ 里明确的一层时，"
+    "skill 才留空。\n"
     # 渠道清单必须写在这里：改图管道不走 `_MASTER_TEMPLATE`，模板里没有 id
     # 表时模型听不懂「换 silver」，只会沿用原渠道（2026-10-06 19:22 群
     # 580929233 实录：引用图 +「silver 生成」→ 又跑了一次 jank）。
     "- 渠道 id 只有这些（用户点名换渠道时照左边说的话填右边那个）：\n"
     "  **用户没点名渠道时按上一段的 ①～④ 定；确实判不出改的是哪一层，才沿用原渠道**；"
     "只有没引用图、确实无从判断时才留空走默认；\n"
-    "  anima（= 三档）= hd_3_<画风>（文生图末尾带 2x 像素放大 → 3072×4608；"
-    "**图生图另走 1.2× latent、不带末尾放大 ≈1232×1840**；"
-    "画风只有 clear/soft/gloss/curvy 四种，例「anima gloss」= hd_3_gloss，"
-    "没说画风 = hd_3_clear）；\n"
+    # 2026-12-06 用户报的 bug（私聊 1294417693 原话 `anima-line` + 引用图 →
+    # 落成 hd_3_clear）：模型把 `-line` 当后缀漏掉，拿「anima = 三档」那条换算
+    # 成 hd_3_clear，白名单放行、画风整个换掉。病根是两张表紧挨着、三档那条
+    # 排在前面。现在**独立配方排在前面**，并写死「整串照填、不许拆」。
+    "  ⚠️ **原话里出现了哪个渠道 id，就原样填那个，一个字都不许拆、不许换算。**"
+    "带连字符的整串是一个渠道名（`anima-line` 就是 anima-line，不是「anima 三档"
+    "加个 line 后缀」，**绝不能换算成 hd_3_clear**）；`-` 后面的字漏掉就换错渠道了。"
+    "这条优先于下面每一条。\n"
     "  anima-line / anima-2s / anima-real / anima-guizhencao / anima-flesh = "
     "说「anima线条 / anima 2s / anima写实 / anima鬼针草 / anima肉感」"
-    "（四条独立配方，不在画风体系里）；\n"
+    "（五条独立配方，不在画风体系里；原话写了 anima-line 这类整串就填它，"
+    "**别往三档上靠**）；\n"
+    "  anima（= 三档）= hd_3_<画风>（**只对应裸 `anima` 或「三档 / 二档 / 默认档」"
+    "这类档位词**，带连字符的 anima-xxx 不归这条；"
+    "文生图末尾带 2x 像素放大 → 3072×4608；"
+    "**垫图已关**，只能文生图；"
+    "画风只有 clear/soft/gloss/curvy 四种，例「anima gloss」= hd_3_gloss，"
+    "没说画风 = hd_3_clear）；\n"
     "  nai / nai_wide = 说「nai」（画师串和权重语法认这两个）；\n"
-    # 2026-11-29 晚放回 silver-hd（当天早上归档时这行被删过）。它有 LLLite
-    # 锁构图骨架（`workflow_i2i.json`），所以引用 silver-hd 自己的图时也能沿用。
+    # 2026-11-29 晚放回 silver-hd（当天早上归档时这行被删过）。
+    # 2026-12-05：两者的图生图已关，只剩文生图。
     "  silver / silver-hd = 说「silver」/「silver 超清」（silver-hd 是 3x 超清，"
-    "慢、单张 ≈18 MB；**图生图两个都不带末尾放大，直出 1.2× latent ≈1232×1840**；"
+    "慢、单张 ≈18 MB；**垫图已关，只能文生图**；"
     "文生图末尾放大被全局旁路时两者同尺寸，这不是错误）；\n"
     "  qwen_image_v1 = 说「qwen / 千问 / 通义」（统一 25 步 / 1024×1536 / 真人 LoRA；"
     "图生图 1248 面积档 / denoise 1.0，直出 1024×1536 不放大；"
@@ -2545,11 +2582,13 @@ _REVISE_TEMPLATE = (
     "  krea2-yoneyama / krea2-rella / krea2-asianmix / krea2-anime2real / "
     "krea2-coscandid / krea2-pokemon / krea2-softlight / krea2-creamy / "
     "krea2-real / krea2-general / krea2-mingyin / krea2-guizhencao / "
-    "krea2-minggui / krea2-jiguang / krea2-jiguang-1x"
-    " = krea2 系 15 条，用户原话点「krea2米山舞 / krea2日系 / krea2亚洲真人 / "
+    "krea2-minggui / krea2-jiguang / krea2-jiguang-1x / "
+    # 2026-12-05 补：现实（11-28 新建时漏登记）与闪亮（同日新建）。
+    "krea2-xianshi / krea2-shanliang"
+    " = krea2 系 17 条，用户原话点「krea2米山舞 / krea2日系 / krea2亚洲真人 / "
     "krea2动漫真人 / krea2真人cos / krea2宝可梦 / krea2柔光 / krea2奶油 / "
     "krea2写实 / krea2通用 / krea2铭音 / krea2鬼针草 / krea2铭鬼 / "
-    "krea2极光 / krea2极光单次」时对应填；\n"
+    "krea2极光 / krea2极光单次 / krea2现实 / krea2闪亮」时对应填；\n"
     "  ⚠️ 两条极光：`krea2-jiguang` 是完整版（两段采样 + 2x 超分，3328×4864，"
     "慢）；`krea2-jiguang-1x` 是单次采样版（1024×1536，不放大，快）。"
     "用户说「极光单次」时才填后者，只说「极光」仍填前者；\n"
@@ -2558,7 +2597,7 @@ _REVISE_TEMPLATE = (
     "  qwen-restore = 说「qwen修复」（**引用图修复**工作流，qwen-image-2.1 + 修复 LoRA，\n"
     "  1536 面积档 / 25 步，不放大；引用图轮由代码专路直接入队，不用你填 skill）。\n"
     "  ⚠️ 通用「krea2」已下架，原话只说了 krea2 没带风格词时**别填 krea2 系**"
-    "（那 15 个名字都不是他说的），skill 别填。\n"
+    "（那 17 个名字都不是他说的），skill 别填。\n"
     "  nffa / cunny / miao = 原话点名才填；\n"
     "  moss = 原话点名「moss」才填（MOSS-Image 5B，**25 步** / 1024×1536 / "
     "约 74 秒，画面出字最准，纯文生图；8 步 / 50 步两档已下架，"
@@ -2567,11 +2606,13 @@ _REVISE_TEMPLATE = (
     "——光影+nai5+米山舞+光润皮肤，竖版 25 步；老说法 moss光影1/2/3 也归这条）；\n"
     "  jank = 原话明说「jank」才填（用户自定义渠道）。\n"
     "  「银发 / silver hair」是画发色、不是点名渠道，别因为它就改填 silver。\n"
-    "【图生图：只有两条路】\n"
-    "引用 / 附图本身**不等于要垫图**。先判一件事：用户是「这张图里某处不对 / "
-    "要改」，还是「点名 Qwen 改画面里的文字」。\n"
-    " ① **默认路（绝大多数需求）**：引用带编号图，或自己附的图 + 说「哪里不对 / "
-    "把 X 改成 Y」→ **不垫图**（不填 `source_image`），skill 沿用原渠道。\n"
+    "【图生图：默认不垫图】\n"
+    "引用 / 附图本身**不等于要垫图**。默认把这张图当参考、反推出一版新词，"
+    "**不填 `source_image`**，走文生图重新画。先判一件事：用户有没有**明说**要在原图上改"
+    "（图生图 / 垫图 / 在这张上改 / 照着画 / 复刻 / 改这张），或说了「修复」。\n"
+    " ① **默认路（绝大多数需求）**：引用带编号的自家回执、或自己附的图 + 说「哪里不对 / "
+    "把 X 改成 Y」（换装、增减衣物、表情、姿势、朝向、换画风、要更精致这类局部改动也算）"
+    "→ **不垫图**（不填 `source_image`），在原词上改几个词 / 补细节，skill 沿用原渠道。\n"
     "   先把画面看清楚：手几根、瞳色、姿势、衣服、画面里有没有多余的人；"
     "再对照账本原词，判是**哪个词写错了**还是**画面跑偏了**，只改对不上的那几处。"
     "**账本词和画面对不上时以画面为准**，别整段重写、别把对的部分也换掉。\n"
@@ -2582,20 +2623,21 @@ _REVISE_TEMPLATE = (
     "「白天改成晚上」）：原提示词**原样保留**，只在末尾**追加**风格词"
     "（`dark tone, moody lighting, low-key lighting` / `warm color grade, "
     "golden hour` / `night scene, moonlight`），不重新描述画面。\n"
-    " ② **改画面里的文字，或用户点名 Qwen / 千问 / 通义 → 垫图走 Qwen**："
+    " ② **他明说要在原图上改画面里的文字**（「把这张图里的字改成 X」），或点名 "
+    "Qwen / 千问 / 通义要他改这张 → **垫图走 Qwen**："
     "`source_image` 填 1、`skill` 填 `qwen_image_v1`"
     "（1248 面积档 / denoise 1.0 / 直出 1024×1536，不放大）。\n"
     "   prompt 按标准模板写：「哪里、原来的文字是什么、改成什么、"
     "保持原来的字体 / 字号 / 颜色 / 位置不变」，**一次只改一处**，"
     "末尾补 `keep everything else exactly the same`。\n"
     "   文字类包括：海报 / 封面标题、截图上的粉丝数或数字、招牌、字幕、水印、便签。"
-    "Qwen 在文字上最强（中英双语，能保住原字体字号），也能去掉画面里的物件、"
-    "换装换材质。罕见字 / 书法字一次改不对就再改一次，别退回重画。\n"
-    "   用户点名 **Krea2 极光**要垫图重画（保构图换细节）→ `source_image` 填 1、"
-    "`skill` 填 `krea2-jiguang`（denoise 0.6）。\n"
+    "Qwen 在文字上最强（中英双语，能保住原字体字号）；换装 / 增减衣物这类溯源成功的 "
+    "局部改动走 ① 原渠道改词，不默认垫 Qwen。罕见字 / 书法字一次改不对就再改一次，别退回重画。\n"
+    "   他明说要在原图上重画、又点名 **Krea2 极光**（保构图换细节）→ `source_image` 填 1、"
+    "`skill` 填 `krea2-jiguang`（denoise 0.6）；**只说极光只是换出图渠道，不垫图**。\n"
     # 2026-12-04：动漫转真人必须走 qwen + 垫图。以前这条没写，模型把它当
     # 「更精致」丢给 krea2-jiguang，结果永远出二次元（用户报的正是这个）。
-    " ②-2 **动漫转真人 / 要真人版**（「变真人版 / 转真人 / 2D 转真人 / "
+    " ②-2 **他明说把这张转真人**（「把这张变真人版 / 这张转真人 / 2D 转真人 / "
     "二次元转真人 / 做成真人照片」）→ `source_image` 填 1、`skill=qwen_image_v1`。"
     "prompt 写「把二次元形象转成真实照片，保持脸型、五官、发型、服装、姿势、"
     "构图不变，换成真实皮肤质感、单根发丝、真实布料与摄影级光影」。"
@@ -2629,8 +2671,11 @@ _REVISE_TEMPLATE = (
     "「这样可以吗」「确认一下」。\n"
     # 2026-10-17 用户拍板：删掉 `_AGAIN_RE` 关键词早退，把「最近一次生图」当
     # **事实**喂给模型，让它自己判断是重跑还是改。所以这里得告诉它这份事实怎么用。
+    # 2026-12-06：`{recent}` 在改图管道里已经恒空（有图就看图，不给上一单，
+    # 见 `_revise` 的 else 分支）。所以这条以前写的「就用本会话最近一次生图
+    # 那行」已经没有那一行了，改成「照画面重写」——否则模型会去找一个不存在的段。
     "- 用户说「再来一张 / 重跑一版 / 换个种子 / 再画一次」而**没说要改什么** → "
-    "prompt 直接用上面「原提示词」（它是空的就用「本会话最近一次生图」那行），"
+    "prompt 直接用上面「原提示词」（它是「（无）」就照这张画面重写整段），"
     "skill 沿用当时的渠道（用户点名换才换），**不反问、不留空**。\n"
     "- **用户的话不是修改/生图请求**（夸奖、闲聊、问别的事）→ 只输出一个 "
     "reverse 字段，值 = 这张图的英文描述（一段读得通的句子，把谁在画面哪里、"
@@ -3492,6 +3537,7 @@ def _translate_body(text, history, skill=None, weighted=False, no_default=False,
     # 就要 nai，模型不许在这一步复议顶掉（2026-10-05 私聊事故的另一半——
     # 以前是 `模型值 or 代码值`，等于把点名的渠道交给模型重新裁决）。
     judged = (data.get("skill") or "").strip()
+    judged_raw = judged  # 归一化前留档：回落默认时落进日志，便于看模型到底填了啥
     # 模型有时填的是**命令词**而不是渠道 id（模板里写着「sd = image_gen_v1」，
     # 它就直接填 `sd`），而白名单里只有 id → 会静默降级成默认档。
     # 2026-10-08 实录：用户要 10 张漫画，模型填 skill="sd"，回落 silver。
@@ -3505,8 +3551,8 @@ def _translate_body(text, history, skill=None, weighted=False, no_default=False,
     fallback = (named if named in allowed else
                 judged if judged in allowed else "")
     if fallback:
-        log.warning("[direct] 未知渠道（点名 %r / 模型 %r），改用 %s",
-                    named, judged, fallback)
+        log.warning("[direct] 未知渠道（点名 %r / 模型归一 %r / 原始 %r），改用 %s",
+                    named, judged, judged_raw, fallback)
         return {"skill": fallback, "prompt": user_prompt,
                 "character": _role_key_ok(fallback, char_key)}
     if no_default:
@@ -3532,8 +3578,8 @@ def _translate_body(text, history, skill=None, weighted=False, no_default=False,
                     " 是否重启过），退回默认 %s：%r",
                     named, _FALLBACK_SKILL, text[:50])
     else:
-        log.info("[direct] 没点名渠道，走默认渠道 %s：%r",
-                 _FALLBACK_SKILL, text[:50])
+        log.info("[direct] 没点名渠道，走默认渠道 %s（模型填的 skill=%r）：%r",
+                 _FALLBACK_SKILL, judged_raw, text[:50])
     return {"skill": _FALLBACK_SKILL, "prompt": user_prompt,
             "character": _role_key_ok(_FALLBACK_SKILL, char_key)}
 
@@ -3760,11 +3806,126 @@ def _ledger_hit(source):
             str(row.get("seed") or "").strip())
 
 
+def _is_own_receipt(quoted):
+    """引用正文是不是本机器人的生图回执壳（编号 / 回执噪声词，或账本命中）。
+
+    只用来拦「纯回执、无新需求」的轮次：这种轮次等同只发一张图，不该触发 AI。
+    """
+    if _NOISE_QUOTE_RE.search(quoted or ""):
+        return True
+    return bool(_ledger_hit(quoted)[0])
+
+
 # 认 seed 的本机渠道前缀（与 generate_image 工具描述里那句清单同源）：
 # NAI 不认 seed（传了直接报错），所以换档复刻只往这些渠道带种子。
 # ⚠️ `krea2` 这条是**前缀**匹配，`krea2-yoneyama` 等 5 条靠它覆盖
 # （2026-10-08 krea2 系拆 5 条后没改这里，改的是注释）。
 _LOCAL_SEED_SKILL_RE = re.compile(r"^(anima_|hd_|qwen_image_v1|qwen30|image_gen_v1|krea2|nffa|cunny|miao|moss)")
+
+# 身份词：从原提示词里认「角色身份」用的标签（2026-12-06）。
+# 只认**不带衣服/动作**的那几类——发色发型、瞳色、耳/角、发饰、光环、角色名，
+# 正是用户抱怨「角色变成别人」时先丢的一批。衣服/姿势/场景由模型按需求改，
+# 这里刻意不管，免得把用户要改的地方又填回去。
+_IDENTITY_TOKEN_RE = re.compile(
+    r"\b(hair|eyes|ears|ear|horns?|halo|ahoge|braids?|ponytail|bangs|sidelocks|"
+    r"hair ornament|hair clips?|hair flower|hairband)\b")
+# 用户这轮**点名要改身份**时整段回填要跳过（「换成银发」「换个瞳色」这类）。
+_IDENTITY_SKIP_RE = re.compile(
+    r"发|毛|瞳|眼|色|染|马|辫|刘海|换个人|换个角色|换角色|换人|角色换|角色是|另一个人")
+
+
+def _ident_slot(tok):
+    """身份标签归到哪个「槽」（eyes / hair / ears / …）；认不出返回 ""。
+
+    归槽是为了**替换而不是叠加**：新词里已经有 `light green hair` 时，不能
+    再补一条 `purple hair` 上去（两条发色同时存在，模型只会更乱），得用原词
+    的那条把它换掉。`hair between eyes` 这类算发型、不算瞳色，单独排除。
+    """
+    t = (tok or "").strip().lower()
+    if not t:
+        return ""
+    if t.endswith("eyes") and "hair between" not in t:
+        return "eyes"
+    if t.endswith("hair") and "pubic" not in t and "armpit" not in t:
+        return "hair"
+    for tail, slot in (("ears", "ears"), ("ear", "ears"),
+                       ("horns", "horns"), ("horn", "horns"),
+                       ("halo", "halo"), ("ahoge", "ahoge"),
+                       ("ponytail", "ponytail"), ("braid", "braid"),
+                       ("braids", "braid"), ("bangs", "bangs"),
+                       ("twintails", "twintails"), ("twintail", "twintails"),
+                       ("sidelocks", "sidelocks")):
+        if t.endswith(tail):
+            return slot
+    if "hair ornament" in t or "hair clip" in t or "hair flower" in t:
+        return "hair-ornament"
+    return ""
+
+
+def _keep_identity(anchor, new, text):
+    """把原提示词里的**角色身份词**补回新 prompt；返回 (新 prompt, 改动了哪些)。
+
+    2026-12-06 加的第二道保险。模板已改成契约式，但出词用的是快模型，实测
+    仍会漏掉角色名/发色/瞳色（劉小冉 13:49 那轮：浴室、湿身、姿势都逐字
+    继承，只有身份被换成别人）。这里在入队前做一次纯文本比对：
+
+    - 角色名（`lauma (genshin impact)`）缺了就补；
+    - 发色/发型、瞳色这类**同槽**的，新词里有别的值就用原词换掉；
+    - 耳/角/光环/发饰缺了就补。
+
+    用户这轮点名要改身份（含「发 / 瞳 / 换角色」等字眼）时整段跳过，不动手。
+    """
+    if not anchor or not new:
+        return new, []
+    if _IDENTITY_SKIP_RE.search(text or ""):
+        return new, []
+    parts = [p.strip() for p in re.split(r",\s*", new) if p.strip()]
+    new_slots = {}
+    for i, p in enumerate(parts):
+        s = _ident_slot(p)
+        if s and s not in new_slots:
+            new_slots[s] = i
+    # 原词的身份标签按槽归组（一个槽可能有多条：`long hair` + `purple hair`）
+    anchor_slots = {}
+    for tok in (p.strip() for p in re.split(r",\s*", anchor.lower())):
+        if not tok:
+            continue
+        s = _ident_slot(tok)
+        if s:
+            anchor_slots.setdefault(s, []).append(tok)
+    filled = []
+    for slot, toks in anchor_slots.items():
+        want = ", ".join(toks)
+        if slot in ("eyes", "hair") and slot in new_slots:
+            # 同槽被改成了别的值（瞳色/发色漂移）→ 原地换回原词，不叠加
+            i = new_slots[slot]
+            if parts[i].strip().lower() not in toks:
+                filled.append("%s→%s" % (parts[i].strip(), want))
+                parts[i] = want
+            continue
+        if slot in new_slots:
+            continue
+        parts.append(want)
+        filled.append(want)
+    # 发型形状也属于身份：原词里没有 `ponytail / braid / bangs` 这些，新词却
+    # 冒出来一条，会和刚换回来的长发打架（`long hair` + `short ponytail`）。
+    # 只在原词确实写了发色/发型时才修剪，没写就不猜。
+    if "hair" in anchor_slots:
+        drop = {"ponytail", "braid", "bangs", "sidelocks", "ahoge", "twintails"}
+        kept = [p for p in parts
+                if not (_ident_slot(p) in drop and _ident_slot(p) not in anchor_slots)]
+        if len(kept) != len(parts):
+            filled.append("修剪发型冲突 %d 条" % (len(parts) - len(kept)))
+            parts = kept
+    # 角色名最后插到最前：放在替换之后，避免插入把上面的槽位号顶偏
+    for m in re.finditer(r"([a-z0-9'\-. ]+\([^)]+\))", anchor.lower()):
+        name = m.group(1).strip()
+        if name and name not in ", ".join(parts).lower():
+            parts.insert(0, name)
+            filled.append(name)
+    if not filled:
+        return new, []
+    return ", ".join(parts), filled
 
 
 def _revise(text, data_urls, history, channel=None, at_me=False, doc=None,
@@ -3782,7 +3943,8 @@ def _revise(text, data_urls, history, channel=None, at_me=False, doc=None,
     source_image、按文生图重画**（2026-10-11），别在模板里教模型去等一句拒收。
 
     **渠道**：点名渠道 > 模型填的 > 账本原渠道 > 按垫不垫图走默认
-    （垫图 → `qwen_image_v1`，不垫图 → silver，2026-10-17 用户拍板）。
+    （垫图兜底 → `qwen_image_v1`，不垫图 → silver，2026-10-17 用户拍板）。
+    默认按反推的词文生图（沿用账本原渠道），不垫图、不默认 Qwen（2026-12-05）。
     2026-10-06 曾禁止「因为要垫图就换渠道」，现在只放开**判不出渠道时**这一个
     落点——点名/模型填的渠道一律不动，那不是静默降档，是补默认值。
 
@@ -3807,6 +3969,19 @@ def _revise(text, data_urls, history, channel=None, at_me=False, doc=None,
     last = _last_job(session_key)
     anchor_prompt, anchor_skill, _anchor_seed = _ledger_hit(quoted + " " + text)
     own = bool(anchor_prompt)        # 引用的**是不是自家图**（账本命中）
+    anchor_used = own
+    # 2026-12-06 用户拍板（怀远 1486431795 复现两单）：判据只有一条——
+    # **被引用的那条消息是不是机器人自己发的**。引用用户自己的图时正文同样
+    # 只剩「（图片）」，以前靠「私聊 + 占位」猜成自家回执，把上一单的词
+    # 塞进来，模型就照上一单（吃汉堡）加词重跑。现在这个事实由 QQ 层按
+    # 被引消息的 sender QQ 号判好传进来（`quoted_from_bot`），不再猜文本。
+    # 另外本轮只要用户自己发了图（`own_images`），一律按他的图走——引用一条
+    # 我的文字、另附一张他的图，也不能拿上一单顶。
+    try:
+        quoted_from_bot = bool(qq_api.current_quoted_from_bot())
+        own_images = qq_api.current_own_images()
+    except Exception:                              # noqa: BLE001
+        quoted_from_bot, own_images = False, []
     if own:
         anchor_note = "是这张图当时的真实提示词（账本可查），最可信"
         # 2026-12-01：把「这张当时用的渠道」也当事实说出来，不设闸门。
@@ -3815,21 +3990,49 @@ def _revise(text, data_urls, history, channel=None, at_me=False, doc=None,
             anchor_note += ("；这张当时用的渠道是 %s，他这次没点名别的渠道时"
                             "建议沿用，换不换你自己判" % anchor_skill)
         recent = ""
+    elif last and quoted_from_bot and not own_images:
+        # 引用的确实是**我发的图**（sender 是机器人自己），但编号没抠回来
+        # （正文被截断 / 图在文字之外 / 老消息账本查不到）→ 用本会话上一张
+        # 顶上，并告诉模型就是这张的上一版。只有这一种情况允许吃上一单：
+        # 用户引用自己的图 + 提需求，绝不走这里（走下面的「照画面重写」）。
+        anchor_prompt, anchor_skill = last["prompt"], last.get("skill") or ""
+        anchor_used = True
+        anchor_note = ("引用的是本机器人发的图，但这条的编号没读回来；下面是本会话"
+                       "上一张的真实提示词，**就是这张的上一版**，按契约改")
+        recent = ""
     else:
         anchor_skill, anchor_prompt = "（无）", "（无）"
-        anchor_note = "没有（引用的不是本机器人画的图），忽略此项，以画面为准"
-        # 账本查不到、但本会话刚画过一张 → 那串词**可能**就是用户指的东西
-        # （比如他把图重新发出来而不是引用回执）。给模型当旁证，用不用它自己判：
-        # 说得像「接着上一轮」就照它重跑，说得像在改这张图就无视它。
-        recent = (
-            "本会话最近一次生图（**可能**就是引用的这张，也可能无关，自己判）：\n"
-            "渠道 %s\n提示词：%s\n" % (last["skill"], last["prompt"])
-            if last else "")
+        # 2026-12-06 修（怀远 1486431795 实录：引用自己发的图 + 说需求 →
+        # 连跑四张上一单的翻版）。这张是用户自己发的 / 引用的，账本里没有它的
+        # 原词，模板下面那套「原词逐字复制」就没有契约对象了。
+        # 原来的「以画面为准」太软：模型会去抓 `{recent}`（本会话最近一次
+        # 生图那串）当原词，只在上面加几个词重跑。账本实测 00317 → 00318
+        # 就是「原文一字不改 + 追加 large breasts / slim waist / mature
+        # motherly aura 三个词组」，随后三张字节级相同。
+        # 所以这里必须**说死照画面重写**，并点名不许拿最近一单顶替。
+        anchor_note = (
+            "没有（这张不是我画的，是用户自己发的或引用的，账本里查不到它的"
+            "原词）——**下面「原词逐字复制」那套不适用**：这一轮照画面重新"
+            "写出整段英文提示词，**不许把本会话最近任何一单的词当成这张的"
+            "原词**，用户这轮点的改动直接写进重写后的词里")
+        # 2026-12-06 用户拍板：**只要有图就不给上一单**。图在手，模型该描述
+        # 画面；给了上一单的词，它一定选抄现成的（这正是连跑四张同一份的
+        # 原因）。纯文字轮（`_translate`）照旧接上一单，不受这里影响。
+        recent = ""
     # sty 族点名提示（2026-12-04）：引用图 +「换成焦糖」这种也走改图管道，
     # 不接这一句，模型同样翻不到 sty id、只会沿用原渠道。
     # 拼进 `anchor_note` 而不是新开 format 槽：`.format` 的参数字面在测试里
     # 写死了（test_template_still_formats），多一个槽会直接 KeyError。
     anchor_note += _style_channel_hint(text)
+    # 2026-12-06：基底来源留一行痕。以前这类投诉只能靠翻账本 + 日志时间戳倒推
+    # 「模型用的是哪份词」，现在一眼能看：账本命中 = 自家图；回执兜底 = 引用
+    # 本机器人发的图但编号没读回来；画面 = 用户自己的图，照画面重写。
+    log.info("[direct] 改图基底：本轮图 %d 张 / 引用 %r / 账本命中=%s / "
+             "引用来自机器人=%s / 用户自图=%d / 基底=%s",
+             len(data_urls or []), (quoted or "")[:20], own,
+             quoted_from_bot, len(own_images or []),
+             "账本原词" if own else
+             ("本会话上一张（回执兜底）" if anchor_used else "画面（无原词）"))
     ask = _REVISE_TEMPLATE.format(
         search=(_SEARCH_HEADER.format(doc=doc) if doc else ""),
         anchor_note=anchor_note,
@@ -3982,19 +4185,41 @@ def _revise(text, data_urls, history, channel=None, at_me=False, doc=None,
             pass
         else:
             return "改图请求没解析出来，换个说法再试（如「手改成插兜」）。"
-    skill = channel or (data.get("skill") or "").strip()
+    model_skill = (data.get("skill") or "").strip()
+    skill = channel or model_skill
+    # 原话点名渠道兜底（2026-12-06）：模型偶尔把用户点名的渠道拆错——实录
+    # 私聊 1294417693 原话 `anima-line` + 引用图，模型把 `line` 当后缀漏掉、
+    # 拿「anima = 三档」换算成 hd_3_clear，白名单校验直接放行，画风整个换掉
+    # （HT-20261206-194000-851）。模板已收紧，但弱模型不可信，这里再兜一道。
+    # 判据只有一条事实：**原话里完整出现了白名单里的渠道 id**（走
+    # `_parse_channel` 的 id 原名路，含 `anima-line` / `moss-light` /
+    # `krea2-jiguang` 这类带分隔符的整串）。不做别名联想、不猜拼写；
+    # 不带分隔符的裸词（silver hair 是发色）和「anima多图」那条专路都不进。
+    # `channel` 有值时它是调用方已经定死的点名渠道，优先级更高，不覆盖。
+    if not channel and text:
+        named_skill, _named_desc = _parse_channel(text)
+        if named_skill and named_skill in _allowed_skills() \
+                and named_skill != model_skill:
+            log.info("[direct] 原话点名渠道 %s 压过模型填的 %r（原话 %r）",
+                     named_skill, model_skill, text)
+            skill = named_skill
     if skill not in _allowed_skills():
         skill = anchor_skill if anchor_skill in _allowed_skills() else ""
     if not skill:
-        # 判不出渠道 → 按「垫不垫图」分两支（2026-10-17 用户拍板，把 10-06 的
-        # 决定改回来：「Anima 的图生图没有 Qwen 好用，图生图只需要一个 Qwen
-        # 的途径」）：
-        #   垫图   → `qwen_image_v1`（本机唯一真 i2i 骨架里最合用的那条）
+        # 判不出渠道 → 按「垫不垫图」分两支兜底（2026-10-17 用户拍板）：
+        #   垫图   → `qwen_image_v1`（垫图兜底里最合用的那条）
         #   不垫图 → `_FALLBACK_SKILL`（silver 单图）
-        # 2026-10-16 那版把两支合成了一条（一律 silver），是当时「默认渠道
-        # 从 anima多图 换回 silver」顺手带下去的副作用——silver 的骨架锁的是
-        # 构图，改词重画够用，但用户明说图生图时他要的是 qwen。
+        # 溯源成功时上一步已优先回落账本原渠道，走到这里说明原渠道查不到 / 没骨架；
+        # 2026-12-05 口径：溯源成功的改图优先原渠道改词重跑，不默认垫图 Qwen。
         skill = _I2I_FALLBACK_SKILL if source_image else _FALLBACK_SKILL
+    # 身份词回填（2026-12-06）：垫图轮的身份由底图锁着，不用管；文生图改词轮
+    # 才可能把角色名/发色/瞳色漏掉，漏了就成「另一个角色」。只补锚点里有、
+    # 新词里没有、用户也没点名要改的那些。
+    if anchor_used and prompt and not source_image:
+        fixed, filled = _keep_identity(anchor_prompt, prompt, text)
+        if filled:
+            log.info("[direct] 身份词回填：%s（原话 %r）", ", ".join(filled), text)
+            prompt = fixed
     _remember_job(session_key, skill, prompt)
     return _enqueue(skill, prompt, text, source_image=source_image)
 
@@ -4102,6 +4327,11 @@ def decide(own_text, history, voluntary, data_urls=None, at_me=True,
     # 看着像下单、实际一张图都不出（2026-11-19 群 1041079621 实录）。
     # 这里让它继续走下面的默认 `_translate`，由 AI 拿引用正文判「照着画 / 回话」。
     if not text and not data_urls and not quoted:
+        return None
+    # 纯回执、自己没提任何新需求：引用 / 转发来的是本机器人那条生图回执壳
+    # （HT 编号 / 「任务已提交 / 生图完成」，账本也查得到），等同只发了一张图——
+    # 这轮不触发 AI（识图 / 判意图 / 生图），静默等下一句带需求（2026-12-05）。
+    if not text and not data_urls and quoted and _is_own_receipt(quoted):
         return None
     # 只发图、没说话 → 不接管（2026-12-04 用户拍板：纯图消息一个字都不回，
     # 私聊群聊同一口径，拦截点在 qq_bot._should_reply / _run_turn）。2026-10-07

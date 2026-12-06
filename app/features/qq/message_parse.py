@@ -252,11 +252,17 @@ def _quote_body(ev, limit):
     return body, who, images
 
 
-def _resolve_quote(q, limit):
-    """把一个引用来源拉取并渲染成 (文本块, 图片地址列表)。
+def _resolve_quote(q, limit, with_owner=False):
+    """把一个引用来源拉取并渲染成 (文本块, 图片地址列表[, 是不是机器人发的])。
 
     拉取失败一律降级成一句说明：引用只是本轮的补充上下文，取不到不该让
     整轮对话失败（与取图失败的处理一致）。返回空文本表示这条引用没内容。
+
+    `with_owner=True`（2026-12-06）多返回一个布尔：这条被引消息的发送者
+    是不是机器人自己。改图管道靠它分「引用自己的图」和「引用我发过的图」——
+    两种情况正文都可能是「（图片）」，光看文字分不出来（怀远 1486431795
+    那次就是这么吃错上一单的）。判据用 QQ 号比昵称稳：昵称能改、号不能。
+    转发（forward）是多条聊天记录的合集，没有单一主人，一律 False。
     """
     if q.get("kind") == "forward":
         nodes = q.get("nodes")
@@ -265,7 +271,8 @@ def _resolve_quote(q, limit):
                 nodes = qq_api.get_forward_msg(q["id"]).get("messages") or []
             except Exception as exc:
                 log.warning("拉取转发的聊天记录失败 %s：%s", q.get("id"), exc)
-                return "[转发的聊天记录无法读取]", []
+                return ("[转发的聊天记录无法读取]", [], False) if with_owner \
+                    else ("[转发的聊天记录无法读取]", [])
         lines, images, total = [], [], 0
         for node in (nodes or []):
             if not isinstance(node, dict):
@@ -278,20 +285,26 @@ def _resolve_quote(q, limit):
                 lines.append("……（记录过长，已截取）")
                 break
         if not lines:
-            return "", []
-        return "[转发的聊天记录]\n" + "\n".join(lines), images
+            return ("", [], False) if with_owner else ("", [])
+        block = "[转发的聊天记录]\n" + "\n".join(lines)
+        return (block, images, False) if with_owner else (block, images)
 
     try:
         msg = qq_api.get_message(q.get("id"))
     except Exception as exc:
         log.warning("拉取引用的消息失败 %s：%s", q.get("id"), exc)
-        return "[引用的消息无法读取]", []
+        return ("[引用的消息无法读取]", [], False) if with_owner \
+            else ("[引用的消息无法读取]", [])
     body, who, images = _quote_body(msg, limit)
     # 2026-11-03：引用了一条**取不到正文**的消息（常见于引用机器人自己发的图
     # 或已撤回的消息）时返回空串，让调用方跳过。
     # 原来返回 `"[引用 大大怪 的消息] "`（后面什么都没有），这段垃圾会被塞进
     # 扮演态的 brief「用户点名要画的（最高优先）」，把真需求挤掉。
     if not str(body or "").strip() and not images:
-        return "", []
+        return ("", [], False) if with_owner else ("", [])
     head = "[引用 %s 的消息] " % who if who else "[引用的消息] "
+    if with_owner:
+        want = str((msg.get("sender") or {}).get("user_id") or "")
+        from_bot = bool(want) and want == qq_api.self_uin()
+        return head + body, images, from_bot
     return head + body, images

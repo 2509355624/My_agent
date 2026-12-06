@@ -144,6 +144,21 @@ JS = r"""
 const FRIEND = {cfg: null, active: 'lsRun', clock: {}, packSig: '',
                 sendTimer: null, wasBusy: false, starting: false, readyShown: ''};
 
+/* 2026-12-05 用户拍板：群友版没有「跳过查库」这个选项了——**写死不查库**。
+   控件本身在 NEW_FORM 里已经带 hidden-by-friend 藏掉，这里再把状态钉住：
+   母本的 restoreSkipSearch() 会从 localStorage 读上次的勾选，万一读到 '0'
+   就会把查库打开（十几轮 LLM，烧站主中转站额度）。所以清掉那个存储项，
+   并在初始化之后、以及每次 load 时强制勾上。
+   后端 /api/comic/script 对群友还有一道 `no_search = True` 的硬闸（见 routes）。 */
+function friendLockNoSearch() {
+  try { localStorage.removeItem('comic_no_search'); } catch (e) { }
+  const cb = document.getElementById('skipSearch');
+  if (cb) { cb.checked = true; cb.disabled = true; }
+}
+friendLockNoSearch();
+window.addEventListener('load', friendLockNoSearch);
+setTimeout(friendLockNoSearch, 0);
+
 function friendEl(id) { return document.getElementById(id); }
 function friendInline(id, msg, kind) {
   const el = friendEl(id);
@@ -538,16 +553,17 @@ def simplify_friend(s):
         </label>
         <span class="spacer" style="flex:1"></span>
         <label id="povModeWrap" style="font-size:12px;white-space:nowrap;color:var(--text-dim)"
-               title="POV：画面里只有女主。自由视角：机位由编剧挑。第三人称：双人同框。">
+               title="POV 第一人称 V2（默认）：画面里只有女主，许愿者 / 路人只走旁白、不进画面，一格一拍她的反应。POV 第一人称（原版）：老那套硬规则。自由视角：机位由编剧挑。第三人称：双人同框。">
           <select id="povMode" style="width:auto" onchange="rememberPovMode()">
-            <option value="pov">POV 第一人称</option>
+            <option value="pov_v2">POV 第一人称 V2（默认）</option>
+            <option value="pov">POV 第一人称（原版）</option>
             <option value="free">自由视角（自选机位）</option>
             <option value="third">第三人称（双人同框）</option>
           </select>
         </label>
-        <label id="skipSearchWrap" style="font-size:12px;white-space:nowrap;color:var(--text-dim)"
-               title="勾上就不查标签库，一次写完整剧本">
-          <input type="checkbox" id="skipSearch" checked onchange="rememberSkipSearch()"> 跳过查库
+        <label id="skipSearchWrap" class="hidden-by-friend" style="font-size:12px;white-space:nowrap;color:var(--text-dim)"
+               title="群友版固定不查库">
+          <input type="checkbox" id="skipSearch" checked disabled> 跳过查库
         </label>
         <label id="silverModeWrap" style="display:none;font-size:12px;white-space:nowrap;color:var(--text-dim)"
                title="自由视角使用 silver 连续漫画路线">
