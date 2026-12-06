@@ -1,0 +1,17 @@
+# 部署包依赖（装完就能跑：网页端 + 跑图台 + QQ 机器人）
+# 安装：双击 安装依赖.bat
+flask>=2.0
+requests>=2.28
+python-dotenv>=1.0
+duckduckgo-search>=5.0,<9
+
+# QQ 适配层收事件用的 WebSocket 客户端（app/qq_bot.py）
+# ⚠️ 少了这个包，机器人启动直接 ModuleNotFoundError: websockets
+websockets>=12.0
+
+# ComfyUI 采样进度监听用的另一套客户端（app/comfy_progress.py，import websocket）
+# 两个包名字像但不是同一个，都要装。
+websocket-client>=1.6
+
+# 图片处理：读群里的图、表情包打标、发图前转码
+Pillow>=10.0
