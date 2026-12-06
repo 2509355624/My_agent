@@ -4904,49 +4904,63 @@ class ComfyRejectLogTest(unittest.TestCase):
 
 
 class PeakInflightTest(_Base):
-    """在途上限：**只有一条规则**——一个会话最多同时在途 5 张。
+    """在途上限：按时段分三档（2026-12-06 按台账负载曲线重划）。
 
-    2026-11-25 用户拍板：原来那层分时段限流（早 10-12 / 晚 22-24 每人 1 张）
-    整条删掉。用户原话：「没有所谓的高峰期……本身用户就这么点，他们想怎么跑
-    就怎么跑，反正我这边是串行排队的」。这里锁住「任何时间都是 5」，免得以后
-    又有人把时段表加回来。
+    晚高峰 20:00-02:00 给 2 张，凌晨 04:00-09:00 给 4 张，其余 3 张。
+    2026-11-25 那次「没有高峰」的拍板针对的是旧的人为时段表（10-12/22-24
+    每人 1 张），这次按真实逐小时负载重划，别用那条结论回滚。
     """
 
     REAL_LIMIT = staticmethod(image_jobs.inflight_limit)
 
     @staticmethod
     def _ts(hour, minute=30):
-        return datetime(2026, 11, 25, hour, minute).timestamp()
+        return datetime(2026, 12, 6, hour, minute).timestamp()
 
-    def test_no_peak_windows_any_hour(self):
-        # 原来高峰是 10-12 / 22-24，现在这些点也必须和别的时间一样。
-        for hour in (0, 1, 9, 10, 11, 12, 13, 20, 21, 22, 23):
-            limit, label, window = self.REAL_LIMIT(self._ts(hour))
-            self.assertEqual(image_jobs.MAX_INFLIGHT, limit,
-                             "%d 点不该被限流" % hour)
-            self.assertEqual(("", ""), (label, window),
-                             "%d 点不该再有高峰话术" % hour)
+    def test_three_grades_by_hour(self):
+        cases = {
+            0: 2, 1: 2, 2: 3, 3: 3, 4: 4, 5: 4, 6: 4, 7: 4, 8: 4,
+            9: 3, 10: 3, 11: 3, 12: 3, 13: 3, 14: 3, 15: 3, 16: 3,
+            17: 3, 18: 3, 19: 3, 20: 2, 21: 2, 22: 2, 23: 2,
+        }
+        for hour, cap in cases.items():
+            limit, _label, _window = self.REAL_LIMIT(self._ts(hour))
+            self.assertEqual(cap, limit, "%d 点应为 %d 张" % (hour, cap))
+
+    def test_peak_labels_only_on_peak_hours(self):
+        for hour in (20, 22, 23, 0, 1):
+            _limit, label, window = self.REAL_LIMIT(self._ts(hour))
+            self.assertEqual(("晚高峰", "20:00-02:00"), (label, window))
+        for hour in (4, 6, 8):
+            _limit, label, window = self.REAL_LIMIT(self._ts(hour))
+            self.assertEqual(("凌晨低谷", "04:00-09:00"), (label, window))
+        for hour in (10, 15, 19):
+            _limit, label, window = self.REAL_LIMIT(self._ts(hour))
+            self.assertEqual(("", ""), (label, window))
 
     def test_peak_table_is_gone(self):
         self.assertFalse(hasattr(image_jobs, "PEAK_WINDOWS"))
         self.assertFalse(hasattr(image_jobs, "PEAK_HINT"))
 
-    def test_full_session_rejects_the_sixth(self):
-        # 5 张在途时再提交，要被拒并说明原因；这条与时段无关。
+    def test_full_session_rejects_the_next(self):
+        # 按当前时段档位充满，再多提交一张要被拒并说明原因。
+        cap = image_jobs.inflight_limit()[0]
         ctx = ("group", "9")
-        for _ in range(image_jobs.MAX_INFLIGHT):
+        for _ in range(cap):
             job, reason = self._enqueue(ctx)
             self.assertIsNone(reason)
             self.assertIsNotNone(job)
-        sixth, reason = self._enqueue(ctx)
-        self.assertIsNone(sixth)
+        extra, reason = self._enqueue(ctx)
+        self.assertIsNone(extra)
         self.assertIn("排着", reason)
         self.assertIn("等前面跑完", reason)
+        self.assertIn("最多 %d 张" % cap, reason)
 
-    def test_busy_text_has_no_peak_words(self):
-        reason = image_jobs.inflight_busy_text(5)
-        self.assertNotIn("高峰", reason)
+    def test_busy_text_mentions_the_current_cap(self):
+        reason = image_jobs.inflight_busy_text(5, 3)
         self.assertIn("排着", reason)
+        self.assertIn("最多 3 张", reason)
+        self.assertNotIn("高峰", reason)
 
 
 if __name__ == "__main__":

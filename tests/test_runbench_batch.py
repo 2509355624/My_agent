@@ -233,17 +233,19 @@ class NoLimitTest(unittest.TestCase):
                      "_token_inflight", "_weigh"):
             self.assertNotIn(name, self.src, "在途名额闸必须彻底删掉")
 
-    def test_jobs_has_no_peak_layer(self):
+    def test_jobs_inflight_limit_is_time_graded(self):
+        """2026-12-06 拍板：在途上限按时段分三档（晚高峰 2 / 平峰 3 / 凌晨 4）。"""
         import app.features.image.jobs as image_jobs
-        self.assertFalse(hasattr(image_jobs, "PEAK_WINDOWS"),
-                         "jobs 里的时段表必须删掉")
-        cap = image_jobs.MAX_INFLIGHT
-        self.assertEqual(cap, 2, "唯一规则：一个会话最多同时在途 2 张")
-        # inflight_limit 保留（三处调用点在用），任何时间都必须是同一个 cap。
-        for hour in (0, 9, 10, 11, 21, 22, 23):
-            ts = time.mktime((2026, 11, 25, hour, 30, 0, 0, 0, -1))
+        self.assertEqual(image_jobs.MAX_INFLIGHT, 2, "最紧一档是 2")
+        cases = {
+            0: 2, 1: 2, 2: 3, 3: 3, 4: 4, 5: 4, 6: 4, 7: 4, 8: 4,
+            9: 3, 10: 3, 11: 3, 12: 3, 13: 3, 14: 3, 15: 3, 16: 3,
+            17: 3, 18: 3, 19: 3, 20: 2, 21: 2, 22: 2, 23: 2,
+        }
+        for hour, cap in cases.items():
+            ts = time.mktime((2026, 12, 6, hour, 30, 0, 0, 0, -1))
             self.assertEqual(image_jobs.inflight_limit(ts)[0], cap,
-                             "%d 点也该是 %d 张，不该有高峰" % (hour, cap))
+                             "%d 点应为 %d 张" % (hour, cap))
 
 
 class DrawFiveTest(unittest.TestCase):

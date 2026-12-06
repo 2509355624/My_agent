@@ -729,12 +729,16 @@ assert.equal(again, 1, "同一颗重画按钮连点只收一次");
         with open(jobs, encoding="utf-8") as f:
             jp = f.read()
         self.assertEqual(image_jobs.MAX_INFLIGHT, 2,
-                         "唯一规则：一个会话最多同时在途 2 张")
-        # 2026-11-25 用户拍板：高峰时段那条整条删掉（10–12 / 22–24 收紧到 1
-        # 是后加的，之前从来没有）。现在任何时间都跟随 MAX_INFLIGHT。
+                         "最低档：晚高峰一个会话最多同时在途 2 张")
+        # 2026-12-06 拍板：按时段分三档（2 / 3 / 4），档位常量必须都在。
+        self.assertIn("INFLIGHT_PEAK = 2", jp)
+        self.assertIn("INFLIGHT_NORMAL = 3", jp)
+        self.assertIn("INFLIGHT_QUIET = 4", jp)
         self.assertNotIn("PEAK_WINDOWS", jp)
-        self.assertNotIn("早高峰", jp)
-        self.assertIn("if cur >= chan.max_inflight and not priority:", jp)
+        # 分档后本地通道按 inflight_limit() 取 cap，不再吃 chan.max_inflight。
+        self.assertIn(
+            "cap = inflight_limit()[0] if chan.local else chan.max_inflight", jp)
+        self.assertIn("if cur >= cap and not priority:", jp)
 
     def test_download_has_no_panel_and_failure_is_one_line(self):
         hide = _read("js/hide.js")

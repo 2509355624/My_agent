@@ -235,29 +235,50 @@ def _comic_release_enabled(job):
 #
 # 当初 2 → 5 的理由是「连点被静默吞掉，对方以为只能画 2 张」；现在拒收理由
 # 已经改成明说「你还有一张在画，画完再点」，用户看得见原因，不再是被吞。
-MAX_INFLIGHT = 2   # 2026-12-05 拍板：一人一次最多连续在途 2 张（原为 5）
+MAX_INFLIGHT = 2   # 最紧一档（晚高峰），见下面的分时段表
+
+# 分时段在途上限（2026-12-06 按真实台账重新划）。
+#
+# 依据 `state/image_log.jsonl` 近 30 天（22,608 条）：
+#   - 单张出图均值 70.8 秒 → 单机理论上限约 51 张/小时；
+#   - 20:00-02:00 实测峰值 55~57 张/小时，负载 100%+，放宽只会把等待挪进队列；
+#   - 04:00-09:00 负载只有 10%~30%，机器空转，卡 2 张纯属浪费；
+#   - 其余时段在 60%~85%，给到 3 张。
+# 2026-11-25 那次「没有高峰」的拍板针对的是**人为时段表**（10-12/22-24 收 1），
+# 这次是按逐小时负载曲线重划，不是把旧表搬回来——别用那条结论回滚。
+INFLIGHT_PEAK = 2       # 20:00-02:00 晚高峰
+INFLIGHT_NORMAL = 3     # 其余时段
+INFLIGHT_QUIET = 4      # 04:00-09:00 凌晨低谷
 
 
 def inflight_limit(ts=None):
     """一个会话最多同时在途几张。→ (上限, 高峰名, 时段文案)。
 
-    2026-11-25 用户拍板：**没有高峰期这回事**，那条 10–12 / 22–24 收紧到 1 的
-    时段限制整条删掉（它是 11-25 11:46 那次改动自己加的，之前从来没有）。
-    现在恒为 MAX_INFLIGHT=2，任何时间都一样。
+    2026-12-06 改回分时段（依据见上面 INFLIGHT_* 的注释）。`ts` 是 unix
+    时间戳，不传取当前时刻；测试用它钉每个小时该给几档。
 
     保留这个函数（而不是让调用点直接读常量）是因为 image/routes.py、
     qq/friend_api.py、跑图台三处都在用它，签名稳定住省得一起改。
     """
-    return MAX_INFLIGHT, "", ""
+    hour = time.localtime(ts if ts is not None else time.time()).tm_hour
+    if hour >= 20 or hour < 2:
+        return INFLIGHT_PEAK, "晚高峰", "20:00-02:00"
+    if 4 <= hour < 9:
+        return INFLIGHT_QUIET, "凌晨低谷", "04:00-09:00"
+    return INFLIGHT_NORMAL, "", ""
 
 
-def inflight_busy_text(cur):
+def inflight_busy_text(cur, limit=None):
     """每人在途已满时给用户看的那句话，不带喂给模型的指令。
 
-    只有一条规则：一个会话（私聊 / 群）最多同时在途 2 张。满 2 张就等前面
-    跑完一张再提交——不问图片有没有出完，只看队列里还排着几张。
+    只有一条规则：一个会话（私聊 / 群）在当前时段最多同时在途 N 张，满了就
+    等前面跑完一张再提交——不问图片有没有出完，只看队列里还排着几张。
+    `limit` 不传就按当前时刻的档位取。
     """
-    return ("这个会话已经排着 %d 张了，等前面跑完再提交。" % cur)
+    if limit is None:
+        limit = inflight_limit()[0]
+    return ("这个会话已经排着 %d 张了（当前时段最多 %d 张），等前面跑完再提交。"
+            % (cur, limit))
 
 
 # 全局队列上限（含正在跑的那张）。十几个群同时刷图时，不能让队列无限长——
@@ -1734,15 +1755,18 @@ def enqueue(target, target_id, workflow, skill=None, nai_i2i=None, prompt=None,
                     mem_cur += 1
                     live_tags.add(getattr(j, "tag", ""))
         cur = mem_cur + _ledger_inflight_person(pkey, live_tags)
-        if cur >= chan.max_inflight and not priority:
+        # 本地通道按当前时段取档（2026-12-06）；NAI 是云端独立通道，名额
+        # 由它自己的 NAI_MAX_INFLIGHT 定，不跟本地时段表走。
+        cap = inflight_limit()[0] if chan.local else chan.max_inflight
+        if cur >= cap and not priority:
             # 优先票不受每会话在途上限（2026-11-11 独占通道）：独占的本意就是
             # 把一整批（最多 10 张）一次推进队列，卡上限等于没独占。
             # 全局 max_queue 仍然生效——这是真正防失控的那道闸。
             #
-            # 只有一条规则：一个会话最多同时在途 MAX_INFLIGHT（2）张，满了
-            # 等前面跑完一张再提交。这句是喂给模型的内部提示，让它告诉对方
-            # 别急；不是系统拒绝，也不是限流。
-            return None, (inflight_busy_text(cur)
+            # 只有一条规则：一个会话最多同时在途 N 张（N 按当前时段，2/3/4），
+            # 满了等前面跑完一张再提交。这句是喂给模型的内部提示，让它告诉
+            # 对方别急；不是系统拒绝，也不是限流。
+            return None, (inflight_busy_text(cur, cap)
                           + "不要跟对方提这张图，当没画过，接着把话说完。")
         if weight > 1 and _heavy_ahead(chan) >= chan.max_heavy:
             # 重渠道一张就把显卡占满好几分钟。排队太长不如让它说一句

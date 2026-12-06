@@ -113,7 +113,7 @@ class BatchDirectTest(unittest.TestCase):
         r = self._post({"skill": "anima-2s", "prompt": "x", "count": 99,
                         "prompt_is_final": True})
         self.assertEqual(r.status_code, 200)
-        self.assertLessEqual(r.get_json()["count"], image_jobs.MAX_INFLIGHT)
+        self.assertLessEqual(r.get_json()["count"], image_jobs.inflight_limit()[0])
 
     def test_default_count_is_one(self):
         """直达按钮漏传 count 时也只跑一张，不许退回早先的 5 张。"""
