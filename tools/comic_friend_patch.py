@@ -565,6 +565,10 @@ def simplify_friend(s):
                title="群友版固定不查库">
           <input type="checkbox" id="skipSearch" checked disabled> 跳过查库
         </label>
+        <label id="safeModeWrap" class="hidden-by-friend" style="font-size:12px;white-space:nowrap;color:var(--text-dim)"
+               title="安全模式：站主自用，规避湿身/蹲跪趴/亲密接触/泳池浴室等擦边内容">
+          <input type="checkbox" id="safeMode" disabled> 安全模式
+        </label>
         <label id="silverModeWrap" style="display:none;font-size:12px;white-space:nowrap;color:var(--text-dim)"
                title="自由视角使用 silver 连续漫画路线">
           <select id="silverMode" style="width:auto" onchange="rememberSilverMode()">

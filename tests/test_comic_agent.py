@@ -1314,6 +1314,25 @@ class PromptTest(unittest.TestCase):
             self.assertNotIn("开始】", prompt)
             self.assertNotIn("结束】", prompt)
 
+    def test_safe_mode_appends_only_when_enabled(self):
+        """安全模式（2026-12-07，默认关）：不开时三段提示词都不含规避擦边段；
+        开了之后编剧 / 补正 / 修订三段都追加同一安全段。"""
+        mark = "安全模式 · 规避擦边"
+        defaults = (comic_agent._system_prompt(3),
+                    comic_agent._fix_system_prompt(),
+                    comic_agent._chat_system_prompt())
+        enabled = (comic_agent._system_prompt(3, safe_mode=True),
+                   comic_agent._fix_system_prompt(safe_mode=True),
+                   comic_agent._chat_system_prompt(safe_mode=True))
+        for prompt in defaults:
+            self.assertNotIn(mark, prompt)
+        for prompt in enabled:
+            self.assertIn(mark, prompt)
+            # 几条核心禁忌口径都得落到提示里（湿身 / 亲密接触 / 高风险场景）
+            self.assertIn("湿身", prompt)
+            self.assertIn("摸头", prompt)
+            self.assertIn("温泉", prompt)
+
     def test_tool_call_format_is_taught(self):
         """必须写明 [[TOOL:...]]{...} 格式。
 

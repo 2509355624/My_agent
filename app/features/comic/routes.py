@@ -289,11 +289,25 @@ def _norm_pov_mode(v, default=_DEFAULT_POV_MODE):
     return v if v in _POV_MODES else default
 
 
-def _write_pov_mode(path, mode):
-    """把这一话的视角模式记进任务目录。写不进去只记日志——不影响出稿。"""
+def _write_pov_mode(path, mode, safe_mode=False):
+    """把这一话的视角模式记进任务目录。写不进去只记日志——不影响出稿。
+
+    safe_mode（2026-12-07）：规避擦边安全段开关，默认关。同一个 mode.json
+    里合并写，避免视角模式重写时把安全模式冲掉。
+    """
     try:
-        with open(os.path.join(path, "mode.json"), "w", encoding="utf-8") as f:
-            json.dump({"pov_mode": mode}, f, ensure_ascii=False)
+        existing = {}
+        fp = os.path.join(path, "mode.json")
+        if os.path.isfile(fp):
+            try:
+                with open(fp, encoding="utf-8") as f:
+                    existing = json.load(f) or {}
+            except (OSError, ValueError):
+                existing = {}
+        existing["pov_mode"] = mode
+        existing["safe_mode"] = bool(safe_mode)
+        with open(fp, "w", encoding="utf-8") as f:
+            json.dump(existing, f, ensure_ascii=False)
     except OSError as exc:
         comic.log.warning("写 mode.json 失败 %s：%s", path, exc)
 
@@ -306,6 +320,15 @@ def _read_pov_mode(path):
     except (OSError, ValueError):
         return _LEGACY_POV_MODE
     return _norm_pov_mode(m, _LEGACY_POV_MODE)
+
+
+def _read_safe_mode(path):
+    """读任务的安全模式开关；老任务 / 坏文件 / 没写过一律退回 False（默认关）。"""
+    try:
+        with open(os.path.join(path, "mode.json"), encoding="utf-8") as f:
+            return bool(json.load(f).get("safe_mode"))
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 # 编剧任务：{job_id: {...}}。与 _JOBS 分开——_JOBS 以**任务目录**为键（要等
@@ -867,6 +890,7 @@ def api_comic_tasks():
             pass
         # 这一集编剧时用的视角模式（老任务没有 mode.json → pov）
         item["pov_mode"] = _read_pov_mode(path)
+        item["safe_mode"] = _read_safe_mode(path)
         out.append(item)
 
     def _key(it):
@@ -935,6 +959,18 @@ def api_comic_script():
     # 视角模式（2026-10-22）：pov = 全篇第一人称硬规则（默认，与之前完全一样）；
     # free = 不加 POV 硬性规则，机位由编剧按规范自己挑（可以双人同框）。
     pov_mode = _norm_pov_mode(data.get("pov_mode"))
+    # 安全模式（2026-12-07）：默认关。开了之后编剧 / 补正 / 修订三段提示词都
+    # 追加规避擦边约束段（湿身 / 蹲跪姿 / 亲密接触 / 高风险场景）。字符串形态
+    # 也认，避免 `bool("false") is True` 老坑。
+    safe_mode = data.get("safe_mode", False)
+    if isinstance(safe_mode, str):
+        safe_mode = safe_mode.strip().lower() not in ("", "0", "false", "no", "off")
+    else:
+        safe_mode = bool(safe_mode)
+    if qq:
+        # 安全模式是站主自用的擦边规避开关，群友页面已藏掉控件；这里写死关，
+        # 挡旧缓存页面 / 手搓请求把它打开（与 no_search 同一道群友闸）。
+        safe_mode = False
     # 连载（2026-10-18）：prev = 上一集的任务号，给了就把它的气泡+旁白当前情。
     # 目录名过一遍 `_task_dir` 校验（它挡住 `..` 和绝对路径），指不到就当没给。
     prev = str(data.get("prev") or "").strip()
@@ -1004,13 +1040,15 @@ def api_comic_script():
             brief, panels=panels_n, character=character,
             provider=provider_, model=model_, progress=_progress,
             prev=prev_text, no_search=no_search, pov_mode=pov_mode,
-            prev_outfit_text=prev_outfit_text, strict=strict_)
+            prev_outfit_text=prev_outfit_text, strict=strict_,
+            safe_mode=safe_mode)
         # POV 才保留现有内容补正链路。
         _progress("编剧交稿，开始补正")
         try:
             fix_ = comic_agent.fix_script(brief, text_, provider=provider_,
                                           model=model_, progress=_progress,
-                                          pov_mode=pov_mode, strict=strict_)
+                                          pov_mode=pov_mode, strict=strict_,
+                                          safe_mode=safe_mode)
         except Exception as exc:            # 补正绝不许拖垮编剧（strict 换道除外）
             comic.log.exception("补正失败 job=%s", job)
             fix_ = {"text": text_, "issues": [], "diff": [], "adopted": False,
@@ -1059,7 +1097,7 @@ def api_comic_script():
                 f.write(brief + "\n")
             # 视角模式落盘：之后单独触发的「重新补正」「修订助手」靠它判断该用哪套
             # 视角规则（不落盘它们就只能退回 pov，把双人剧本改回单人）。
-            _write_pov_mode(path, pov_mode)
+            _write_pov_mode(path, pov_mode, safe_mode)
             # 上一集是谁也记一笔：下一集接着接的时候，下拉里能看出这条链。
             if prev:
                 with open(os.path.join(path, "prev.txt"), "w",
@@ -1071,6 +1109,7 @@ def api_comic_script():
                 _SCRIPT_JOBS[job].update(state="done", script=final,
                                          original=text, task=os.path.basename(path),
                                          fix=report, pov_mode=pov_mode,
+                                         safe_mode=safe_mode,
                                          # 自由视角才有：固定部分 + 逐格动态部分，
                                          # 界面按两栏显示（POV 是 None）。
                                          silver=fix.get("silver"))
@@ -1559,7 +1598,8 @@ def api_comic_fix():
         return comic_agent.fix_script(
             brief, original, provider=provider_, model=model_, strict=strict_,
             progress=lambda m: comic.log.info("[comic-fix] %s", m),
-            pov_mode=_read_pov_mode(path))
+            pov_mode=_read_pov_mode(path),
+            safe_mode=_read_safe_mode(path))
 
     def _work():
         charged = False
@@ -1601,7 +1641,8 @@ def api_comic_script_text():
         path = _task_dir(request.args.get("task"))
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 404
-    out = {"ok": True, "pov_mode": _read_pov_mode(path)}
+    out = {"ok": True, "pov_mode": _read_pov_mode(path),
+           "safe_mode": _read_safe_mode(path)}
     for key, name in (("script", "script.md"), ("original", "script_original.md")):
         fp = os.path.join(path, name)
         if os.path.isfile(fp):
@@ -2148,7 +2189,8 @@ def api_comic_chat_revise():
                                        history=history[-8:],   # 最近 4 轮够用了
                                        provider=provider_, model=model_,
                                        strict=strict_,
-                                       pov_mode=_read_pov_mode(path))
+                                       pov_mode=_read_pov_mode(path),
+                                       safe_mode=_read_safe_mode(path))
 
     def _work():
         if qq:

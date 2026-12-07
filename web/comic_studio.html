@@ -271,6 +271,10 @@
              title="勾上就不查标签库，直接把规则给编剧模型、一次写完整剧本（快到十几倍）；取消勾选则先查库再写">
         <input type="checkbox" id="skipSearch" checked onchange="rememberSkipSearch()"> 跳过查库
       </label>
+      <label id="safeModeWrap" style="font-size:12px;white-space:nowrap;color:var(--text-dim)"
+             title="安全模式：编剧 / 补正 / 修订都会主动避开容易被判「色情性暗示」的内容——衣服完整干爽不透、不写湿身汗湿、不写蹲跪趴/抬腿/露大腿特写、不写摸头搂抱贴贴牵手等亲密接触、避开泳池浴室温泉淋雨等场景，姿势以端坐站立正常坐姿为主。默认关，只在自己容易被限流的号上手动开。">
+        <input type="checkbox" id="safeMode" onchange="rememberSafeMode()"> 安全模式
+      </label>
       <label id="silverModeWrap" style="display:none;font-size:12px;white-space:nowrap;color:var(--text-dim)"
              title="自由视角使用 silver 连续漫画路线，只请求一次模型，不经过补正 AI">
         <select id="silverMode" style="width:auto" onchange="rememberSilverMode()">
@@ -522,6 +526,7 @@ function rememberTask(t) {
 let TIMER = null;
 let SCRIPT_JOB = null;    // 正在跑的编剧任务 id（编剧是后台 agent，轮询取结果）
 let SCRIPT_NO_SEARCH = true;  // 这一轮编剧是否跳过了查库（只影响提示文案）
+let SCRIPT_SAFE_MODE = false; // 这一轮编剧是否开安全模式（提示词规避擦边，2026-12-07）
 let PROVIDERS = [];       // /api/providers 拉回来的候选家（编剧模型下拉）
 let RUNNING = null;       // 后台正在跑的阶段（scene/bubble/fix）——renderSlot
                           // 拿它区分「真排队」和「没线程会来跑的假排队」
@@ -610,6 +615,25 @@ function restoreSkipSearch() {
   try { v = localStorage.getItem(LS_NO_SEARCH); } catch (e) { }
   // 没存过就是默认勾上；存过 '0' 才取消。
   document.getElementById('skipSearch').checked = (v !== '0');
+}
+
+// 「安全模式」（2026-12-07）：默认关。开了之后编剧 / 补正 / 修订三段提示词都追加
+// 规避擦边约束段（湿身 / 蹲跪姿 / 亲密接触 / 高风险场景）。记住上次勾选。
+const LS_SAFE_MODE = 'comic_safe_mode';
+
+function safeMode() {
+  return document.getElementById('safeMode').checked;
+}
+
+function rememberSafeMode() {
+  try { localStorage.setItem(LS_SAFE_MODE, safeMode() ? '1' : '0'); } catch (e) { }
+}
+
+function restoreSafeMode() {
+  let v = null;
+  try { v = localStorage.getItem(LS_SAFE_MODE); } catch (e) { }
+  // 没存过一律不勾（默认关）；存过 '1' 才勾上。
+  document.getElementById('safeMode').checked = (v === '1');
 }
 
 // 「视角模式」（2026-10-22）：pov = 全篇第一人称硬规则；free = 不加 POV 限制，
@@ -845,6 +869,7 @@ async function genScript() {
   if (!brief) { toast('先写需求（视角/主角/剧情）', true); return; }
   const btn = document.getElementById('btnScript');
   SCRIPT_NO_SEARCH = skipSearch();       // 开跑那一刻定死，中途改勾选不影响本轮
+  SCRIPT_SAFE_MODE = safeMode();         // 同上：安全模式快照，中途改不影响本轮
   // 新一轮失败时不应继续展示上一集的剧本，避免用户误以为失败稿已经生成。
   document.getElementById('script').value = '';
   document.getElementById('script').style.display = 'none';
@@ -869,6 +894,8 @@ async function genScript() {
       no_search: SCRIPT_NO_SEARCH,
       // 视角模式：pov 走原来的硬规则；free / third 走 silver 一次 API。
       pov_mode: povMode(),
+      // 安全模式：默认关，开了之后三段提示词都追加规避擦边约束段。
+      safe_mode: SCRIPT_SAFE_MODE,
       silver_mode: silverMode()
     });
     SCRIPT_JOB = d.job;
@@ -2334,6 +2361,7 @@ function poll() {
 async function restoreSession() {
   restoreSkipSearch();
   restorePovMode();
+  restoreSafeMode();
   restoreSilverMode();
   // 视角是从 localStorage 恢复的，恢复后必须再算一次控件显隐；否则页面
   // 会显示 free，但仍保留 POV 的「跳过查库」，并隐藏 silver 模式选择。
@@ -2454,6 +2482,8 @@ async function loadTaskUI(name, prefix) {
     // 打开旧任务时把视角下拉同步成**这一集当时用的模式**（2026-10-22）：下拉只
     // 影响「下一次生成剧本」，但显示和任务对不上会让人以为能改已出的剧本。
     if (s.pov_mode) setPovMode(s.pov_mode);
+    // 安全模式跟着这一集当时的开关回显（老任务没有 → 不勾）。
+    document.getElementById('safeMode').checked = !!s.safe_mode;
     if (s.script) {
       ta.style.display = 'block'; ta.value = s.script;
       document.getElementById('scriptOps').style.display = 'flex';

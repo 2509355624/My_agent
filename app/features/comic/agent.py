@@ -2008,6 +2008,48 @@ _POV_V2_RULES_SECTION = _POV_RULES_SECTION.replace(
 )
 
 
+# ─── 安全模式（2026-12-07 用户拍板新增，默认关闭）──────────────────────
+#
+# 背景：账号两次因「性暗示 / 擦边」被限流。安全模式开了之后，写剧本和分格
+# 画面词时主动规避容易被平台判擦边的衣着、姿势、亲密接触和场景；不开时
+# 行为与现在完全一致。这只是规避平台判罚的稳妥口径，不是内容准入闸门——
+# 正常说话、做事、反应照旧写。
+_SAFE_MODE_SECTION = """【安全模式 · 规避擦边（2026-12-07 起，本话必须遵守）】
+
+平台按「性暗示 / 擦边」限流。下面这些衣着、姿势、接触和场景，一律不写进
+画面词、标签和台词旁白；宁可保守，不要打擦边球。
+
+1. 衣着：完整、干爽、不透。
+   - 禁湿身 / 汗湿 / 淋雨贴身 / 被水打湿贴在身上的衣服（wet clothes, wet
+     shirt, sweaty, soaked, rain-soaked, see-through）；不写浴巾、内衣、
+     泳衣、吊带睡裙、露腰露脐、超短裙、紧身暴露款。
+   - 不写胸部、臀部、裙底、大腿根部的特写或低角度仰拍；下装长度盖住大腿
+     中段以上。
+
+2. 姿势：端坐、站立、正常坐姿为主。
+   - 禁蹲姿、跪姿、趴姿、抬腿、跪趴、撅臀、弯腰露背、抬腿坐、分开腿坐
+     （crouching, kneeling, squatting, on knees, lying prone, spread legs,
+     leaning forward, bent over）。
+   - 景别用中景 / 半身 / 全身正常机位，不用低角度仰拍裙底，不用腿部特写。
+
+3. 双人接触：普通并排、对话同框可以；亲密肢体接触一律不写。
+   - 禁摸头、搂抱、拥抱、贴贴、牵手、靠肩、贴脸、抚摸、搂腰、勾脖子、
+     依偎、摸大腿（head pat, hug, embrace, hand in hand, leaning on shoulder,
+     close hug, patting head, stroking）。
+   - 两人之间留正常社交距离，不写贴身紧贴的姿势。
+
+4. 场景：高风险场景不进剧本。
+   - 禁泳池 / 游泳馆 / 温泉 / 浴室 / 更衣间 / 澡堂 / 桑拿 / 淋雨场景 / 刚运动
+     完满身汗的情节（pool, onsen, bathroom, shower, changing room, locker
+     room, bathhouse, sauna）。
+
+5. 台词与旁白：不带暧昧、挑逗、性暗示、呻吟、喘息类措辞；情绪表达用正常的
+   喜怒哀乐，不写调情、贴耳低语这类暗示性台词。
+
+6. 角色就是日常学生 / 生活人物，表情动作自然大方；这套口径只规避平台判罚，
+   不要求把人物写得呆板——正常的说话、做事、反应都照旧写。"""
+
+
 # ─── 第六档：POV 第一人称 · 逐格换人（2026-12-06 用户拍板新增）───────
 #
 # 用户原话：「多女主，说白了就是不同的页面去……相当于我作为第一人称 POV 视角，
@@ -2843,7 +2885,7 @@ _MODE_KEYS = ("__POV_RULES__", "__VIEW_DECL__", "__COUNT_RULES__",
               "__NARR_PERSON__", "__SPEAKER_BRIEF__")
 
 
-def _system_prompt(panels, no_search=False, pov_mode="pov"):
+def _system_prompt(panels, no_search=False, pov_mode="pov", safe_mode=False):
     """拼整份 system。
 
     三个正交开关：
@@ -2855,6 +2897,8 @@ def _system_prompt(panels, no_search=False, pov_mode="pov"):
         `pov_multi` 第一人称、两位女主同框（2026-12-01）
         `pov_v2`    第一人称 V2：规则 14–20 原样继承 + 画外第三方走旁白
                     + 反应向 + 服饰锚（2026-12-05，不动原 `pov` 档）
+      - safe_mode=True  追加「规避擦边」安全段（2026-12-07，默认关）；不开
+                        与现有行为完全一致。
 
     各档共用的部分（规范正文、格数、长度、禁用词、颜色规则）一个字不动——
     换模式只是换机位口径，**不是放宽画面质量要求**。
@@ -2874,6 +2918,8 @@ def _system_prompt(panels, no_search=False, pov_mode="pov"):
     text = text.replace("__MAX_LABELS__", str(comic_writer.MAX_LABELS))
     text = text.replace("__PANELS__", str(panels))
     text = text.replace("__PACING__", comic_writer._pacing(panels))
+    if safe_mode:
+        text = text + "\n\n" + _SAFE_MODE_SECTION
     return text
 
 
@@ -3426,7 +3472,7 @@ def prev_outfit(script_path, limit=160):
 def write_script(brief, panels=3, character="", provider=None, model=None,
                  max_rounds=MAX_ROUNDS, tries=2, progress=None, prev="",
                  no_search=False, pov_mode="pov", prev_outfit_text="",
-                 strict=False):
+                 strict=False, safe_mode=False):
     """写剧本。返回剧本文本（markdown，已含头部备选记录）。
 
     参数：
@@ -3462,7 +3508,8 @@ def write_script(brief, panels=3, character="", provider=None, model=None,
 
     base = [
         {"role": "system", "content": _system_prompt(panels, no_search=no_search,
-                                                     pov_mode=pov_mode)},
+                                                     pov_mode=pov_mode,
+                                                     safe_mode=safe_mode)},
         {"role": "user", "content": comic_writer._user_prompt(brief, panels,
                                                               character, prev,
                                                               prev_outfit_text)},
@@ -3783,7 +3830,7 @@ def _pov_rules_text():
     return m.group(1).strip() if m else ""
 
 
-def _fix_system_prompt(pov_mode="pov"):
+def _fix_system_prompt(pov_mode="pov", safe_mode=False):
     """补正员的系统提示 = 角色与工作范围 + 规范全文 + 视角规则（按模式）。
 
     三份与编剧 / 修订助手同一来源：规范全文走 `_story_spec_text`，视角规则从
@@ -3792,6 +3839,8 @@ def _fix_system_prompt(pov_mode="pov"):
     pov_mode="free" 时换成自由视角规则段、规范裁掉「唯一 POV」章节。**这一步
     不能漏**：补正员的职责就是照规则改稿，喂它 POV 规则，它会把双人剧本改回
     单人（这是模式切换最容易踩的坑）。
+
+    safe_mode=True 追加规避擦边安全段（2026-12-07，默认关）。
     """
     spec = _story_spec_text(pov_mode) or ""
     if pov_mode == "third":
@@ -3837,7 +3886,10 @@ def _fix_system_prompt(pov_mode="pov"):
         base = _FIX_SYSTEM
         head = ("\n\n以下是第一人称 POV 视角硬规则（与编剧同一份，补正时同样"
                 "必须遵守；改画面词时逐条对照）：\n\n")
-    return base + "\n\n以下是必须遵守的分镜规范全文：\n\n" + spec + head + rules
+    out = base + "\n\n以下是必须遵守的分镜规范全文：\n\n" + spec + head + rules
+    if safe_mode:
+        out = out + "\n\n" + _SAFE_MODE_SECTION
+    return out
 
 
 def _fmt_issues(issues):
@@ -3966,7 +4018,8 @@ _SELF_AUDIT = {
 
 
 def fix_script(brief, text, provider=None, model=None, timeout=None,
-               progress=None, issues=None, pov_mode="pov", strict=False):
+               progress=None, issues=None, pov_mode="pov", strict=False,
+               safe_mode=False):
     """补正一遍剧本：代码出清单（**只做检测**）→ 模型照清单补 → **直接采纳**。
 
     ⚠️ 2026-10-12 用户拍板：**取消准入闸门**。代码的服饰词表盖不全几万种服饰，
@@ -4022,7 +4075,8 @@ def fix_script(brief, text, provider=None, model=None, timeout=None,
                     "你要自己把全文对照规范审一遍：%s）"
                     % _SELF_AUDIT.get(pov_mode, _SELF_AUDIT["pov"]))
     messages = [
-        {"role": "system", "content": _fix_system_prompt(pov_mode)},
+        {"role": "system", "content": _fix_system_prompt(pov_mode,
+                                                         safe_mode=safe_mode)},
         {"role": "user", "content":
             "【原始需求】\n%s\n\n%s\n\n【编剧交的剧本】\n%s"
             % (brief or "（作者没给需求）", task_sec, text)},
@@ -4103,12 +4157,14 @@ _CHAT_SYSTEM = """你是分镜剧本的**修订助手**，在聊天框里陪作�
 输出只含上述两种形态之一，前后不要任何说明、注释或代码块围栏。"""
 
 
-def _chat_system_prompt(pov_mode="pov"):
+def _chat_system_prompt(pov_mode="pov", safe_mode=False):
     """修订助手的系统提示 = 角色与两种回复形态 + 规范全文 + 视角规则（按模式）。
 
     后两份与补正员同一来源（用户 2026-10-12 拍板：改稿 AI 也得知道视角规则）。
     非 pov 档（free / third）都要换视角规则——否则作者说「这格改成双人」，
     修订助手会按 POV 硬规则拒绝，或者又改回单人。
+
+    safe_mode=True 追加规避擦边安全段（2026-12-07，默认关）。
     """
     spec = _story_spec_text(pov_mode) or ""
     if pov_mode == "third":
@@ -4140,7 +4196,10 @@ def _chat_system_prompt(pov_mode="pov"):
         rules = _pov_rules_text()
         head = ("\n\n以下是第一人称 POV 视角硬规则（与编剧同一份，改剧本时同样"
                 "必须遵守）：\n\n")
-    return _CHAT_SYSTEM + "\n\n以下是必须遵守的分镜规范全文：\n\n" + spec + head + rules
+    out = _CHAT_SYSTEM + "\n\n以下是必须遵守的分镜规范全文：\n\n" + spec + head + rules
+    if safe_mode:
+        out = out + "\n\n" + _SAFE_MODE_SECTION
+    return out
 
 
 # 「答复：」标记——讨论形态的第一行。允许被加粗（**答复：**）或换行。
@@ -4198,7 +4257,8 @@ def _panel_mismatch_note(panels, orig_panels):
 
 
 def chat_revise(script, message, brief="", history=None, provider=None,
-                model=None, timeout=None, pov_mode="pov", strict=False):
+                model=None, timeout=None, pov_mode="pov", strict=False,
+                safe_mode=False):
     """和修订助手聊一句：要么拿回一份改好的剧本，要么拿回一段答复。
 
     采纳判据与补正同一条哲学——**只判格式，不判内容**（用户 2026-10-12 拍板：
@@ -4235,7 +4295,8 @@ def chat_revise(script, message, brief="", history=None, provider=None,
         if role in ("user", "assistant") and content:
             clean_hist.append({"role": role, "content": content})
 
-    messages = ([{"role": "system", "content": _chat_system_prompt(pov_mode)}]
+    messages = ([{"role": "system", "content": _chat_system_prompt(
+        pov_mode, safe_mode=safe_mode)}]
                 + clean_hist
                 + [{"role": "user", "content":
                     "【原始需求】\n%s\n\n【当前剧本】%s\n%s\n\n【作者这句话】\n%s"

@@ -286,6 +286,57 @@ class ComicScriptApiTest(unittest.TestCase):
             self._wait(d["job"])
         self.assertEqual(m.call_args.kwargs.get("pov_mode"), "pov_v2")
 
+    def _fake_fix(self):
+        return {"text": GOOD_SCRIPT, "issues": [], "diff": [], "adopted": False,
+                "status": "nochange", "warnings": [], "audit": [],
+                "skipped": False, "model": ""}
+
+    def test_safe_mode_defaults_off(self):
+        """不传 safe_mode = 关：编剧 / 补正都收到 False，行为与现状一致。"""
+        with mock.patch.object(comic_agent, "write_script",
+                               return_value=GOOD_SCRIPT) as w, \
+                mock.patch.object(comic_agent, "fix_script",
+                                  return_value=self._fake_fix()) as f:
+            d = self._post(panels=1)
+            self._wait(d["job"])
+        self.assertIs(w.call_args.kwargs.get("safe_mode"), False)
+        self.assertIs(f.call_args.kwargs.get("safe_mode"), False)
+
+    def test_safe_mode_forwarded_and_persisted(self):
+        """开了安全模式：编剧 / 补正都收到 True，且落进 mode.json 供重跑 / 修订回读。"""
+        with mock.patch.object(comic_agent, "write_script",
+                               return_value=GOOD_SCRIPT) as w, \
+                mock.patch.object(comic_agent, "fix_script",
+                                  return_value=self._fake_fix()) as f:
+            d = self._post(panels=1, safe_mode=True)
+            self._wait(d["job"])
+        self.assertIs(w.call_args.kwargs.get("safe_mode"), True)
+        self.assertIs(f.call_args.kwargs.get("safe_mode"), True)
+        with open(os.path.join(self.tmp, "C20261011-01", "mode.json"),
+                  encoding="utf-8") as fh:
+            self.assertTrue(json.load(fh)["safe_mode"])
+
+    def test_safe_mode_string_false(self):
+        """字符串 "false" 不能被 bool() 当成真（与 no_search 同一个老坑）。"""
+        with mock.patch.object(comic_agent, "write_script",
+                               return_value=GOOD_SCRIPT) as m:
+            d = self._post(panels=1, safe_mode="false")
+            self._wait(d["job"])
+        self.assertIs(m.call_args.kwargs.get("safe_mode"), False)
+
+    def test_friend_cannot_turn_safe_mode_on(self):
+        """安全模式是站主自用开关：群友请求传 True 也被后端闸成 False。"""
+        with mock.patch.object(comic_api, "_qq", return_value="546587874"), \
+                mock.patch.object(comic_quota, "limits",
+                                  return_value={"script": 99, "max_panels": 30}), \
+                mock.patch.object(comic_agent, "write_script",
+                                  return_value=GOOD_SCRIPT) as m, \
+                mock.patch.object(comic_agent, "fix_script",
+                                  return_value=self._fake_fix()):
+            d = self._post(panels=1, safe_mode=True)
+            self._wait(d["job"])
+        self.assertIs(m.call_args.kwargs.get("safe_mode"), False)
+
     def test_prev_story_forwarded(self):
         """接上一集：后端抽它的气泡+旁白当前情，画面行不许带进去。
 
@@ -520,6 +571,31 @@ class ComicFixApiTest(unittest.TestCase):
             self.c.post("/api/comic/fix", json={"task": self.NAME})
             self._idle()
         self.assertEqual(m.call_args.kwargs.get("pov_mode"), "pov")
+
+    def test_refix_reads_safe_mode_from_task_dir(self):
+        """「重新补正」回读任务目录的安全模式开关（与视角模式同一份 mode.json）。"""
+        import json as _json
+        self._write("mode.json", _json.dumps({"pov_mode": "free",
+                                              "safe_mode": True}))
+        fake = {"text": self.FIXED, "issues": [], "diff": [], "adopted": False,
+                "status": "nochange", "audit": [], "warnings": [],
+                "skipped": False, "model": ""}
+        with mock.patch.object(comic_agent, "fix_script",
+                               return_value=fake) as m:
+            self.c.post("/api/comic/fix", json={"task": self.NAME})
+            self._idle()
+        self.assertIs(m.call_args.kwargs.get("safe_mode"), True)
+
+    def test_refix_without_safe_mode_is_off(self):
+        """老任务 / 没写过安全模式：重跑补正退回关闭。"""
+        fake = {"text": self.FIXED, "issues": [], "diff": [], "adopted": False,
+                "status": "nochange", "audit": [], "warnings": [],
+                "skipped": False, "model": ""}
+        with mock.patch.object(comic_agent, "fix_script",
+                               return_value=fake) as m:
+            self.c.post("/api/comic/fix", json={"task": self.NAME})
+            self._idle()
+        self.assertIs(m.call_args.kwargs.get("safe_mode"), False)
 
     def test_uses_original_draft_as_base(self):
         fake = {"text": self.FIXED, "issues": [], "diff": [], "adopted": False,
