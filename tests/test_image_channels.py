@@ -2617,13 +2617,13 @@ class MossFourStepRetiredTest(unittest.TestCase):
                 self.assertNotIn(gone, ids)
         self.assertIn("moss-qunyou", ids)
 
-    def test_moss_comic_runs_thirty_steps_while_the_pad_template_stays_25(self):
-        """漫画台 30 步 / cfg 3.5，跑图台模板仍 25 步 / cfg 3.0（2026-10-31）。
+    def test_moss_comic_runs_thirty_steps_while_the_pad_template_stays_8(self):
+        """漫画台 30 步 / cfg 3.5，跑图台模板 8 步 / cfg 3.0（2026-12-07 压消耗）。
 
         **这是刻意分档，不是漂移。** 两边的取值路径本来就不一样：
 
-        · 跑图台直接吃 `skills/moss-qunyou/workflow.json` → 25 步 / cfg 3.0，
-          用户在跑图台可以手填覆盖；
+        · 跑图台直接吃 `skills/moss-qunyou/workflow.json` → 8 步 / cfg 3.0，
+          用户在跑图台可以手填覆盖；2026-12-07 因真 OOM 从 25 步降到 8 步；
         · 漫画台 `_draw()` 提交前按 `moss_api.STEPS / CFG` 覆写 → 30 步 / cfg 3.5，
           六格版式（每格仅 341px 宽）留一点采样余量。
 
@@ -2636,7 +2636,7 @@ class MossFourStepRetiredTest(unittest.TestCase):
         samplers = [n for n in wf.values()
                     if n.get("class_type") in ("KSampler", "KSamplerAdvanced")]
         self.assertEqual(len(samplers), 1)
-        self.assertEqual(samplers[0]["inputs"]["steps"], 25)     # 跑图台模板
+        self.assertEqual(samplers[0]["inputs"]["steps"], 8)      # 跑图台模板
         self.assertEqual(samplers[0]["inputs"]["cfg"], 3.0)
         self.assertEqual(moss_api.STEPS, 30)                     # 漫画台覆写
         self.assertEqual(moss_api.CFG, 3.5)

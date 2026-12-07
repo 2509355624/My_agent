@@ -192,7 +192,7 @@ class SaveDefaultTest(unittest.TestCase):
         self.assertIn("__SEED__", text)          # 模板占位符一个都不能丢
         self.assertIn("__MULTI_PROMPTS__", text)
         wf = load_workflow(self.path)
-        self.assertEqual(wf["70"]["inputs"]["steps"], 25)   # 步数没被顺手改掉
+        self.assertEqual(wf["70"]["inputs"]["steps"], 8)    # 步数没被顺手改掉
         got = {s["slot"]: s for s in L.read_slots(wf)}
         self.assertTrue(got[1]["on"])
         self.assertAlmostEqual(got[1]["strength"], 0.7)
@@ -250,7 +250,7 @@ class ComicCapsTest(unittest.TestCase):
         caps = ro.caps(_tpl())
         self.assertTrue(caps["lora"])
         self.assertEqual(caps["lora_kind"], "toggle")
-        self.assertTrue(caps["editable"])       # 采样步数仍不可改（模板定死 25 步）
+        self.assertTrue(caps["editable"])       # 采样步数仍不可改（模板定死 8 步）
 
     def test_defaults_reads_toggle_slots(self):
         """读的是模板当前槽位，不钉总数——用户随时会挂新 LoRA。"""
@@ -268,7 +268,7 @@ class ComicCapsTest(unittest.TestCase):
         got = {s["slot"]: s for s in L.read_slots(out)}
         self.assertTrue(got[1]["on"])
         self.assertFalse(got[2]["on"])
-        self.assertEqual(out["70"]["inputs"]["steps"], 25)
+        self.assertEqual(out["70"]["inputs"]["steps"], 8)
 
     def test_anima_line_is_still_chain(self):
         """回归护栏：这条改动不能把 anima 那 6 槽的链式面板改没。"""

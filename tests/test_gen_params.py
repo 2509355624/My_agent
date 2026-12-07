@@ -284,8 +284,8 @@ class RealMossTemplateTest(unittest.TestCase):
 
     def test_size_read_and_apply(self):
         wf = load_workflow(self.path)
-        self.assertEqual(gen_params.read_size(wf), (1024, 1536))
-        self.assertEqual(gen_params.describe_size(wf), "1024×1536")
+        self.assertEqual(gen_params.read_size(wf), (832, 1216))
+        self.assertEqual(gen_params.describe_size(wf), "832×1216")
         self.assertEqual(gen_params.apply_size(wf, 1536, 2048), 1)
         self.assertEqual(gen_params.describe_size(wf), "1536×2048")
         self.assertEqual(wf["50"]["inputs"]["text"], "__MULTI_PROMPTS__")

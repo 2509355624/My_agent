@@ -2396,7 +2396,7 @@ _MASTER_TEMPLATE = (
     "| sd | `image_gen_v1` | 点名 sd |\n"
     "| jank | `jank` | 点名 jank |\n"
     "| nffa、cunny、miao | 同名 id | 点名才用，cunny / miao 很慢 |\n"
-    "| moss | `moss-qunyou` | 点名 moss：竖版 25 步约 74 秒，出字最准；只挂 nai5，触发词自动加，提示词不用写 @//neoanime/ |\n"
+    "| moss | `moss-qunyou` | 点名 moss：竖版 8 步约 70 秒，出字最准；LoRA 走模板默认，触发词自动加，不用写 @//neoanime/ |\n"
     "| moss光影 | `moss-light` | 点名 moss光影才填：同骨架多 LoRA 组合（光影+nai5+米山舞+光润皮肤），写实向 |\n"
     "| anima线条 | `anima-line` | 点名，线条感重 |\n"
     "| anima 2s | `anima-2s` | 点名，线条配方换 2.9B 底模、15+10 步、双 er_sde；角色扮演出图默认是它 |\n"

@@ -95,11 +95,11 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(wf["1"]["inputs"]["steps"], 30)
 
     def test_reads_and_writes_the_real_moss_template(self):
-        """真模板：moss-qunyou 目前单段 25 步（2026-10-29 定档）；改完占位符必须还在。"""
+        """真模板：moss-qunyou 目前单段 8 步（2026-12-07 压消耗改定）；改完占位符必须还在。"""
         p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                          "skills", "moss-qunyou", "workflow.json")
         wf = load_workflow(p)
-        self.assertEqual(gen_steps.read_steps(wf), [25])
+        self.assertEqual(gen_steps.read_steps(wf), [8])
         self.assertEqual(gen_steps.apply_steps(wf, 45), 1)
         self.assertEqual(gen_steps.describe(wf), "45")
         raw = open(p, encoding="utf-8").read()
