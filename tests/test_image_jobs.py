@@ -144,8 +144,12 @@ class _Base(unittest.TestCase):
         # `prompt=`（2026-10-06）：只在这些图**被审核拦下**时才用得上——进人工
         # 二审队列要带着它，管理员点过审补发后账本才补得上（编号 → 提示词）。
         # 替身接住它就行，老断言看的是前六项。
+        # `anima_draw`（2026-12-07 补）：`out._send_image` 早前加了这个人设配图
+        # 开关，桩没跟上 → 每次发送都抛 TypeError，本文件 30 多个用例一起红。
+        # 桩只记老三样，参数照单全收即可。
         def _fake_image(target, tid, url, tag="", skill="", seed=None,
-                        prompt="", notify=True, reply_to="", at_user=None):
+                        prompt="", notify=True, reply_to="", at_user=None,
+                        anima_draw=None):
             self.sent_images.append((target, tid, url))
             self.sent_captions.append(tag)
             self.sent_seeds.append(seed)
@@ -3732,7 +3736,8 @@ class SilentRetryTest(_Base):
         """_send_image 替身：按 results 顺序决定放行/拦截，记录 notify。"""
         seen = []
         def fake_send(target, tid, name, tag="", skill="", seed=None,
-                      notify=True, prompt="", reply_to="", at_user=None):
+                      notify=True, prompt="", reply_to="", at_user=None,
+                      anima_draw=None):
             seen.append({"notify": notify, "seed": seed})
             return results.pop(0) if results else False
         p = mock.patch.object(image_jobs, "_send_image", fake_send)
@@ -3814,7 +3819,8 @@ class BatchBlockedNoticeTest(_Base):
         order = list(range(n))
 
         def fake_send(target, tid, name, tag="", skill="", seed=None,
-                      notify=True, prompt="", reply_to="", at_user=None):
+                      notify=True, prompt="", reply_to="", at_user=None,
+                      anima_draw=None):
             notices.append(notify)
             return order.pop(0) < ok_count
 
@@ -4961,6 +4967,113 @@ class PeakInflightTest(_Base):
         self.assertIn("排着", reason)
         self.assertIn("最多 3 张", reason)
         self.assertNotIn("高峰", reason)
+
+
+class ComfyFailedTest(_Base):
+    """ComfyUI 自己判了失败时，不许再说「跑完了但没找到图片」（2026-12-07）。
+
+    现场：moss-qunyou 两单跑完 history 里有 entry、`outputs` 是空的，显存峰值
+    12082 / 12162MB（卡 12227MB）。旧代码只认「有没有 entry」，把执行失败说成
+    「跑完了没找到图片」，真正的 OOM 全被吞掉——查原因只能从显存曲线反推。
+    """
+
+    _ERR = {
+        "outputs": {},
+        "status": {
+            "status_str": "error",
+            "messages": [
+                ["execution_start", {"timestamp": 1}],
+                ["execution_error", {
+                    "node_id": "80",
+                    "node_type": "VAEDecodeTiled",
+                    "exception_type": "torch.OutOfMemoryError",
+                    "exception_message": "Allocation on device failed",
+                }],
+            ],
+        },
+    }
+
+    def test_reads_node_and_reason(self):
+        node, detail = image_jobs.comfy_failure(self._ERR)
+        self.assertEqual(node, "VAEDecodeTiled")
+        self.assertIn("OutOfMemoryError", detail)
+        self.assertIn("Allocation on device", detail)
+
+    def test_success_is_not_a_failure(self):
+        entry = {"outputs": {"9": {"images": [{"filename": "a.png"}]}},
+                 "status": {"status_str": "success", "messages": []}}
+        self.assertIsNone(image_jobs.comfy_failure(entry))
+
+    def test_old_entry_without_status_is_not_a_failure(self):
+        self.assertIsNone(image_jobs.comfy_failure({"outputs": {}}))
+
+    def test_process_reports_the_real_error(self):
+        job = image_jobs.Job(
+            "private", "123",
+            {"9": {"class_type": "SaveImage", "inputs": {}}},
+            skill="moss-qunyou")
+        with mock.patch.object(image_jobs, "_maybe_restart_for_clean_start"), \
+                mock.patch.object(image_jobs, "_maybe_restart_for_heavy_switch"), \
+                mock.patch.object(image_jobs, "_maybe_release_for_switch"), \
+                mock.patch.object(image_jobs, "_maybe_release_for_low_vram"), \
+                mock.patch.object(image_jobs, "_ledger_add"), \
+                mock.patch.object(image_jobs, "comfy_out") as comfy_out, \
+                mock.patch.object(image_jobs, "_queue_prompt_retry",
+                                  return_value="pid"), \
+                mock.patch.object(image_jobs, "wait_done",
+                                  return_value=dict(self._ERR)), \
+                mock.patch.object(image_jobs, "_notice") as notice:
+            comfy_out.body_for.return_value = ""
+            comfy_out.stamp.side_effect = lambda wf, body: wf
+            image_jobs.process(job)
+        self.assertIsInstance(job.error, image_jobs.ComfyFailed)
+        self.assertIn("OutOfMemoryError", str(job.error))
+        notice.assert_called_once()
+
+    def test_fail_text_says_oom_and_peak(self):
+        exc = image_jobs.ComfyFailed(
+            detail="torch.OutOfMemoryError: Allocation on device failed",
+            node="VAEDecodeTiled")
+        text = image_jobs._fail_text(exc, skill="moss-qunyou", peak_mb=12082)
+        self.assertIn("撑爆", text)
+        self.assertIn("12082", text)
+        self.assertNotIn("跑完了", text)
+
+    def test_fail_text_without_oom_keeps_the_reason(self):
+        exc = image_jobs.ComfyFailed(detail="ValueError: bad latent", node="70")
+        text = image_jobs._fail_text(exc, skill="moss-qunyou")
+        self.assertIn("bad latent", text)
+        self.assertNotIn("跑完了", text)
+
+
+class VramFullRestartTest(_Base):
+    """恢复前卡已经占满（<1.5GB 空闲）就先重启——只认「满了」，不猜水位死区。"""
+
+    def test_restart_when_vram_is_full(self):
+        with mock.patch.object(image_jobs, "_free_vram_gb", return_value=0.4), \
+                mock.patch.object(image_jobs, "_restart_comfy",
+                                  return_value=True) as restart:
+            self.assertTrue(image_jobs._restart_if_vram_full())
+        restart.assert_called_once()
+
+    def test_no_restart_when_there_is_room(self):
+        with mock.patch.object(image_jobs, "_free_vram_gb", return_value=5.0), \
+                mock.patch.object(image_jobs, "_restart_comfy") as restart:
+            self.assertFalse(image_jobs._restart_if_vram_full())
+        restart.assert_not_called()
+
+    def test_unknown_vram_never_restarts(self):
+        with mock.patch.object(image_jobs, "_free_vram_gb", return_value=None), \
+                mock.patch.object(image_jobs, "_restart_comfy") as restart:
+            self.assertFalse(image_jobs._restart_if_vram_full())
+        restart.assert_not_called()
+
+    def test_cooldown_blocks_a_second_restart(self):
+        image_jobs._COMFY.last_restart_try = time.time()
+        with mock.patch.object(image_jobs, "_free_vram_gb", return_value=0.4), \
+                mock.patch.object(image_jobs, "_restart_comfy") as restart:
+            self.assertFalse(image_jobs._restart_if_vram_full())
+        restart.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -2759,6 +2759,39 @@ def _maybe_restart_for_clean_start(job):
     _restart_comfy()
 
 
+# 恢复前「卡已经满了」的兜底线（GB）。2026-12-07 加。
+#
+# ⚠️ 这**不是** CLEAN_START_* 那两张「按提交时水位猜死区」的表复活——那两张
+# 已被 275 次采样否决、保持为空（见上面那段）。这条只认一个事实：空闲显存
+# 不到 1.5GB 时，这张必然是在上一张的残渣上开跑。当天 10:41:38 那单就是这么
+# 开的：整卡已用 12142/12227MB，moss-qunyou 跑 214 秒后失败、一个文件都没写出来。
+#
+# 只挂在**重启后的恢复**这一条路径上（`_restore_queued`）：那是启动时的一次性
+# 动作，不像逐张检查那样会退化成重启循环（12-06 那 16 次连着重启把卡逼到 TDR）。
+FULL_VRAM_FLOOR_GB = 1.5
+
+
+def _restart_if_vram_full():
+    """显存几乎占满了就先重启一次 ComfyUI；返回是否动了手。
+
+    读不到数（None）时什么都不做——那种情况下 ComfyUI 多半已经不在了，
+    重启请求同样发不出去，让 `_notice` 说「没在线」比在这里白等诚实。
+    """
+    global _restart_why
+    free = _free_vram_gb()
+    if free is None or free >= FULL_VRAM_FLOOR_GB:
+        return False
+    now = time.time()
+    if now - _COMFY.last_restart_try < HEAVY_SWITCH_RESTART_GAP:
+        log.info("显存只剩 %.1fGB，但 %.0f 秒前刚重启过，这次不重启",
+                 free, now - _COMFY.last_restart_try)
+        return False
+    log.warning("显存只剩 %.1fGB（卡已占满），先重启 ComfyUI 要干净显存再开跑",
+                free)
+    _restart_why = "full:%.1f" % free
+    return _restart_comfy()
+
+
 def _is_heavy_skill(skill):
     """渠道是不是「很吃显存」的那一族（按前缀，整族算）。"""
     return str(skill or "").lower().startswith(HEAVY_SKILL_PREFIXES)
@@ -3249,6 +3282,19 @@ def process(job):
             _notice(job)
         return
 
+    # 先问一句「ComfyUI 是不是自己判了失败」（2026-12-07）：执行出错时 history
+    # 里照样有 entry、outputs 是空的，只看「有 entry」会把失败当跑完，最后报成
+    # 「跑完了但没找到图片」，把真正的 OOM / 节点报错全吞掉。
+    failed = comfy_failure(entry)
+    if failed:
+        node, detail = failed
+        job.error = ComfyFailed(detail=detail, node=node)
+        log.warning("ComfyUI 执行失败 %s %s：%s（节点 %s）",
+                    job.skill or "?", job.tag or "", detail, node or "?")
+        if not quiet:
+            _notice(job)
+        return
+
     names = output_images(entry, body=body)
     if not names:
         job.error = RuntimeError("跑完了但没找到图片")
@@ -3556,6 +3602,33 @@ class ComfyGone(RuntimeError):
 
     def __str__(self):
         return "ComfyUI 掉线"
+
+
+class ComfyFailed(RuntimeError):
+    """ComfyUI 把这张跑失败了——history 里有 entry，但 outputs 是空的。
+
+    为什么要单列（2026-12-07）：ComfyUI 执行出错时**也会**往 `/history` 里写
+    一条 entry（`status.status_str == "error"`、`outputs` 为 `{}`），而
+    `poll_once` 只认「有没有这个 prompt_id」，于是失败被当成「跑完了」，
+    最后只说一句「跑完了但没找到图片」。当天 moss-qunyou 两单（峰值
+    12082 / 12162MB，卡总共 12227MB）的真因（大概率 OOM）就是这么被吞掉的，
+    查了半天只能从显存曲线反推。
+
+    `detail` 是 ComfyUI 自己报的异常（`exception_type: exception_message`），
+    `node` 是出错节点（`node_type` 优先，没有就用 `node_id`）。
+    """
+
+    def __init__(self, detail="", node=""):
+        super().__init__()
+        self.detail = str(detail or "")
+        self.node = str(node or "")
+
+    def __str__(self):
+        if self.node and self.detail:
+            return "ComfyUI 执行失败（%s：%s）" % (self.node, self.detail)
+        if self.detail:
+            return "ComfyUI 执行失败（%s）" % self.detail
+        return "ComfyUI 执行失败"
 
 
 def _comfy_up(timeout=3):
@@ -4005,6 +4078,51 @@ def exec_seconds(entry):
     return round((end - start) / 1000.0, 2)
 
 
+# ComfyUI 报「撑爆」时常见的措辞（英文原样，别翻译后比对——那是它自己写的）。
+_OOM_HINTS = ("out of memory", "outofmemory", "allocation on device",
+              "not enough memory", "cuda error", "oom")
+
+
+def comfy_failure(entry):
+    """这张在 ComfyUI 里跑失败了吗？失败返回 `(节点, 原因)`，否则 None。
+
+    ComfyUI 的 history entry 形如（2026-12-07 真机确认过）::
+
+        {"status": {"status_str": "error",
+                    "messages": [["execution_error",
+                                  {"node_id": "80", "node_type": "VAEDecodeTiled",
+                                   "exception_type": "torch.OutOfMemoryError",
+                                   "exception_message": "Allocation on device ..."}]]},
+         "outputs": {}}
+
+    `status_str` 为 `error`、或者 messages 里真有 `execution_error`，都算失败；
+    两者任一命中就返回，原因尽量取 ComfyUI 自己那句话，别让上层猜。
+    老版本没有 `status` 字段时返回 None（照旧走「取图空」那条路）。
+    """
+    if not isinstance(entry, dict):
+        return None
+    status = entry.get("status") or {}
+    if not isinstance(status, dict):
+        return None
+    node = detail = ""
+    for item in (status.get("messages") or []):
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        name, data = item[0], item[1]
+        if name != "execution_error" or not isinstance(data, dict):
+            continue
+        node = str(data.get("node_type") or data.get("node_id") or "")
+        etype = str(data.get("exception_type") or "")
+        emsg = " ".join(str(data.get("exception_message") or "").split())
+        if len(emsg) > 200:
+            emsg = emsg[:200] + "…"
+        detail = ("%s: %s" % (etype, emsg)).strip(": ") if emsg else etype
+        break
+    if str(status.get("status_str") or "").lower() != "error" and not detail:
+        return None
+    return node, detail or "状态是 error，但 ComfyUI 没给错误详情"
+
+
 def output_images(entry, job=None, body=""):
     """从 history entry 里掏出图片的**相对路径**列表；没有返回空列表。
 
@@ -4078,7 +4196,7 @@ def _reason(exc):
     return qq_api.onebot_reason(text) or text[:30]
 
 
-def _fail_text(exc, stage="submit", skill=None):
+def _fail_text(exc, stage="submit", skill=None, peak_mb=None):
     """给对方看的失败说明。
 
     超时单独给一句——它最常见，而且对方重画一次就好（重画时模型已经加载在
@@ -4090,6 +4208,10 @@ def _fail_text(exc, stage="submit", skill=None):
 
     skill 是 NAI 那两个渠道（`nai` / `nai_wide`）时走云端 NovelAI，失败是网络 /
     代理问题，跟 ComfyUI 完全无关——绝不把「ComfyUI 没在线」甩给群友看。
+
+    `peak_mb`（2026-12-07）：这张跑的时候整卡显存的峰值，MB。爆显存那类失败
+    光说「执行失败」对方不知道有多满，带上这个数就能一眼判断是「这张太重」
+    还是「进程本来就脏」。
     """
     if stage == "send":
         # 走到这儿**图一定已经画出来了**（`_notice(stage="send")` 只在
@@ -4104,6 +4226,17 @@ def _fail_text(exc, stage="submit", skill=None):
         if qq_api.friend_required_error(exc):
             return "图画好了，但私聊发不出去——得先加好友。加完再喊我一次。"
         return "图画好了，但没发出去（%s）。稍后再喊我一次。" % _reason(exc)
+    # ComfyUI 自己报的执行失败（2026-12-07）。**不能走最后的 `_reason()`**：
+    # 那把 `str(exc)` 截 30 字，`exception_message` 恰好全在 30 字之后。
+    if isinstance(exc, ComfyFailed):
+        detail = (exc.detail or "")[:80]
+        if len(exc.detail or "") > 80:
+            detail += "…"
+        tail = "，这次显存峰值 %d MB" % int(peak_mb) if peak_mb else ""
+        if any(k in (exc.detail or "").lower() for k in _OOM_HINTS):
+            return ("图没画出来——这张把显存/内存撑爆了（%s%s）。"
+                    "换个渠道或小一点的尺寸再试。" % (detail, tail))
+        return "图没画出来——ComfyUI 跑这张时报错了（%s%s）。" % (detail, tail)
     if skill in NAI_SKILLS:
         if isinstance(exc, TimeoutError) or _is_unreachable(exc):
             return ("图没画出来——连不上 NovelAI 的服务器（多半是网络或代理问题）。"
@@ -4150,16 +4283,39 @@ def _fail_text(exc, stage="submit", skill=None):
     return "图没画出来（%s）" % _reason(exc)
 
 
+def _peak_mb(job):
+    """这张跑到现在为止的显存峰值（MB）；没挂探针 / 读不到返回 None。
+
+    `process` 一开始就把 `vram_probe.Probe` 挂在 `job._vram_probe` 上，探针
+    后台每 200ms 采一次整卡已用。失败时把峰值一起说出来（2026-12-07），
+    「执行失败」和「跑到 12.0/12.2GB 撑爆」是两种完全不同的处置。
+    """
+    probe = getattr(job, "_vram_probe", None)
+    peak = getattr(probe, "peak", None) if probe else None
+    try:
+        return int(peak) if peak else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _peak_hint(job):
+    mb = _peak_mb(job)
+    return "（显存峰值 %d MB）" % mb if mb else ""
+
+
 def _notice(job, stage="submit"):
     """QQ 侧失败了就吭一声——对方点了单，图没了却一声不吭会让人干等。
 
     网页侧不用：异常会由 job.wait() 抛给调用方，再由工具结果告诉模型。
     """
-    log.warning("生图任务失败 %s %s：%s", job.target, job.target_id, job.error)
+    log.warning("生图任务失败 %s %s：%s%s", job.target, job.target_id, job.error,
+                _peak_hint(job))
     if job.target is None:
         return
     try:
-        _send_text(job.target, job.target_id, _fail_text(job.error, stage, job.skill))
+        _send_text(job.target, job.target_id,
+                   _fail_text(job.error, stage, job.skill,
+                              peak_mb=_peak_mb(job)))
     except Exception as exc:
         # 对方不是好友时，连这句失败说明都发不出去（QQ 不允许给非好友发私聊）。
         # 那是同一条策略限制，别在这儿再留一段看着像崩溃的堆栈——qq_bot 那边
@@ -4508,6 +4664,10 @@ def _restore_queued():
                     len(mine), _RESUME_QUEUED_MAX, _RESUME_QUEUED_MAX)
         mine = mine[:_RESUME_QUEUED_MAX]
 
+    # 恢复前先看卡（2026-12-07）：重启后活下来的 ComfyUI 里可能还压着上一张
+    # 的权重，直接在几乎满卡的状态下开跑，moss-qunyou 那类重渠道必爆。
+    _restart_if_vram_full()
+
     n = 0
     for rec in mine:
         tag = str(rec.get("tag") or "")
@@ -4634,12 +4794,16 @@ def _comfy_queue_has(prompt_id):
     return False
 
 
-def _resume_tell_dead(target, target_id):
-    """任务确实没了 → 老实说一句，别让人一直等一张永远不会来的图。"""
+def _resume_tell_dead(target, target_id, why=""):
+    """任务确实没了 → 老实说一句，别让人一直等一张永远不会来的图。
+
+    `why` 是本次的真实原因（2026-12-07：ComfyUI 执行报错时别再统一说成
+    「机器人重启中断了」，那句会把 OOM 说成重启，方向全错）。
+    """
     try:
         _send_text(target, target_id,
-                   "刚才那张图因为机器人重启中断了，没画成。"
-                   "要的话把需求再发我一次。")
+                   why or ("刚才那张图因为机器人重启中断了，没画成。"
+                           "要的话把需求再发我一次。"))
     except Exception:
         log.warning("恢复：连「没画成」这句都没发出去", exc_info=True)
 
@@ -4677,6 +4841,18 @@ def _resume_one(tag, rec):
             log.warning("恢复：%s 等到超时还没出图", tag)
             _resume_tell_dead(target, target_id)
             return True
+
+    # 先看 ComfyUI 是不是自己判了失败（2026-12-07，同 `process` 那处）：
+    # 失败也有 entry、outputs 空，一律说成「重启中断」会把真因埋掉。
+    failed = comfy_failure(entry)
+    if failed:
+        node, detail = failed
+        log.warning("恢复：%s 在 ComfyUI 里执行失败（节点 %s）：%s",
+                    tag, node or "?", detail)
+        why = ("刚才那张图 ComfyUI 跑到一半报错了（%s），没画成。"
+               "要的话把需求再发我一次。" % detail[:80]) if detail else ""
+        _resume_tell_dead(target, target_id, why)
+        return True
 
     # ⚠️ 补发的是「上一次进程提交的单」：老版本提交的图平铺在 output 根目录，
     # 新版按 body 算出来的目录对它是错的。所以这里只补 body 当参考，
