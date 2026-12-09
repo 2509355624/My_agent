@@ -140,6 +140,12 @@ class TempSessionFallbackTest(unittest.TestCase):
                                             {"group_id": "1103174141"}])
         p.start()
         self.addCleanup(p.stop)
+        # 2026-12-07：`send_image` 发出后会另起线程把 CDN 直链记进自发图账本。
+        # 这几条测的是「兜底链路发了几条消息」，那个线程不是消息，按掉它，
+        # 否则 payload 计数会多一条、还会在测试结束后乱跑。
+        p = mock.patch.object(qq_api, "_remember_image_url_later")
+        p.start()
+        self.addCleanup(p.stop)
 
     @staticmethod
     def _ok():

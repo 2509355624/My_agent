@@ -252,6 +252,32 @@ def _quote_body(ev, limit):
     return body, who, images
 
 
+def _quote_image_url(url, album=""):
+    """被引消息里的图片地址：能直接用就用，否则逐级救。
+
+    2026-12-07 加。要处理的形态：
+      · `file:///C:/…Temp\\wb_qq_img\\Anima_xxx__uid.png` —— 机器人自发图时
+        协议端照抄的本机副本路径。副本一被清（实测 12-06/12-07 那批全是
+        `FileNotFoundError`，副本早没了）就永久死链；
+      · 裸文件名 —— 个别版本只给 `file` 不给 `url`。
+    救的顺序：**发图时记下的 CDN 账本**（`album`，最可靠，不依赖任何本机文件）
+    → 拿裸文件名问协议端 → 原样返回让下游报失败。这里绝不编内容。
+    """
+    raw = str(url or "").strip()
+    if raw.startswith(("http://", "https://")):
+        return raw
+    if album:
+        return album
+    if not raw or raw.startswith("fileid://"):
+        return raw
+    try:
+        alt = qq_api.image_cache_url(raw)
+    except Exception as exc:                              # noqa: BLE001
+        log.info("被引图片换直链失败 %s：%s", raw, exc)
+        return raw
+    return alt or raw
+
+
 def _resolve_quote(q, limit, with_owner=False):
     """把一个引用来源拉取并渲染成 (文本块, 图片地址列表[, 是不是机器人发的])。
 
@@ -289,13 +315,52 @@ def _resolve_quote(q, limit, with_owner=False):
         block = "[转发的聊天记录]\n" + "\n".join(lines)
         return (block, images, False) if with_owner else (block, images)
 
+    # 2026-12-07：**先 get_msg（快），拿不到再翻聊天记录（慢但是服务端视角）**。
+    #
+    # get_msg 读的是协议端「首次收到时存下的副本」，机器人自己发的那条存的是
+    # 发图参数（本机 `file:///C:/…Temp\wb_qq_img\xxx.png`），临时件一清就成了
+    # 永久死链——怀远 12-06 / 12-07 引自己的图就栽在这。第一版写的是「先翻
+    # 聊天记录」，真机实测 count=100 的 history 要 **40~50 秒**、还会超时，
+    # 每轮引用都卡近一分钟，不能这么干。所以顺序反过来：get_msg 通常 1 秒内
+    # 回，图片地址是 file:// 时按「账本 → 裸名换链」原地救（`_quote_image_url`），
+    # 救不出来才去翻记录。
+    msg = None
     try:
         msg = qq_api.get_message(q.get("id"))
-    except Exception as exc:
-        log.warning("拉取引用的消息失败 %s：%s", q.get("id"), exc)
+    except Exception as exc:                              # noqa: BLE001
+        log.info("get_msg 拉引用失败 %s，改翻聊天记录：%s", q.get("id"), exc)
+    if not msg:
+        try:
+            msg = qq_api.find_in_history(q.get("id"))
+        except Exception as exc:                          # noqa: BLE001
+            log.info("按聊天记录找被引消息失败 %s：%s", q.get("id"), exc)
+        if not msg:
+            return ("[引用的消息无法读取]", [], False) if with_owner \
+                else ("[引用的消息无法读取]", [])
+    # 核对 id：协议端解析引用时用 `CASE WHEN client_sequence > 0 THEN
+    # client_sequence ELSE sequence END` 取值，而**自发消息的 client_sequence 是
+    # 本机发件小计数器**（实测 3283 / 3284 / 3313…），跟会话里老消息的
+    # sequence 数值区间重合，是会串号的（2026-12-07 在协议端库里看到这个口子，
+    # 事后无法回放当时的错误回包，所以这里加一道便宜的核对）。
+    # 拿到的不是被引那条 → 宁可不读，也不能把**别人**的图当基底去改。
+    want = str(q.get("id") or "").strip()
+    got = str(msg.get("message_id") or "").strip()
+    if want and got and got != want:
+        log.warning("按 id 取回的引用消息对不上（要 %s，拿到 %s），丢弃",
+                    want, got)
         return ("[引用的消息无法读取]", [], False) if with_owner \
             else ("[引用的消息无法读取]", [])
     body, who, images = _quote_body(msg, limit)
+    # 图片地址不是 http 的（本机 file:// 副本、或裸文件名），就地换成能下载的
+    # 地址；优先用发图时记下的 CDN 账本（本机副本删了也不影响）。
+    try:
+        album = qq_api.lookup_image_url(msg.get("message_id"))
+    except Exception:                                     # noqa: BLE001
+        album = ""
+    images = [_quote_image_url(u, album) for u in images]
+    if not images and album:
+        # 记录里连图片段都没了（老版本只存了 file:// 的头），账本还认这个 id。
+        images = [album]
     # 2026-11-03：引用了一条**取不到正文**的消息（常见于引用机器人自己发的图
     # 或已撤回的消息）时返回空串，让调用方跳过。
     # 原来返回 `"[引用 大大怪 的消息] "`（后面什么都没有），这段垃圾会被塞进

@@ -11,6 +11,7 @@ SnowLuma（OneBot 11 兼容）HTTP API 封装 + QQ 文本适配
 
 import ast
 import itertools
+import json
 import logging
 import os
 import re
@@ -406,6 +407,219 @@ def get_forward_msg(forward_id, timeout=10):
     以及万一 SnowLuma 某个版本不下发 content 时的退路。
     """
     return _call("get_forward_msg", {"id": forward_id}, timeout=timeout)
+
+
+# ─── 自发图的地址救回（2026-12-07）────────────────────
+#
+# 背景（怀远 1486431795 实录，12-06 / 12-07 连踩）：
+#   机器人发图时 `image_segment` 交给协议端的是 **`file:///C:/…Temp\wb_qq_img\
+#   Anima_xxx__uid.png`**（本机临时副本）。协议端把这串**原样**存成那条消息的
+#   `file` 和 `url`（实测 data/3842266925/messages.db：`file` 和 `url` 都是同一个
+#   file:// 路径）。临时副本 24 小时后被 `out._sweep` 清掉，这条记录就变成永久死链。
+#
+#   用户自己发的图没这问题：QQ 上报的 `file` 是服务端文件名（`A3591C….jpg`）、
+#   `url` 是腾讯 CDN 直链，什么时候取都在。
+#
+# 协议端本来有个补救：`get_msg` 时会拿 `data.file` 去 `getImageInfo` 给图片**重签**
+# 一条新直链。但它拿到的是 file:// 整串，媒体缓存按这个名字查不到——
+# 12-07 实测两种形态：
+#   get_image(file="Anima_00348__0de98af9.png")            → 腾讯 CDN https ✅
+#   get_image(file="file:///C:/…/Anima_00348__0de98af9.png") → image not found ❌
+#
+# 所以救回只要做一件事：**把 file:// 剥成裸文件名再问一次协议端**。
+
+
+def image_cache_url(ref, timeout=10):
+    """把协议端手里的图片引用换成它现在能给下载的 http 地址；换不出返回空串。
+
+    `ref` 可以是 file:// URI、裸文件名或 http 地址。命中时给的是腾讯 CDN 直链
+    （`multimedia.nt.qq.com.cn`），**与本机文件是否还在无关**——临时副本删了、
+    ComfyUI 原图删了都不影响，因为图在 QQ 那边。
+    """
+    raw = str(ref or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith(("http://", "https://")):
+        return raw
+    name = os.path.basename(raw.replace("\\", "/").split("?")[0])
+    for candidate in dict.fromkeys([name, raw]):
+        if not candidate:
+            continue
+        try:
+            data = _call("get_image", {"file": candidate}, timeout=timeout)
+        except Exception as exc:                          # noqa: BLE001
+            log.info("换图片直链失败（%s）：%s", candidate, exc)
+            continue
+        url = str((data or {}).get("url") or "").strip()
+        if url.startswith(("http://", "https://")):
+            return url
+    return ""
+
+
+# ─── 自发图 CDN 账本（2026-12-07）────────────────────
+#
+# 上一条路（`image_cache_url`）只能救「协议端 media 缓存里还认这个名字」的图，
+# 也就是本机副本还在的时候。12-07 实测：副本被清掉的图，裸名去问一律
+# `retcode 100 image not found in cache`——**协议端的 media 缓存只是本机文件的
+# 索引**，文件没了它也就什么都没了。
+#
+# 所以治本得在**发的时候**把地址记下来：`send_image` 发出后立刻 `get_msg`
+# 一次（那一刻本机文件还在，协议端能刷出腾讯 CDN 直链），把它记进
+# `state/qq_image_urls.json`，key 是那条消息的 message_id。之后谁引用这张图，
+# 不管本机副本和 ComfyUI 原图在不在，都能拿出直链。
+_IMG_LEDGER_LOCK = threading.Lock()
+_IMG_LEDGER_KEEP_DAYS = 60
+_IMG_LEDGER_MAX = 4000
+
+
+def _img_ledger_path():
+    from app.core.config.paths import state_path
+    return state_path("qq_image_urls.json")
+
+
+def _img_ledger_read():
+    path = _img_ledger_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _img_ledger_write(data):
+    path = _img_ledger_path()
+    tmp = path + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError as exc:
+        log.warning("自发图地址账本写入失败（%s）：%s", path, exc)
+
+
+def lookup_image_url(message_id):
+    """按消息 id 查自发图的 CDN 直链；没有返回空串。"""
+    mid = str(message_id or "").strip()
+    if not mid:
+        return ""
+    with _IMG_LEDGER_LOCK:
+        row = _img_ledger_read().get(mid)
+    url = str((row or {}).get("url") or "").strip() if isinstance(row, dict) else ""
+    return url if url.startswith(("http://", "https://")) else ""
+
+
+def remember_image_url(message_id, timeout=8):
+    """发图成功后记下这条消息里图片的 CDN 直链。**尽力而为，绝不抛。**
+
+    必须在「本机文件还在」的时候调（`send_image` 返回后立刻调就是），
+    这时协议端 `get_msg` 的图片重签才会成功。
+    """
+    mid = str(message_id or "").strip()
+    if not mid:
+        return ""
+    try:
+        msg = _call("get_msg", {"message_id": mid}, timeout=timeout) or {}
+    except Exception as exc:                              # noqa: BLE001
+        log.info("自发图地址记账失败，get_msg 没取到 %s：%s", mid, exc)
+        return ""
+    url = ""
+    for seg in (msg.get("message") or []):
+        if not isinstance(seg, dict) or seg.get("type") != "image":
+            continue
+        data = seg.get("data") or {}
+        cand = str(data.get("url") or "").strip()
+        if cand.startswith(("http://", "https://")):
+            url = cand
+            break
+        cand = image_cache_url(data.get("file"), timeout=timeout)
+        if cand:
+            url = cand
+            break
+    if not url:
+        return ""
+    now = time.time()
+    with _IMG_LEDGER_LOCK:
+        data = _img_ledger_read()
+        data[mid] = {"url": url, "at": int(now)}
+        cutoff = now - _IMG_LEDGER_KEEP_DAYS * 86400
+        data = {k: v for k, v in data.items()
+                if isinstance(v, dict) and int(v.get("at") or 0) >= cutoff}
+        if len(data) > _IMG_LEDGER_MAX:
+            keep = sorted(data.items(), key=lambda kv: int(kv[1].get("at") or 0))
+            data = dict(keep[-_IMG_LEDGER_MAX:])
+        _img_ledger_write(data)
+    log.info("已记下自发图直链 %s → %s", mid, url[:70])
+    return url
+
+
+def _remember_image_url_later(message_id, tries=4, delay=2.5):
+    """发出去之后**过一会儿**再记账。返回是否记上。
+
+    为什么不能紧接着就记（2026-12-07 12:58:56 实测打脸）：`send_image` 一返回
+    就去问，协议端媒体缓存还没注册这张图，`get_msg` / `get_image` 全是
+    `retcode 100 image not found in cache`；过上几分钟再问，同一个 message_id
+    就能拿到 CDN 直链了。等 2.5 秒开始、最多 4 次（约 10 秒）足够覆盖注册延迟。
+    """
+    for _ in range(tries):
+        time.sleep(delay)
+        try:
+            if remember_image_url(message_id):
+                return True
+        except Exception:                                 # noqa: BLE001
+            log.info("自发图延迟记账出错，稍后重试", exc_info=True)
+    log.warning("自发图地址记账最终失败：%s（之后引用这张图要现场换链）", message_id)
+    return False
+
+
+def find_in_history(message_id, target=None, target_id=None, count=50, timeout=20):
+    """在当前会话的聊天记录里按 message_id 捞一条消息；没找到返回 None。
+
+    **为什么要这条**：`get_msg` 读的是协议端本地库里「首次收到时存下的副本」，
+    机器人自己发的那条存的是发送参数（本机 file:// 路径）；而聊天记录列表是
+    服务端视角的数据，图片地址早就刷成 CDN 了。引用解析拿记录里的版本更接近
+    「对方屏幕上看到的那条」。
+
+    找不到（引用太老、超出 count 窗口）就返回 None，调用方退回 `get_message`。
+
+    ⚠️ **这是慢路径，别当首选**：真机实测 count=100 要 40~50 秒、还会把协议端
+    拖到超时（2026-12-07）。所以 `_resolve_quote` 的顺序是 get_msg 先、失败才
+    来这里；count 保持 50，别为了覆盖率调大。
+    """
+    mid = str(message_id or "").strip()
+    if not mid:
+        return None
+    if target is None or target_id is None:
+        target, target_id = current_context()
+    target = str(target or "").strip()
+    target_id = str(target_id or "").strip()
+    if not target or not target_id:
+        return None
+    action, key = _HISTORY_ACTIONS.get(target, ("", ""))
+    if not action:
+        return None
+    payload = {key: int(target_id), "count": int(count)}
+    data = None
+    try:
+        data = _call(action, payload, timeout=timeout)
+    except Exception as exc:                              # noqa: BLE001
+        fb = _HISTORY_FALLBACK.get(target)
+        if not fb:
+            log.info("拉聊天记录找消息失败 %s：%s", mid, exc)
+            return None
+        try:
+            data = _call(fb[0], {fb[1]: int(target_id), "count": int(count)},
+                         timeout=timeout)
+        except Exception:                                 # noqa: BLE001
+            return None
+    msgs = data.get("messages") if isinstance(data, dict) else data
+    if not isinstance(msgs, list):
+        return None
+    for msg in msgs:
+        if isinstance(msg, dict) and str(msg.get("message_id") or "") == mid:
+            return msg
+    return None
 
 
 # ─── 从聊天记录里找「上一张图」（2026-12-04）────────────────────
@@ -1106,4 +1320,14 @@ def send_image(target, target_id, image_path, caption="", reply_to=None,
     # 日志必须在 return 前面：加返回值那次把它落到了 return 之后，
     # 等于发图一行日志都不打（2026-10-31 修）。
     _send_log(target, target_id, segs)
-    return str((data or {}).get("message_id") or "")
+    mid = str((data or {}).get("message_id") or "")
+    if mid:
+        # 2026-12-07：**趁着本机文件还在**，把这张图在 QQ 那边的 CDN 直链记下来。
+        # 协议端存库的是发送参数（`file:///C:/…/Temp/wb_qq_img/xxx.png`），临时件
+        # 一清就成死链，之后再引用这张图永远取不到（怀远 12-06/12-07 那一串
+        # 「取图失败 → 拿老账本瞎生成」就是这么来的）。
+        # **必须异步 + 延迟**：发完立刻问还没注册（实测 retcode 100），丢线程里
+        # 隔 2.5 秒起问，不耽误这条消息的发送返回。
+        threading.Thread(target=_remember_image_url_later, args=(mid,),
+                         daemon=True).start()
+    return mid

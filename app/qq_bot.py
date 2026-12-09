@@ -991,6 +991,21 @@ class SessionRunner:
                 # 会发 HTTP —— 这里已经是 worker 线程，可以放心调。
                 out.append(to_data_url(fetch_image(_resolve_file_ref(url))))
             except Exception as exc:
+                # 本机副本救不回时的第二条路（2026-12-07）：机器人自己发的图，
+                # 协议端库里存的是**发图时的本机 file:// 临时件**，24 小时一过
+                # 就被 out._sweep 清掉，这条消息的图就永久取不到了（怀远
+                # 12-06 / 12-07 的「取图失败 → 瞎生成」全是这个）。但图本身在
+                # 腾讯 CDN 上还有，协议端也能用**裸文件名**换出来（实测
+                # `get_image("Anima_00348__0de98af9.png")` → CDN https）。
+                # 换不出就照旧跳过，不编内容。
+                alt = qq_api.image_cache_url(url)
+                if alt and alt != url:
+                    try:
+                        out.append(to_data_url(fetch_image(alt)))
+                        log.info("取图失败后，用协议端 CDN 直链救回（第 %d 张）", i)
+                        continue
+                    except Exception as exc2:             # noqa: BLE001
+                        exc = exc2
                 log.warning("取图失败（第 %d 张）：%s", i, exc)
         return out, len(urls) - len(picked)
 
@@ -1455,6 +1470,28 @@ class SessionRunner:
         if dropped > 0:
             text = (text + "\n（另有 %d 张图片超过单条上限，未读取）"
                     % dropped).strip()
+
+        # 引用里明确有图、却一张都没读出来 —— **不许装作没看到图继续跑**。
+        # 2026-12-07 怀远那批就是这么坏的：机器人自发图存的是本机临时副本路径，
+        # 副本被清后取图失败，日志只打一行 warning，然后本轮按纯文本走，模型
+        # 去抓历史里别的账本原词，把「改这张图」做成了另一个人（00349 那次）。
+        # 现在已经加了 CDN 账本 + 裸名换链两道救，真救不回来就如实说一句，
+        # 让对方重发——比瞎画一张强。
+        if quote_images and not data_urls:
+            log.warning("引用的 %d 张图一张都没取到，如实告知，不跑模型",
+                        len(quote_images))
+            note = ("你引用的那张图我这边取不到了（当时存的临时副本过期了），"
+                    "麻烦重新发一下原图，或者引用我刚发的那张。")
+            reply_to = str(batch[0].get("message_id") or "") or None
+            try:
+                if self.target == "private":
+                    qq_api.send_private(self.target_id, note, reply_to=reply_to)
+                else:
+                    qq_api.send_group(self.target_id, note, reply_to=reply_to)
+            except Exception:
+                log.exception("告知「引用的图取不到」失败 %s", self.session_key)
+            return
+
         if not text and not data_urls:
             return
 

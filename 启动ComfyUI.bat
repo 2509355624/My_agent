@@ -72,7 +72,7 @@ set "CFY_ARGS="
 for /f "delims=" %%a in ('"%PY%" -c "import sys;from app import comfy_launch;sys.stdout.write(' '.join(comfy_launch.launch_args()))" 2^>nul') do set "CFY_ARGS=%%a"
 if not defined CFY_ARGS (
     echo   [WARN] 读不到 comfy_launch 的参数，用内置兜底（nightly 三件套）
-    set "CFY_ARGS=--listen 127.0.0.1 --port 8188 --disable-comfy-compiler --enable-triton-backend --enable-cors-header *"
+    set "CFY_ARGS=--listen 127.0.0.1 --port 8188 --disable-comfy-compiler --enable-triton-backend --enable-manager --enable-cors-header * --disable-pinned-memory"
 ) else (
     call echo   启动参数 : %%CFY_ARGS%%
 )

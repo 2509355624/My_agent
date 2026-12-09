@@ -2049,6 +2049,14 @@ class MasterPromptTest(unittest.TestCase):
         self.assertIn("画师串", t)                       # 画师串要原样用上
         self.assertIn("每一轮都是新请求", t)               # 新请求=全新提示词
 
+    def test_template_warns_about_extra_legs(self):
+        """2026-12-07：moss光影出过「三条腿」。模板只讲过手（动作配额），
+        腿这一路缺规则，补三条：别配侧面机位、写摆好的状态、一格一个姿势。"""
+        t = self._rendered()
+        self.assertIn("腿比手更容易长多", t)
+        self.assertIn("别配侧面机位", t)
+        self.assertIn("her legs already crossed at the knee", t)
+        self.assertIn("一格只放一个姿势", t)
     def test_channel_list_is_given(self):
         # 渠道名是本地事实，模型猜不出来，必须给。
         t = self._rendered()
@@ -5131,4 +5139,37 @@ class AnimeToRealRoutingTest(unittest.TestCase):
             out = direct_gen._translate("Qwen 变成真人版", [])
         self.assertEqual(out["skill"], "qwen_image_v1")
         self.assertIn("动漫转真人", seen["c"])
+
+
+class KeepIdentityTest(unittest.TestCase):
+    """身份词回填（2026-12-07 双保险）。
+
+    实录：私聊 1294417693「换成至冬女皇吧」，旧角色名 nicole demara 被
+    `_keep_identity` 回填，和新名 tsaritsa 叠在一条提示词里，画面还是旧角色。
+    """
+
+    def test_switch_character_phrases_skip_backfill(self):
+        anchor = "nicole demara (genshin impact), long pink hair, blue eyes"
+        new = "tsaritsa (genshin impact), blue eyes"
+        for text in ("换成至冬女皇吧", "改成尼可", "变成另一个角色", "换个角色"):
+            with self.subTest(text=text):
+                out, filled = direct_gen._keep_identity(anchor, new, text)
+                self.assertNotIn("nicole demara", out)
+                self.assertNotIn("long pink hair", out)
+                self.assertEqual(filled, [])
+
+    def test_new_name_present_old_name_not_backfilled(self):
+        # 没说跳过词，但新词已经写了新角色名 → 旧名不补，防双角色叠加。
+        anchor = "nicole demara (genshin impact), long pink hair, blue eyes"
+        new = "tsaritsa (genshin impact), long pink hair, blue eyes"
+        out, filled = direct_gen._keep_identity(anchor, new, "重画一张")
+        self.assertNotIn("nicole demara", out)
+        self.assertIn("tsaritsa", out)
+
+    def test_no_new_name_old_name_still_filled(self):
+        # 新词没写角色名（模型漏了）→ 旧角色名照旧补回，保持原行为。
+        anchor = "nicole demara (genshin impact), long pink hair"
+        new = "1girl, long pink hair, spread legs"
+        out, _ = direct_gen._keep_identity(anchor, new, "重画一张")
+        self.assertIn("nicole demara", out)
 
