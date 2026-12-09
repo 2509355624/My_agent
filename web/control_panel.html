@@ -119,6 +119,31 @@ const restartAll = document.getElementById('restart-all');
 const restartConsole = document.getElementById('restart-console');
 let inFlight = false;
 let panelRestarting = false;
+// 最后一次成功拿到 /api/status 的时刻，自愈巡检靠它判断页面是否已经「假死」。
+let lastOkAt = Date.now();
+
+// 单次请求超过这个时长就当它死了。浏览器网络栈偶尔会卡住一个请求（标签被系统
+// 休眠 / 省内存回收后尤其容易），fetch 既不 resolve 也不 reject；没有超时的话
+// inFlight 会永远停在 true，页面从此一个请求都不再发，表现就是「一直转圈」。
+const STATUS_TIMEOUT = 5000;
+// 连续这么久都拿不到一次成功响应，就认为这个页面已经废了，直接整页重载。
+const STALE_AFTER = 20000;
+// 自动重载的节流窗口：服务端真的挂了的时候，别把页面刷成无限循环。
+const SELF_HEAL_COOLDOWN = 30000;
+
+// 控制台进程换过一次之后，页面里写死的 TOKEN 就过期了：所有 /api 都是 401，
+// 看板只剩一行「控制台未连接」。这时重载一次页面就能拿到服务端重新注入的
+// TOKEN；10 秒内只自动重载一次，避免服务端真故障时无限刷新。
+function authExpired(r) {
+  if (r.status !== 401) return false;
+  const last = Number(sessionStorage.getItem('controlTokenReloadAt') || 0);
+  if (Date.now() - last > 10000) {
+    sessionStorage.setItem('controlTokenReloadAt', String(Date.now()));
+    location.reload();
+    return true;
+  }
+  return false;
+}
 
 function esc(value) {
   return String(value == null ? '' : value).replace(/[&<>"']/g, function (c) {
@@ -171,21 +196,63 @@ function render(data) {
 async function getStatus() {
   if (inFlight || panelRestarting) return;
   inFlight = true;
+  const ctl = new AbortController();
+  const guard = setTimeout(function () { ctl.abort(); }, STATUS_TIMEOUT);
   try {
-    const r = await fetch('/api/status', {headers: {'X-Control-Token': TOKEN}});
+    const r = await fetch('/api/status', {
+      headers: {'X-Control-Token': TOKEN},
+      cache: 'no-store',
+      signal: ctl.signal
+    });
+    if (authExpired(r)) return;
     if (!r.ok) throw new Error('HTTP ' + r.status);
     render(await r.json());
+    lastOkAt = Date.now();
   } catch (e) {
-    summary.textContent = '控制台未连接：' + e.message;
+    const why = e.name === 'AbortError' ? '请求超时' : e.message;
+    summary.textContent = '控制台未连接：' + why;
   } finally {
+    clearTimeout(guard);
     inFlight = false;
   }
 }
+
+// 自愈巡检：标签被浏览器丢弃 / 冻结过之后，恢复的界面可能停在最后一帧，或者
+// 卡着一个永远不回来的请求。服务端一直是好的，所以别等用户自己按 F5。
+function selfHealTick() {
+  const gap = Date.now() - lastOkAt;
+  if (gap > STALE_AFTER) {
+    const last = Number(sessionStorage.getItem('controlSelfHealAt') || 0);
+    if (Date.now() - last > SELF_HEAL_COOLDOWN) {
+      sessionStorage.setItem('controlSelfHealAt', String(Date.now()));
+      location.reload();
+      return;
+    }
+  }
+  if (gap > STATUS_TIMEOUT + 1000) {
+    summary.textContent = '连接中断，正在重连…';
+  }
+}
+
+// 回到前台先补拉一次，别干等下一个 1.5 秒；顺手把时间戳归零，免得后台期间
+// 定时器被节流攒出的「假陈旧」一回来就触发重载。
+document.addEventListener('visibilitychange', function () {
+  if (document.hidden) return;
+  lastOkAt = Date.now();
+  if (!inFlight && !panelRestarting) getStatus();
+});
+
+window.addEventListener('pageshow', function (event) {
+  if (!event.persisted) return;
+  lastOkAt = Date.now();
+  if (!inFlight && !panelRestarting) getStatus();
+});
 
 async function act(id, action) {
   const r = await fetch('/api/services/' + encodeURIComponent(id) + '/' + action, {
     method: 'POST', headers: {'X-Control-Token': TOKEN}
   });
+  if (authExpired(r)) return;
   if (!r.ok) throw new Error('HTTP ' + r.status);
   await getStatus();
 }
@@ -206,6 +273,7 @@ restartAll.addEventListener('click', async function () {
     const r = await fetch('/api/all/restart', {
       method: 'POST', headers: {'X-Control-Token': TOKEN}
     });
+    if (authExpired(r)) return;
     if (!r.ok) throw new Error('HTTP ' + r.status);
     await getStatus();
   } catch (e) {
@@ -245,6 +313,7 @@ restartConsole.addEventListener('click', async function () {
     const r = await fetch('/api/panel/restart', {
       method: 'POST', headers: {'X-Control-Token': TOKEN}
     });
+    if (authExpired(r)) return;
     if (!r.ok) throw new Error('HTTP ' + r.status);
     await waitForConsole();
   } catch (e) {
@@ -256,6 +325,7 @@ restartConsole.addEventListener('click', async function () {
 
 getStatus();
 setInterval(getStatus, 1500);
+setInterval(selfHealTick, 3000);
 </script>
 </body>
 </html>

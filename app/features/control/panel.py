@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import atexit
 import hmac
 import logging
 import os
 import secrets
+import signal
 import socket
 import subprocess
 import sys
@@ -17,6 +19,7 @@ from pathlib import Path
 
 from flask import Flask, Response, jsonify, request
 
+from app.core.config.paths import state_path
 from app.features.control.manager import ServiceManager
 from app.features.control.specs import ROOT
 
@@ -29,8 +32,146 @@ _PANEL_RESTART_LOCK = threading.Lock()
 _PANEL_RESTARTING = False
 
 
+# ── 退出探针：抓控制台是从哪条路径、被谁搞掉的（2026-12-07）──────────────
+#
+# 背景：12-06 / 12-07 连着两天控制台自己没了，日志里既无 traceback 也无
+# Windows 崩溃事件，退出路径一直对不上。这套探针把所有能在进程内拦截到的
+# 退出路径都追加写进 logs/control-panel-exit.log：
+#   - 正常 return / sys.exit       → atexit
+#   - 收到终止 / 中断信号           → 信号 handler
+#   - 主线程 / 子线程未捕获异常     → excepthook
+#   - 面板自身「重启控制台」交接     → _exit_process（os._exit 不触发 atexit）
+#
+# 抓不到的：taskkill /F / TerminateProcess、断电、整机重启——强制终止进程内
+# 钩子来不及跑；这类只能靠看门狗 _kill_console 的记录反推是谁在何时杀的。
+_EXIT_LOG = ROOT / "logs" / "control-panel-exit.log"
+
+_ORIG_EXCEPTHOOK = None
+_ORIG_THREAD_EXCEPTHOOK = None
+
+
+def _proc_snapshot() -> dict:
+    """进程身份快照：PID / PPID / 启动时间 / 命令行，用来判断是哪条链拉起的。"""
+    try:
+        import psutil
+        me = psutil.Process()
+        try:
+            parent_pid = me.parent().pid
+        except Exception:  # noqa: BLE001
+            parent_pid = None
+        return {
+            "pid": me.pid,
+            "ppid": parent_pid,
+            "create": time.strftime("%Y-%m-%d %H:%M:%S",
+                                    time.localtime(me.create_time())),
+            "cmd": " ".join(me.cmdline() or []),
+        }
+    except Exception:  # noqa: BLE001
+        return {"pid": os.getpid(), "ppid": None,
+                "create": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "cmd": " ".join(sys.argv)}
+
+
+def _write_exit_record(kind: str, detail: str = "", exc=None) -> None:
+    """追加一条退出记录。探针自己绝不抛异常，不能反过来把控制台搞挂。"""
+    try:
+        snap = _proc_snapshot()
+        env = {
+            k: os.getenv(v)
+            for k, v in (
+                ("autostart", "CONTROL_AUTOSTART"),
+                ("no_browser", "CONTROL_NO_BROWSER"),
+                ("wait_free", "CONTROL_WAIT_FREE"),
+            )
+        }
+        lines = [
+            "===== %s [%s] =====" % (
+                time.strftime("%Y-%m-%d %H:%M:%S"), kind),
+            "pid=%(pid)s ppid=%(ppid)s create=%(create)s" % snap,
+            "cmd=%s" % snap["cmd"],
+            "env=%s" % env,
+        ]
+        if detail:
+            lines.append("detail=%s" % detail)
+        if exc is not None:
+            import traceback
+            lines.append("".join(traceback.format_exception(*exc)).rstrip())
+        _EXIT_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with open(_EXIT_LOG, "a", encoding="utf-8", buffering=1) as fh:
+            fh.write("\n".join(lines) + "\n\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _install_exit_probe() -> None:
+    """在 main() 最早期装上探针，兜住 basicConfig 之前就抛异常的情况。"""
+    global _ORIG_EXCEPTHOOK, _ORIG_THREAD_EXCEPTHOOK
+    _write_exit_record("start", "控制台进程启动")
+
+    atexit.register(
+        lambda: _write_exit_record("atexit", "进程正常退出（return / sys.exit）"))
+
+    def _signal_handler(signum, frame):
+        _write_exit_record("signal", "收到信号 %s" % signum)
+        # 记录完再保持原有退出行为：恢复默认处理并终止本进程。
+        signal.signal(signum, signal.SIG_DFL)
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        raise SystemExit(1)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGBREAK):
+        try:
+            signal.signal(sig, _signal_handler)
+        except (ValueError, OSError, AttributeError):
+            pass
+
+    _ORIG_EXCEPTHOOK = sys.excepthook
+
+    def _excepthook(etype, value, tb):
+        _write_exit_record("uncaught-main", "主线程未捕获异常",
+                           exc=(etype, value, tb))
+        if _ORIG_EXCEPTHOOK:
+            _ORIG_EXCEPTHOOK(etype, value, tb)
+
+    sys.excepthook = _excepthook
+
+    _ORIG_THREAD_EXCEPTHOOK = getattr(threading, "excepthook", None)
+
+    def _thread_excepthook(args):
+        _write_exit_record(
+            "uncaught-thread", "子线程未捕获异常：%s" % args.thread,
+            exc=(args.exc_type, args.exc_value, args.exc_traceback))
+        if _ORIG_THREAD_EXCEPTHOOK:
+            _ORIG_THREAD_EXCEPTHOOK(args)
+
+    threading.excepthook = _thread_excepthook
+
+
 def _flag(name: str) -> bool:
     return os.getenv(name, "0").lower() in ("1", "true", "yes")
+
+
+def _control_token() -> str:
+    """5177 的鉴权 token，落盘复用。
+
+    以前每次进程启动都是 `secrets.token_urlsafe(24)`，所以看门狗把控制台重新
+    拉起一次，已经打开的看板页面上写死的还是旧 token，每个 /api 都回 401，
+    看上去就是「控制台又掉了」。令牌固定后，控制台重启不会让旧页面失效。
+    """
+    path = Path(state_path("control_token.txt"))
+    try:
+        got = path.read_text(encoding="utf-8").strip()
+        if len(got) >= 16:
+            return got
+    except OSError:
+        pass
+    token = secrets.token_urlsafe(24)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(token, encoding="utf-8")
+    except OSError as e:
+        log.warning("控制台 token 落盘失败，本次用临时 token（重启后会变）：%s", e)
+    return token
 
 
 def _wait_for_port_free(port: int, timeout: float = 15.0) -> bool:
@@ -77,6 +218,7 @@ def _spawn_replacement():
 
 def _exit_process():
     # 让先发出的 HTTP 响应有时间落回浏览器，再退出当前 5177。
+    _write_exit_record("self-restart", "点了「重启控制台」，旧进程交接给替换进程")
     os._exit(0)
 
 
@@ -185,7 +327,7 @@ def _register_api_routes(app: Flask, manager: ServiceManager) -> None:
 def create_app(manager: ServiceManager, token: str | None = None,
                html_path: Path | None = None) -> Flask:
     app = Flask(__name__, static_folder=None)
-    app.config["CONTROL_TOKEN"] = token or secrets.token_urlsafe(24)
+    app.config["CONTROL_TOKEN"] = token or _control_token()
     app.config["CONTROL_MANAGER"] = manager
     app.config["CONTROL_HTML"] = Path(html_path or HTML_PATH)
     _register_page_routes(app)
@@ -231,6 +373,8 @@ def _open_browser():
 
 
 def main():
+    # 探针必须在最早期装上：下面等端口、起服务任何一步崩了都要能落盘。
+    _install_exit_probe()
     # 由旧控制台拉起的替换进程会等到 5177 释放后再 bind；否则新进程
     # 直接启动会撞端口，旧进程退出后控制台就真的没了。
     if _flag("CONTROL_WAIT_FREE"):

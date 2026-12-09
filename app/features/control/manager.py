@@ -263,8 +263,11 @@ class ServiceManager:
         targets = [pid for pid in dict.fromkeys(targets) if pid and pid != os.getpid()]
         for pid in targets:
             # SnowLuma 的 cmd 可能把 QQ 一起带成子进程；QQ 不能杀，杀了就要重新扫码。
+            # 控制台自己也可能在目标树里（它是看门狗拉起的子进程），
+            # 树杀时必须跳过自己，否则「重启看门狗」= 控制台自杀。
             skip = ("qq.exe",) if spec.ensure_qq else ()
-            self._kill_pid(pid, tree=True, skip_names=skip)
+            self._kill_pid(pid, tree=True, skip_names=skip,
+                           skip_pids=(os.getpid(),))
         proc = self._procs.pop(spec.id, None)
         handles = self._logs.pop(spec.id, ())
         for h in handles:
@@ -292,16 +295,24 @@ class ServiceManager:
             st.pid = None
             st.started_at = None
 
-    def _kill_pid(self, pid: int, tree: bool = True, skip_names: tuple[str, ...] = ()):
+    def _kill_pid(self, pid: int, tree: bool = True, skip_names: tuple[str, ...] = (),
+                  skip_pids: tuple[int, ...] = ()):
         if os.name == "nt":
-            if tree and skip_names and psutil is not None:
+            # 树杀必须先手动清子进程、再单独收父进程，否则 taskkill /T 会连
+            # 「不能杀的」一起带走：qq.exe（杀了要重新扫码），以及控制台自己
+            # （控制台是看门狗拉起的子进程——2026-12-07 点「重启看门狗」时
+            # taskkill /T 把父子一起端了，_launch 也就再没机会执行，
+            # 表现就是面板静默消失、新看门狗根本没起来）。
+            if tree and (skip_names or skip_pids) and psutil is not None:
                 try:
                     for child in psutil.Process(pid).children(recursive=True):
+                        if child.pid in skip_pids:
+                            continue
                         if child.name().lower() not in skip_names:
                             self._taskkill(child.pid, tree=False)
                 except Exception:                            # noqa: BLE001
                     pass
-                # 已经手动清了非 QQ 子进程；父进程单独收，避免 taskkill /T 把 QQ 也带走。
+                # 子进程已手动清完；父进程单独收，避免 taskkill /T 递归。
                 self._taskkill(pid, tree=False)
                 return
             self._taskkill(pid, tree=tree)

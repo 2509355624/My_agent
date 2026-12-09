@@ -109,6 +109,7 @@ from app.features.qq import notify
 from app.config import (BASE_DIR, COMFYUI_PYTHON, COMFYUI_ROOT,
                         NOTIFY_QRCODE_PATH, WEBUI_PORT,
                         WATCHDOG_COMFY_ENABLED,
+                        WATCHDOG_CONSOLE_ENABLED, WATCHDOG_CONSOLE_PORT,
                         WATCHDOG_SILENCE_COOLDOWN, WATCHDOG_SILENCE_MAX_GAP,
                         WATCHDOG_SILENCE_RESTART, WATCHDOG_SILENCE_SECONDS)
 from app.features.qq.api import check_alive
@@ -169,13 +170,23 @@ COMFYUI_RESTART_WAIT = 180.0
 COMFY_ENABLED = WATCHDOG_COMFY_ENABLED
 _COMFY_SESSION = None
 
+# ── 服务控制台（5177）分支参数 ────────────────────────
+# 判据用 **HTTP /health**（不是 TCP）：控制台是 Flask，端口在听但主循环卡死
+# 时 TCP 照样能连上——那正是「控制台死了」最麻烦的形态（用户看到的是一张
+# 打不开的看板，而不是连不上）。三态不需要，控制台没有「登录态」。
+CONSOLE_URL = "http://127.0.0.1:%d" % WATCHDOG_CONSOLE_PORT
+CONSOLE_TIMEOUT = 3.0
+CONSOLE_FAILS_BEFORE_RESTART = 3     # 30 秒一探，连续 3 次 ≈ 90 秒
+CONSOLE_START_WAIT = 45.0            # 拉起后等它把 5177 开出来
+CONSOLE_ENABLED = WATCHDOG_CONSOLE_ENABLED
 
-def _comfy_session():
-    """探 ComfyUI 用的 requests session，`trust_env=False`。
+
+def _local_session():
+    """探本机 127.0.0.1 共用的 requests session，`trust_env=False`。
 
     跟 qq_api / nai 一个道理：本机所有出网口都不许走环境变量/注册表里的代理
     （这台机器上跑着 Clash，代理会把 127.0.0.1 也拦掉，表现为 502「目标计算机
-    积极拒绝」——看着像 ComfyUI 挂了，其实是被代理挡了）。
+    积极拒绝」——看着像服务挂了，其实是被代理挡了）。
     """
     global _COMFY_SESSION
     if _COMFY_SESSION is None:
@@ -184,6 +195,11 @@ def _comfy_session():
         s.trust_env = False
         _COMFY_SESSION = s
     return _COMFY_SESSION
+
+
+def _comfy_session():
+    """探 ComfyUI 用的 session（与 `_local_session` 同一个，历史名字保留）。"""
+    return _local_session()
 
 
 def _probe_comfyui(timeout=None):
@@ -378,6 +394,257 @@ def _comfy_restart(state, now, detail):
         log.info("已静默拉起 ComfyUI（第 %d 次尝试，按用户要求不通知）",
                  state["comfy_restart_fails"])
     return True
+
+
+# ── 服务控制台（5177）分支（2026-12-07）──────────────────
+#
+# 为什么加：12-06 / 12-07 连着两天「服务控制台自己没了」，它托管的 QQ 机器人、
+# 网页、隧道跟着一起死。控制台是整棵服务树的总闸，却**一直没人守**——看门狗
+# 只探 SnowLuma 和 ComfyUI，控制台死了它什么都不知道，还在那儿探两个一样死了
+# 的服务。用户 12-07 拍板：控制台死掉就看门狗把它拉起来。
+#
+# 跟 ComfyUI 分支的差别：
+#   1. **不设 seen 闩**。ComfyUI 可以「按需不开」，控制台不能——它就是入口，
+#      没了等于整个站失联。
+#   2. **拉起时带 CONTROL_AUTOSTART=1**。新控制台会先 `_adopt_existing` 把还
+#      活着（端口还在听 / pid 还在）的服务认领成运行中，再按 `start()` 的
+#      noop 语义只补起真死了的那些。所以「控制台挂了但 agent 还活着」不会被
+#      重启一遍（那是白杀一次，用户最烦这个）。
+#   3. **静默**，跟 ComfyUI 一个口径：起来就自己好了，不打扰用户；只有连续
+#      几次都拉不起来才推一条「需人工处理」。
+
+
+def _probe_console(timeout=None):
+    """探一次服务控制台。返回 (alive, detail)。
+
+    判据是 `GET /health` 回 200 且 `ok` 为真——TCP 连得上不算（端口在听、
+    Flask 主循环卡死是控制台最典型的死法）。
+    """
+    t = CONSOLE_TIMEOUT if timeout is None else timeout
+    try:
+        resp = _local_session().get(CONSOLE_URL + "/health", timeout=t)
+        resp.raise_for_status()
+        data = resp.json() or {}
+        if not data.get("ok"):
+            return False, "/health 回了 %s" % (data,)
+        return True, "control-panel ok"
+    except Exception as e:                                # noqa: BLE001
+        return False, "%s: %s" % (type(e).__name__, e)
+
+
+def _console_pids():
+    """按 5177 的 LISTENING 记录找控制台 PID（只用于日志与防重复拉起）。"""
+    try:
+        result = subprocess.run(
+            ["netstat", "-ano"], capture_output=True, timeout=15,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except Exception:                                     # noqa: BLE001
+        return []
+    raw = result.stdout or b""
+    text = raw.decode("gbk", "replace") if isinstance(raw, bytes) else str(raw)
+    pids = []
+    suffix = ":%d" % WATCHDOG_CONSOLE_PORT
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[0].upper() != "TCP":
+            continue
+        if parts[-2].upper() != "LISTENING" or not parts[-1].isdigit():
+            continue
+        if parts[1].endswith(suffix):
+            pid = int(parts[-1])
+            if pid not in pids:
+                pids.append(pid)
+    return pids
+
+
+def _spawn_console():
+    """拉起一个服务控制台（隐藏窗口、脱离本进程）。返回是否成功发起。"""
+    env = os.environ.copy()
+    # 起来后按 autostart 补起真死了的服务；已经活着的会被认领成 noop。
+    env["CONTROL_AUTOSTART"] = "1"
+    # 半夜自己弹一个浏览器标签页没有意义，还会盖住用户正在看的页面。
+    env["CONTROL_NO_BROWSER"] = "1"
+    # 旧的残骸还没释放端口时先等一下，别让新控制台 bind 失败直接退出。
+    env["CONTROL_WAIT_FREE"] = "1"
+    out_path = os.path.join(BASE_DIR, "logs", "control-panel-watchdog.out")
+    try:
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        out = open(out_path, "ab", buffering=0)
+    except OSError as e:
+        log.error("控制台重启日志打不开（%s）：%s", out_path, e)
+        return False
+    try:
+        subprocess.Popen(
+            [sys.executable, "-m", "app.features.control.panel"],
+            cwd=BASE_DIR,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=out,
+            close_fds=True,
+            creationflags=(getattr(subprocess, "DETACHED_PROCESS", 0)
+                           | subprocess.CREATE_NO_WINDOW),
+        )
+        return True
+    except Exception as e:                                # noqa: BLE001
+        log.error("拉起服务控制台失败：%s", e)
+        return False
+    finally:
+        out.close()
+
+
+def _wait_console_up(timeout=None):
+    """等新控制台把 /health 答上来。返回 (是否起来, 最后一条失败详情)。"""
+    deadline = time.time() + (CONSOLE_START_WAIT if timeout is None else timeout)
+    detail = ""
+    while time.time() < deadline:
+        alive, detail = _probe_console(timeout=PROBE_TIMEOUT_FAST)
+        if alive:
+            return True, detail
+        time.sleep(2.0)
+    return False, detail
+
+
+def _is_console_pid(pid):
+    """这个 PID 是不是服务控制台（命令行里带 `app.features.control.panel`）。
+
+    5177 万一被**别的**进程占了（比如某个临时脚本），`_kill_console` 绝不能
+    动手——看门狗只对自家服务负责。拿不到 psutil / 读不到命令行时返回 None
+    （「不确定」），调用方按「不杀」处理。
+    """
+    try:
+        import psutil
+    except Exception:                                     # noqa: BLE001
+        return None
+    try:
+        proc = psutil.Process(int(pid))
+        cmd = " ".join(proc.cmdline() or [])
+    except Exception:                                     # noqa: BLE001
+        return None
+    return "app.features.control.panel" in cmd
+
+
+def _kill_console(pid):
+    """强杀一个「占着 5177 但不回 /health」的控制台进程。返回是否成功。
+
+    为什么要杀（而不是「另起一个」了事）：新控制台带 `CONTROL_WAIT_FREE=1`，
+    它会**等旧进程把端口交出来**；卡死的旧进程永远不交，新进程就永远在等，
+    结果是「多了一个僵尸、控制台照样打不开」。
+
+    为什么杀是安全的：只在 `CONSOLE_FAILS_BEFORE_RESTART`（3 次 × 30 秒 ≈ 90 秒）
+    都探不到之后才走到这——控制台自己的重启交接（`_spawn_replacement`）是秒级的，
+    90 秒还没好，就不是「正在重启」而是真卡死了。另外先核命令行
+    （`_is_console_pid`），端口被别的进程占着时一个都不杀。
+    """
+    if _is_console_pid(pid) is False:
+        log.warning("5177 被非控制台进程 %s 占着，不动它", pid)
+        return False
+    # 记录被杀进程身份：事后反推是谁在何时杀的（配合控制台自身的退出探针）。
+    try:
+        import psutil
+        proc = psutil.Process(int(pid))
+        log.warning("准备强杀卡死的控制台进程 %s：启动于 %s，命令行 %s",
+                    pid,
+                    time.strftime("%H:%M:%S", time.localtime(proc.create_time())),
+                    " ".join(proc.cmdline() or []))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        result = subprocess.run(
+            ["taskkill", "/F", "/PID", str(pid)],
+            capture_output=True, timeout=20,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except Exception as e:                                # noqa: BLE001
+        log.error("强杀卡死的控制台进程 %s 失败：%s", pid, e)
+        return False
+    if result.returncode == 0:
+        log.warning("已强杀卡死的服务控制台进程 %s", pid)
+        return True
+    log.warning("强杀控制台进程 %s 未成功（returncode=%s）：%s", pid,
+                result.returncode,
+                (result.stdout or b"").decode("gbk", "replace")[:200])
+    return False
+
+
+def _console_restart(state, now, detail):
+    """拉起服务控制台并等结果。**静默**，只在连续失败到上限时通知。返回 True。"""
+    log.error("服务控制台心跳丢失（%s），拉起一个新的", detail)
+    state["console_fails"] = 0
+    # 退避：连续重启时把间隔翻倍，避免「起不来→立刻再起」把磁盘日志刷爆。
+    gap = state["console_restart_gap"] or 300.0
+    state["console_restart_gap"] = min(gap * 2.0, BACKOFF * 2)
+    state["console_backoff_until"] = now + gap
+
+    # 端口还占着 = 卡死（或进程已退出但句柄没释放，那 taskkill 会失败、无妨）。
+    # 先清场再拉，否则新控制台会卡在「等端口释放」上（见 `_kill_console`）。
+    stale_pids = _console_pids()
+    if stale_pids:
+        log.warning("5177 仍被 %s 占着，准备清场后拉起新控制台", stale_pids)
+    for pid in stale_pids:
+        _kill_console(pid)
+
+    if not _spawn_console():
+        state["console_restart_fails"] += 1
+        if state["console_restart_fails"] >= MAX_RESTART_FAILS:
+            log.error("连续 %d 次拉不起服务控制台，暂停，退避 %.0f 秒",
+                      MAX_RESTART_FAILS, BACKOFF)
+            push_text("服务控制台需人工处理",
+                      "看门狗多次尝试拉起服务控制台（5177）都没有成功，"
+                      "请手动启动服务控制台。")
+            state["console_backoff_until"] = now + BACKOFF
+            state["console_restart_fails"] = 0
+        return True
+
+    up, wait_detail = _wait_console_up()
+    if up:
+        state["console_restart_fails"] = 0
+        state["console_restart_gap"] = 0.0
+        log.info("服务控制台已拉起并在线（%s）", wait_detail)
+        return True
+
+    state["console_restart_fails"] += 1
+    log.error("服务控制台拉起后仍未在线（%d/%d）：%s",
+              state["console_restart_fails"], MAX_RESTART_FAILS, wait_detail)
+    if state["console_restart_fails"] >= MAX_RESTART_FAILS:
+        log.error("连续 %d 次拉起后都不在线，暂停自动重启，退避 %.0f 秒",
+                  MAX_RESTART_FAILS, BACKOFF)
+        push_text("服务控制台需人工处理",
+                  "看门狗已连续自动拉起 %d 次，服务控制台（5177）仍未上线，"
+                  "请检查 logs/control-panel-watchdog.out。" % MAX_RESTART_FAILS)
+        state["console_backoff_until"] = now + BACKOFF
+        state["console_restart_fails"] = 0
+    return True
+
+
+def _console_cycle(state, now=None):
+    """服务控制台的一个探测周期。返回 True=继续循环。
+
+    跟 SnowLuma / ComfyUI 两条分支**互不干扰**：各自计数、各自退避，一个挂了
+    不能拖住另一个（这正是「控制台死了连带整个站失联」要防的事）。
+    """
+    if not CONSOLE_ENABLED:
+        return True
+    now = time.time() if now is None else now
+    if now < state["console_backoff_until"]:
+        return True
+
+    alive, detail = _probe_console()
+    if alive:
+        if state["console_fails"] or state["console_restart_fails"]:
+            log.info("服务控制台恢复在线：%s", detail)
+        state["console_fails"] = 0
+        state["console_restart_gap"] = 0.0
+        state["console_backoff_until"] = 0.0
+        return True
+
+    state["console_fails"] += 1
+    log.warning("服务控制台探活失败 (%d/%d)：%s",
+                state["console_fails"], CONSOLE_FAILS_BEFORE_RESTART, detail)
+    if state["console_fails"] < CONSOLE_FAILS_BEFORE_RESTART:
+        return True
+    return _console_restart(state, now, detail)
 
 
 # 锁文件句柄必须**一直活着**：句柄一关，Windows 就把锁释放了。
@@ -681,14 +948,24 @@ def _restart(state, now, reason):
 def run():
     _acquire_lock()
     log.info("看门狗启动：探 SnowLuma :3000，间隔 %.0fs；连不上 %d 次、或未登录 %.0fs 即重启。"
-             "同时探 ComfyUI :8188，连不上 %d 次即静默重启",
-             PROBE_INTERVAL, MAX_FAILS, OFFLINE_GRACE, MAX_FAILS)
+             "同时探 ComfyUI :8188，连不上 %d 次即静默重启；"
+             "探服务控制台 :%d/health，连不上 %d 次即静默拉起",
+             PROBE_INTERVAL, MAX_FAILS, OFFLINE_GRACE, MAX_FAILS,
+             WATCHDOG_CONSOLE_PORT, CONSOLE_FAILS_BEFORE_RESTART)
     state = {"fails": 0, "restart_fails": 0, "offline_since": None,
              "backoff_until": 0.0, "silence_until": 0.0, "silence_gap": 0.0,
              "comfy_fails": 0, "comfy_restart_fails": 0,
-             "comfy_backoff_until": 0.0, "comfy_seen": False}
+             "comfy_backoff_until": 0.0, "comfy_seen": False,
+             "console_fails": 0, "console_restart_fails": 0,
+             "console_backoff_until": 0.0, "console_restart_gap": 0.0}
     while True:
         time.sleep(PROBE_INTERVAL)
+        # 控制台是总闸，排在最前：它死了，后面两个探的其实是同一堆已经断掉的
+        # 服务，先把它救回来比什么都强。
+        try:
+            _console_cycle(state)
+        except Exception:
+            log.exception("服务控制台守护分支异常，本轮跳过")
         _cycle(state)
         # ComfyUI 独立分支：它抛异常（比如 requests 炸了）不能让 SnowLuma 的守护停摆
         # ——那是「一个服务的问题拖垮整个看门狗」，正好是加这条要防的事。

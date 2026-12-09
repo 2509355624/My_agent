@@ -5,6 +5,8 @@
 """
 
 import socket
+import shutil
+import tempfile
 import threading
 import time
 import unittest
@@ -289,6 +291,59 @@ class ControlLaunchTest(unittest.TestCase):
         self.assertIn("/PID", cmd)
         self.assertIn("1234", cmd)
         self.assertNotIn("/T", cmd)
+
+
+class ControlTokenTest(unittest.TestCase):
+    """令牌必须跨进程重启保持不变。
+
+    2026-12-07 现场：看门狗把控制台重新拉起，新进程生成了新随机 token，用户
+    浏览器里开着的旧页面每个 /api 都回 401，被当成「控制台又掉了」。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ctl_token_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _state(self, name):
+        return str(Path(self.tmp) / name)
+
+    def test_token_is_persisted_and_reused(self):
+        with patch.object(panel_module, "state_path", self._state):
+            first = panel_module._control_token()
+            second = panel_module._control_token()
+        self.assertGreaterEqual(len(first), 16)
+        self.assertEqual(first, second)
+        self.assertEqual(
+            first,
+            (Path(self.tmp) / "control_token.txt").read_text(encoding="utf-8"),
+        )
+
+    def test_short_or_broken_file_is_regenerated(self):
+        path = Path(self.tmp) / "control_token.txt"
+        path.write_text("short", encoding="utf-8")
+        with patch.object(panel_module, "state_path", lambda name: str(path)):
+            got = panel_module._control_token()
+        self.assertGreaterEqual(len(got), 16)
+        self.assertNotEqual("short", got)
+
+    def test_unwritable_state_still_returns_usable_token(self):
+        """落盘失败不能把控制台拦死，退回临时 token。"""
+        with patch.object(panel_module, "state_path",
+                          lambda name: "Z:/no/such/dir/" + name):
+            got = panel_module._control_token()
+        self.assertGreaterEqual(len(got), 16)
+
+    def test_create_app_reuses_the_same_token_across_restarts(self):
+        with patch.object(panel_module, "state_path", self._state):
+            first = create_app(FakeManager())
+            second = create_app(FakeManager())
+        self.assertEqual(first.config["CONTROL_TOKEN"],
+                         second.config["CONTROL_TOKEN"])
+
+    def test_explicit_token_wins_over_the_file(self):
+        with patch.object(panel_module, "state_path", self._state):
+            app = create_app(FakeManager(), token="explicit")
+        self.assertEqual("explicit", app.config["CONTROL_TOKEN"])
 
 
 class PanelRestartHelperTest(unittest.TestCase):

@@ -688,9 +688,221 @@ class ComfyuiRestartCommandTest(TestCase):
         self.assertEqual(args.kwargs["cwd"], "D:/AI/ComfyUI_v037")
 
 
+class ConsoleWatchTest(TestCase):
+    """服务控制台（5177）分支：12-06 / 12-07 连着两天控制台莫名死掉，
+    连带 QQ 机器人和网页进程一起死（用户 12-07 拍板：控制台死掉就拉起来）。
+
+    跟 ComfyUI 分支的关键差别都在这儿钉住：**不设 seen 闩**（控制台不能按需
+    不开）、**静默**（起来就好，不打扰人）、**连续拉不起来才求助**。
+    """
+
+    def setUp(self):
+        self.patchers = [
+            mock.patch.object(wd, "_probe_console"),
+            mock.patch.object(wd, "_spawn_console", return_value=True),
+            mock.patch.object(wd, "_wait_console_up", return_value=(True, "ok")),
+            mock.patch.object(wd, "_console_pids", return_value=[]),
+            mock.patch.object(wd, "push_text", return_value=(True, "ok")),
+            mock.patch.object(wd, "CONSOLE_ENABLED", True),
+        ]
+        for p in self.patchers:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patchers:
+            p.stop()
+
+    @staticmethod
+    def new_state():
+        return {"console_fails": 0, "console_restart_fails": 0,
+                "console_backoff_until": 0.0, "console_restart_gap": 0.0}
+
+    def test_enabled_by_default(self):
+        """默认就该守：控制台是入口，没了等于整站失联。"""
+        from app import config as cfg
+        self.assertTrue(cfg.WATCHDOG_CONSOLE_ENABLED)
+        self.assertEqual(cfg.WATCHDOG_CONSOLE_PORT, 5177)
+
+    def test_alive_no_restart(self):
+        wd._probe_console.return_value = (True, "control-panel ok")
+        wd._console_cycle(self.new_state())
+        wd._spawn_console.assert_not_called()
+
+    def test_below_threshold_no_restart(self):
+        wd._probe_console.return_value = (False, "refused")
+        state = self.new_state()
+        for _ in range(wd.CONSOLE_FAILS_BEFORE_RESTART - 1):
+            wd._console_cycle(state)
+        wd._spawn_console.assert_not_called()
+        self.assertEqual(state["console_fails"],
+                         wd.CONSOLE_FAILS_BEFORE_RESTART - 1)
+
+    def test_third_failure_spawns_console(self):
+        wd._probe_console.return_value = (False, "refused")
+        state = self.new_state()
+        for _ in range(wd.CONSOLE_FAILS_BEFORE_RESTART):
+            wd._console_cycle(state)
+        wd._spawn_console.assert_called_once()
+        wd._wait_console_up.assert_called_once()
+        self.assertEqual(state["console_fails"], 0)
+
+    def test_no_seen_latch(self):
+        """**核心性质**：控制台没有 comfy_seen 那种闩——它本来就是常驻的，
+        探不到就是真死了，等三次就走重启。"""
+        wd._probe_console.return_value = (False, "refused")
+        state = self.new_state()
+        for _ in range(wd.CONSOLE_FAILS_BEFORE_RESTART):
+            wd._console_cycle(state)
+        self.assertEqual(wd._spawn_console.call_count, 1)
+
+    def test_restart_is_silent(self):
+        """拉起来那一刻不推通知（跟 ComfyUI / SnowLuma 恢复同一口径）。"""
+        wd._probe_console.return_value = (False, "refused")
+        state = self.new_state()
+        for _ in range(wd.CONSOLE_FAILS_BEFORE_RESTART):
+            wd._console_cycle(state)
+        wd.push_text.assert_not_called()
+
+    def test_repeated_failures_ask_for_help(self):
+        """连续几次都拉不起来 → 推一条「需人工处理」，并进退避。"""
+        wd._probe_console.return_value = (False, "refused")
+        wd._wait_console_up.return_value = (False, "still refused")
+        state = self.new_state()
+        for _ in range(wd.CONSOLE_FAILS_BEFORE_RESTART * wd.MAX_RESTART_FAILS):
+            state["console_backoff_until"] = 0.0     # 忽略退避，硬推多轮
+            wd._console_cycle(state)
+        wd.push_text.assert_called()
+        self.assertIn("服务控制台", wd.push_text.call_args.args[0])
+
+    def test_backoff_blocks_probing(self):
+        wd._probe_console.return_value = (False, "refused")
+        state = self.new_state()
+        state["console_backoff_until"] = 9e9
+        wd._console_cycle(state)
+        wd._probe_console.assert_not_called()
+
+    def test_kills_stuck_pid_before_spawning(self):
+        """端口还占着但 /health 不通 = 卡死：先杀掉，否则新控制台会卡在
+        「等端口释放」上（`CONTROL_WAIT_FREE=1`），等于白拉。"""
+        wd._probe_console.return_value = (False, "refused")
+        wd._console_pids.return_value = [25140]
+        state = self.new_state()
+        with mock.patch.object(wd, "_kill_console", return_value=True) as kill:
+            for _ in range(wd.CONSOLE_FAILS_BEFORE_RESTART):
+                wd._console_cycle(state)
+        kill.assert_called_once_with(25140)
+        wd._spawn_console.assert_called_once()
+
+    def test_spawn_failure_counts_and_retries(self):
+        """拉起失败（Popen 炸了）→ 计一次失败，不清零。"""
+        wd._probe_console.return_value = (False, "refused")
+        wd._spawn_console.return_value = False
+        state = self.new_state()
+        for _ in range(wd.CONSOLE_FAILS_BEFORE_RESTART):
+            wd._console_cycle(state)
+        self.assertEqual(state["console_restart_fails"], 1)
+
+    def test_spawn_success_clears_retry_gap(self):
+        """拉起来并在线 → 重试间隔归零，下次再挂还是从 5 分钟开始。"""
+        wd._probe_console.return_value = (False, "refused")
+        state = self.new_state()
+        for _ in range(wd.CONSOLE_FAILS_BEFORE_RESTART):
+            wd._console_cycle(state)
+        self.assertEqual(state["console_restart_gap"], 0.0)
+        self.assertEqual(state["console_restart_fails"], 0)
+
+    def test_disabled_switch_never_probes(self):
+        with mock.patch.object(wd, "CONSOLE_ENABLED", False):
+            wd._console_cycle(self.new_state())
+        wd._probe_console.assert_not_called()
+
+
+class ConsoleSpawnTest(TestCase):
+    """`_spawn_console` 真去拉进程时交的是什么参数（单独一类：上面那类把
+    `_spawn_console` 整个 mock 掉了，测不到命令行）。"""
+
+    def test_spawn_uses_autostart_and_no_browser(self):
+        """拉起新控制台必须带 AUTOSTART=1（认领还活着的服务、只补真死了的）
+        和 NO_BROWSER=1（半夜别弹浏览器）。"""
+        with mock.patch.object(wd.subprocess, "Popen") as popen:
+            self.assertTrue(wd._spawn_console())
+        kwargs = popen.call_args.kwargs
+        self.assertIn("app.features.control.panel", popen.call_args.args[0])
+        self.assertEqual(kwargs["env"]["CONTROL_AUTOSTART"], "1")
+        self.assertEqual(kwargs["env"]["CONTROL_NO_BROWSER"], "1")
+        self.assertEqual(kwargs["env"]["CONTROL_WAIT_FREE"], "1")
+        self.assertEqual(kwargs["cwd"], wd.BASE_DIR)
+        self.assertTrue(kwargs["creationflags"] & wd.subprocess.CREATE_NO_WINDOW)
+
+    def test_spawn_reports_failure_instead_of_raising(self):
+        """Popen 炸了只记日志返回 False —— 看门狗不能因此死掉。"""
+        with mock.patch.object(wd.subprocess, "Popen",
+                               side_effect=OSError("boom")):
+            self.assertFalse(wd._spawn_console())
+
+
+class ConsoleKillTest(TestCase):
+    """`_kill_console`：只杀自家控制台，端口被别人占着时一个都不动。"""
+
+    def test_refuses_when_pid_is_not_the_panel(self):
+        with mock.patch.object(wd, "_is_console_pid", return_value=False), \
+             mock.patch.object(wd.subprocess, "run") as run:
+            self.assertFalse(wd._kill_console(1234))
+        run.assert_not_called()
+
+    def test_kills_own_panel(self):
+        with mock.patch.object(wd, "_is_console_pid", return_value=True), \
+             mock.patch.object(wd.subprocess, "run") as run:
+            run.return_value = mock.Mock(returncode=0, stdout=b"")
+            self.assertTrue(wd._kill_console(1234))
+        self.assertEqual(run.call_args.args[0],
+                         ["taskkill", "/F", "/PID", "1234"])
+
+    def test_unknown_pid_still_tries(self):
+        """读不到命令行（psutil 缺失）时按「不排除」处理，照杀——
+        否则控制台卡死就永远救不回来。"""
+        with mock.patch.object(wd, "_is_console_pid", return_value=None), \
+             mock.patch.object(wd.subprocess, "run") as run:
+            run.return_value = mock.Mock(returncode=0, stdout=b"")
+            self.assertTrue(wd._kill_console(1234))
+
+    def test_taskkill_error_is_swallowed(self):
+        with mock.patch.object(wd, "_is_console_pid", return_value=True), \
+             mock.patch.object(wd.subprocess, "run", side_effect=OSError("x")):
+            self.assertFalse(wd._kill_console(1234))
+
+
+class ConsoleProbeTest(TestCase):
+    """`_probe_console`：HTTP 200 + ok 才算活着（TCP 通不算）。"""
+
+    def _patch(self, payload=None, error=None):
+        def _get(url, timeout=None):
+            if error:
+                raise error
+            return mock.Mock(json=lambda: payload,
+                             raise_for_status=lambda: None)
+        sess = mock.Mock(get=_get)
+        p = mock.patch.object(wd, "_local_session", lambda: sess)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_alive_on_ok(self):
+        self._patch(payload={"ok": True, "service": "control-panel"})
+        alive, detail = wd._probe_console()
+        self.assertTrue(alive)
+        self.assertIn("control-panel", detail)
+
+    def test_dead_when_ok_false(self):
+        self._patch(payload={"ok": False})
+        self.assertFalse(wd._probe_console()[0])
+
+    def test_dead_on_connection_error(self):
+        self._patch(error=OSError("refused"))
+        self.assertFalse(wd._probe_console()[0])
+
+
 class _FakeClock:
     """每次调用往后跳 RECOVER_INTERVAL，让 _await_outcome 的循环能跑完。"""
-
     def __init__(self):
         self.t = 0.0
 

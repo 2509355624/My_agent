@@ -42,6 +42,20 @@ WATCHDOG_SILENCE_MAX_GAP = float(os.getenv("WATCHDOG_SILENCE_MAX_GAP", "14400"))
 # 想恢复老行为把 .env 里设 WATCHDOG_SILENCE_RESTART=1（改完要重启看门狗）。
 WATCHDOG_SILENCE_RESTART = os.getenv("WATCHDOG_SILENCE_RESTART", "0") not in ("0", "false", "False", "")
 
+# ── 服务控制台（5177）守护（2026-12-07）──────────────────
+# 12-06 / 12-07 连着两天出现「服务控制台自己没了」，它托管的 QQ 机器人、
+# 网页、隧道跟着一起死（用户实测）。控制台是整棵服务树的总闸，但之前
+# **没有任何守护**：看门狗只探 SnowLuma(:3000) 和 ComfyUI(:8188)，
+# 控制台死了它照样在探那两个，什么都不知道。
+#
+# 所以加一条平行分支：探 http://127.0.0.1:5177/health，连续失败就拉起一个
+# 新控制台（它起来后会先「认领」还活着的服务，只把真死了的拉起来）。
+WATCHDOG_CONSOLE_PORT = int(os.getenv("CONTROL_PORT") or os.getenv("WATCHDOG_CONSOLE_PORT") or "5177")
+
+# ⚠️ 默认 1 = 守护控制台。它不像 ComfyUI 那样「按需不开」：控制台就是服务
+# 入口本身，没了等于整个站失联，所以不需要 comfy_seen 那种闩。
+WATCHDOG_CONSOLE_ENABLED = os.getenv("WATCHDOG_CONSOLE_ENABLED", "1") not in ("0", "false", "False", "")
+
 # ── ComfyUI 看门狗分支总闸（2026-09-30）──────────────────
 # ⚠️ 默认 0 = 整个 ComfyUI 分支不动作（只探活不重启）。
 # 09-30 凌晨它过度重启：05:20/05:51/06:26 各触发一轮（含 1800 秒退避），
