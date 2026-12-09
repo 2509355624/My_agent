@@ -169,7 +169,7 @@ class ComicScriptApiTest(unittest.TestCase):
                                return_value=GOOD_SCRIPT) as m:
             d = self._post(panels=1)
             self._wait(d["job"])
-        self.assertEqual(m.call_args.kwargs.get("pov_mode"), "pov_v2")
+        self.assertEqual(m.call_args.kwargs.get("pov_mode"), "pov_v3")
 
     def test_pov_v1_can_still_be_chosen(self):
         """原版 POV 只是不再是默认，显式选它必须原样传下去。"""
@@ -260,8 +260,8 @@ class ComicScriptApiTest(unittest.TestCase):
                   encoding="utf-8") as fh:
             self.assertEqual(_json.load(fh)["pov_mode"], "third")
 
-    def test_pov_v2_is_a_valid_mode(self):
-        """V2 是独立第五档：要原样传给编剧 / 补正，并落盘（不能被退回 pov）。"""
+    def test_pov_v3_is_a_valid_mode(self):
+        """V3 是合并后的默认档：要原样传给编剧 / 补正，并落盘（不能被退回 pov）。"""
         fake = {"text": GOOD_SCRIPT, "issues": [], "diff": [], "adopted": False,
                 "status": "nochange", "warnings": [], "audit": [],
                 "skipped": False, "model": ""}
@@ -269,22 +269,35 @@ class ComicScriptApiTest(unittest.TestCase):
                                return_value=GOOD_SCRIPT) as w, \
                 mock.patch.object(comic_agent, "fix_script",
                                   return_value=fake) as f:
-            d = self._post(panels=1, pov_mode="pov_v2")
+            d = self._post(panels=1, pov_mode="pov_v3")
             self._wait(d["job"])
-        self.assertEqual(w.call_args.kwargs.get("pov_mode"), "pov_v2")
-        self.assertEqual(f.call_args.kwargs.get("pov_mode"), "pov_v2")
+        self.assertEqual(w.call_args.kwargs.get("pov_mode"), "pov_v3")
+        self.assertEqual(f.call_args.kwargs.get("pov_mode"), "pov_v3")
         import json as _json
         with open(os.path.join(self.tmp, "C20261011-01", "mode.json"),
                   encoding="utf-8") as fh:
-            self.assertEqual(_json.load(fh)["pov_mode"], "pov_v2")
+            self.assertEqual(_json.load(fh)["pov_mode"], "pov_v3")
 
-    def test_unknown_pov_mode_falls_back_to_v2(self):
-        """认不出来的值一律退回默认档（2026-12-05 起默认是 pov_v2）。"""
+    def test_unknown_pov_mode_falls_back_to_v3(self):
+        """认不出来的值一律退回默认档（2026-12-08 起默认是 pov_v3）。"""
         with mock.patch.object(comic_agent, "write_script",
                                return_value=GOOD_SCRIPT) as m:
             d = self._post(panels=1, pov_mode="乱写")
             self._wait(d["job"])
-        self.assertEqual(m.call_args.kwargs.get("pov_mode"), "pov_v2")
+        self.assertEqual(m.call_args.kwargs.get("pov_mode"), "pov_v3")
+
+    def test_legacy_pov_ids_are_aliased_to_v3(self):
+        """合并前的旧 id（pov_v2 / pov_switch）要映射成 v3，不能退回默认或原版。
+
+        历史 mode.json 里还留着这两个值；不映射的话「重新补正」「修订助手」会
+        拿错规则段去改旧稿（这是 2026-12-08 合并时最容易漏的一处）。
+        """
+        for old in ("pov_v2", "pov_switch"):
+            with mock.patch.object(comic_agent, "write_script",
+                                   return_value=GOOD_SCRIPT) as m:
+                d = self._post(panels=1, pov_mode=old)
+                self._wait(d["job"])
+            self.assertEqual(m.call_args.kwargs.get("pov_mode"), "pov_v3")
 
     def _fake_fix(self):
         return {"text": GOOD_SCRIPT, "issues": [], "diff": [], "adopted": False,

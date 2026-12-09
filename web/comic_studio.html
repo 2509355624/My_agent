@@ -257,12 +257,11 @@
       </label>
       <span class="spacer" style="flex:1"></span>
       <label id="povModeWrap" style="font-size:12px;white-space:nowrap;color:var(--text-dim)"
-             title="POV 第一人称：镜头＝观众的眼睛，画面里只有女主。POV 第一人称 V2：同样只有女主一个人，但镜头外那些人（许愿者 / 路人 / 围观者）只走旁白、不进画面，一格一拍她的反应——适合一个人守着柜台面对一堆来客的题材。POV 逐格换人：同样是第一人称、画面里同样只有一个人，但可以有一份多女主名册，这一格看妹妹、下一格看闺蜜，靠翻页换人、旁白转场——两位永远不同框。POV 多角色：同样第一人称，但允许两位女主同框（左右站位锁死，男性仍只出手）。自由视角：机位由编剧按剧情自己挑，可以双人同框。第三人称：镜头站在旁边看两个人，双人同框是常态、禁止一切 POV 标签——想稳定画出「男生女生都在画面里」选这个">
+             title="三档可选：POV 第一人称 V3（默认）＝镜头就是观众的眼睛，画面里每格只有一位女主，但可以写多女主名册——这一格看妹妹、下一格看闺蜜，靠翻页换人、旁白转场，画外第三方只活在旁白里。POV 多角色＝同样第一人称，但允许两位女主同框（左右站位锁死，男性仍只出手）——实测仅限两位，三人会糊。自由视角：机位由编剧按剧情自己挑，可以双人同框。第三人称：镜头站在旁边看两个人，双人同框是常态、禁止一切 POV 标签。POV 第一人称原版已置灰不可选，只作留档对照（排查 V3 改坏什么时用）">
         <select id="povMode" style="width:auto" onchange="rememberPovMode()">
-          <option value="pov_v2">POV 第一人称 V2（画外第三方走旁白）</option>
-          <option value="pov_switch">POV 逐格换人（多女主翻页切换）</option>
-          <option value="pov">POV 第一人称（原版）</option>
-          <option value="pov_multi">POV 多角色（两位女主同框）</option>
+          <option value="pov_v3">POV 第一人称 V3（默认 · 多女主翻页换人）</option>
+          <option value="pov" disabled>POV 第一人称（原版 · 留档对照，不可选）</option>
+          <option value="pov_multi">POV 多角色（两位女主同框 · 仅限两位）</option>
           <option value="free">自由视角（自选机位）</option>
           <option value="third">第三人称（双人同框）</option>
         </select>
@@ -312,6 +311,23 @@
         <input id="chatInput" style="flex:1" placeholder="例如：女主的头发改成长直发；02 格背景改成暖色系……" onkeydown="if(event.key==='Enter')chatSend()">
         <button class="btn primary" id="btnChat" onclick="chatSend()">发送</button>
         <button class="btn" id="btnChatUndo" onclick="chatUndo()" title="回退到最近一次对话改稿之前" style="display:none">↩️ 撤销对话改动</button>
+      </div>
+    </div>
+    <div id="shotBox" style="display:none;margin-top:10px;border:1px solid var(--border);border-radius:8px;padding:10px">
+      <div style="font-size:13px;margin-bottom:6px">🖼 贴实图给补正
+        <span style="color:var(--text-dim);font-size:12px">——补正 AI 只吃文字，看不到自己改出来的画面，就会瞎猜、把盘删成空的。截好图点下面这块按 <b>Ctrl+V</b> 直接贴，它先识图再改剧本（最多 6 张）</span>
+      </div>
+      <div id="shotPaste" tabindex="0"
+           style="border:1px dashed var(--border);border-radius:8px;padding:16px;text-align:center;font-size:12px;color:var(--text-dim);cursor:pointer;outline:none">
+        点这里 → Ctrl+V 粘贴截图（也可以拖进来 / 点这里选文件）
+      </div>
+      <input type="file" id="shotFile" accept="image/*" multiple style="display:none">
+      <div id="shotList" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px"></div>
+      <div class="row" style="margin-top:8px">
+        <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--text-dim);cursor:pointer">
+          <input type="checkbox" id="shotUseRaw" checked> 自动带上任务里已出的底图
+        </label>
+        <input id="shotNote" style="flex:1" placeholder="再补一句人话：例如「03 格腿全画出来了，桌子只剩一条边」">
       </div>
     </div>
     <div class="row" id="scriptOps" style="display:none;margin-top:10px">
@@ -639,14 +655,14 @@ function restoreSafeMode() {
 // 「视角模式」（2026-10-22）：pov = 全篇第一人称硬规则；free = 不加 POV 限制，
 // 机位由编剧按规范自己挑，可以双人同框。
 // 记住上次选择：连着画同一部就是同一个模式，别每集重选。
-// ⚠️ 2026-12-05 用户拍板：默认档换成 V2（pov_v2），原版 POV 仍可自己选回来。
-// 存储键一起换成 `comic_pov_mode_v2`——旧键里存着的 'pov' 是「当年没得选」的
-// 结果，继续沿用的话所有人会静默停在 V1，看起来就像这次没生效。换键 = 一次性
-// 回到新默认，之后谁手动选了 V1 就照旧记住。
-const LS_POV_MODE = 'comic_pov_mode_v2';
+// ⚠️ 2026-12-08 用户拍板：默认档换成 V3（pov_v3）。原「V2」与「逐格换人」合并成
+// V3；原版 POV 保留下拉但置灰不可选，只留档对照（排查 V3 改坏什么时拿它回归）。
+// 存储键换到 v3：旧键里的 'pov' / 'pov_v2' 都是"当年没得选"的残留，沿用会让所有人
+// 静默停在旧档，看起来像这次没生效。换键 = 一次性回到新默认。
+const LS_POV_MODE = 'comic_pov_mode_v3';
 
-const POV_MODES = ['pov', 'pov_v2', 'pov_switch', 'pov_multi', 'free', 'third'];
-const DEFAULT_POV_MODE = 'pov_v2';
+const POV_MODES = ['pov', 'pov_v3', 'pov_multi', 'free', 'third'];
+const DEFAULT_POV_MODE = 'pov_v3';
 const LS_SILVER_MODE = 'comic_silver_mode';
 
 function povMode() {
@@ -656,8 +672,11 @@ function povMode() {
 
 function setPovMode(v) {
   // 只在合法值上动，避免把下拉搞成空值（后端认不出会退回默认档，但界面对不上）
-  document.getElementById('povMode').value =
-    POV_MODES.indexOf(v) >= 0 ? v : DEFAULT_POV_MODE;
+  const sel = document.getElementById('povMode');
+  sel.value = POV_MODES.indexOf(v) >= 0 ? v : DEFAULT_POV_MODE;
+  // 原版那一项是 disabled（只留档对照）：往它上面设值会失败，select.value 变空。
+  // 兜底回默认档，别让下拉显示成空白。
+  if (!sel.value) sel.value = DEFAULT_POV_MODE;
 }
 
 function rememberPovMode() {
@@ -665,10 +684,9 @@ function rememberPovMode() {
   // 模式变了要给一句人话提示——这不是个无感的开关，POV 与自由视角出来的剧本
   // 结构完全不同，用户得知道自己在切什么。
   const HINT = {
-    pov: 'POV 第一人称：镜头＝观众的眼睛，画面里只有女主',
-    pov_v2: 'POV 第一人称 V2：还是只有女主一个人，但许愿者 / 路人只走旁白、不进画面，一格一拍她的反应',
-    pov_switch: 'POV 逐格换人：仍是第一人称、每格仍是一个人，但可以写多位女主——这一格看妹妹、下一格看闺蜜，靠翻页换人、旁白转场',
-    pov_multi: 'POV 多角色：还是第一人称，但画面里可以有两位女主，左右站位锁死',
+    pov: 'POV 第一人称原版（留档对照，界面已不可选）：镜头＝观众的眼睛，画面里只有女主',
+    pov_v3: 'POV 第一人称 V3：镜头＝观众的眼睛，每格只有一位女主；可写多女主名册，这一格看妹妹、下一格看闺蜜，靠翻页换人、旁白转场',
+    pov_multi: 'POV 多角色：还是第一人称，但画面里可以有两位女主，左右站位锁死（仅限两位）',
     free: '自由视角：编剧自己挑机位，可以画双人同框',
     third: '第三人称：镜头站在旁边看，双人同框是常态、不写 POV 标签'
   };
@@ -944,6 +962,7 @@ async function pollScript() {
   renderFix(d.fix);                       // 补正报告（编剧之后那一步）
   document.getElementById('scriptOps').style.display = 'flex';
   document.getElementById('chatBox').style.display = 'block';
+  document.getElementById('shotBox').style.display = 'block';
   loadChatHistory();
   loadRenderOpts();                       // 渲染参数卡（这个任务的 render.json）
   applyMode();                            // 编剧期间可能被切到生图模式，这里再收一次
@@ -1099,6 +1118,22 @@ function renderFix(fix) {
   if (fix.warnings && fix.warnings.length)
     h += '<div style="color:var(--text-dim);font-size:12px;margin-top:4px">'
        + fix.warnings.map(esc).join('；') + '</div>';
+  // 补正 AI 看到的那几张实图的识图结果（2026-12-08）。默认收起，但一定要能点开：
+  // 用户抱怨「听不懂它在干嘛」，那就让它把「它看到的」摊在台面上——它要是看错了，
+  // 从这一段一眼就能看出来，不用猜为什么它瞎改。
+  if (fix.shots && fix.shots.length) {
+    h += '<details style="margin-top:6px"><summary style="font-size:12px;'
+       + 'color:var(--text-dim);cursor:pointer">🖼 补正 AI 看到的实图（'
+       + fix.shots.length + ' 张）——它改错的话，先看这段是不是看歪了</summary>';
+    for (const s of fix.shots) {
+      h += '<div style="margin-top:6px;font-size:12px"><b>'
+         + (s.no ? '格 ' + esc(s.no) : esc(s.src || '实图')) + '</b>'
+         + (s.src && s.no ? ' <span style="color:var(--text-dim)">· ' + esc(s.src) + '</span>' : '')
+         + '<div style="white-space:pre-wrap;color:var(--text-dim);font-size:11px;'
+         + 'font-family:var(--mono,monospace);margin-top:2px">' + esc(s.desc || '') + '</div></div>';
+    }
+    h += '</details>';
+  }
   for (const d of (fix.diff || [])) {
     h += '<div style="margin-top:8px;font-size:12px">'
        + '<b>格 ' + esc(d.no) + '</b> · ' + (d.changed || []).map(esc).join('、') + '</div>';
@@ -1113,6 +1148,105 @@ function renderFix(fix) {
   box.innerHTML = h + '</div>';
 }
 
+// ── 贴实图给补正（2026-12-08）─────────────────────────────────
+// 用户原话：「补正 AI 看不到那个图，它就不知道自己有多傻，一直反问」
+//          「我一般都是 Ctrl+A、Ctrl+C 截图」。所以这里直接接剪贴板：
+// 截完图点一下框 Ctrl+V 就进来了，提交时先传 /fix_ref 换个相对路径，再随 /fix
+// 一起发过去——后端先识图、再把「图上真实的样子」写进补正提示词。
+// 不自动贴到 script textarea：那是改文字的地方，抢粘贴会很烦。
+let SHOTS = [];                       // [{blob, url, name}]
+
+function shotRender() {
+  const box = document.getElementById('shotList');
+  if (!box) return;
+  box.innerHTML = SHOTS.map((s, i) =>
+    '<div style="position:relative">'
+    + '<img src="' + s.url + '" title="' + esc(s.name || '') + '"'
+    + ' style="width:104px;height:104px;object-fit:cover;border-radius:6px;'
+    + 'border:1px solid var(--border);display:block">'
+    + '<span onclick="shotDrop(' + i + ')" title="删掉这张"'
+    + ' style="position:absolute;top:-7px;right:-7px;width:18px;height:18px;'
+    + 'border-radius:50%;background:var(--error);color:#fff;font-size:12px;'
+    + 'line-height:18px;text-align:center;cursor:pointer;user-select:none">×</span>'
+    + '</div>').join('');
+}
+
+function shotAdd(list) {
+  let added = 0;
+  for (const f of (list || [])) {
+    if (!f || !/^image\//.test(f.type || '')) continue;
+    if (SHOTS.length >= 6) { toast('最多贴 6 张实图，多了反而容易看花', true); break; }
+    SHOTS.push({blob: f, url: URL.createObjectURL(f), name: f.name || '粘贴的截图'});
+    added++;
+  }
+  if (added) shotRender();
+}
+
+function shotDrop(i) {
+  const s = SHOTS[i];
+  if (s && s.url) { try { URL.revokeObjectURL(s.url); } catch (e) {} }
+  SHOTS.splice(i, 1);
+  shotRender();
+}
+
+function shotClear() { while (SHOTS.length) shotDrop(SHOTS.length - 1); }
+
+// 粘贴：停在截图框 / 备注框 / 页面空白处都收；停在剧本正文和聊天输入框里不管
+// （那两处粘的是文字）。
+function shotPaste(e) {
+  const box = document.getElementById('shotBox');
+  if (!box || box.style.display === 'none') return;
+  const ae = document.activeElement;
+  if (ae && (ae.id === 'script' || ae.id === 'chatInput')) return;
+  const dt = e.clipboardData || window.clipboardData;
+  if (!dt) return;
+  const files = [];
+  for (const it of (dt.items || [])) {
+    if (it.kind === 'file' && /^image\//.test(it.type || '')) {
+      const f = it.getAsFile();
+      if (f) files.push(f);
+    }
+  }
+  if (!files.length) return;           // 纯文字粘贴，交给浏览器默认行为
+  e.preventDefault();
+  shotAdd(files);
+}
+
+// 上传实图 → 相对路径。整屏截图 2~4MB，塞进 /fix 的 JSON 会把请求撑爆，
+// 所以单独走 multipart（后端顺便转成 PNG、顺便校验是不是图）。
+async function shotUpload() {
+  if (!SHOTS.length) return [];
+  const fd = new FormData();
+  fd.append('task', TASK);
+  SHOTS.forEach((s, i) => fd.append('file', s.blob, s.name || ('shot' + i + '.png')));
+  const r = await fetch('/api/comic/fix_ref', {method: 'POST', body: fd});
+  let d = {};
+  try { d = await r.json(); } catch (e) {}
+  if (!r.ok || !d.ok)
+    throw new Error(d.error || ('上传实图失败（HTTP ' + r.status + '）'));
+  return d.refs || [];
+}
+
+function shotInit() {
+  const p = document.getElementById('shotPaste');
+  if (!p || p.dataset.ready) return;
+  p.dataset.ready = '1';
+  p.addEventListener('click', () => document.getElementById('shotFile').click());
+  p.addEventListener('paste', shotPaste);
+  document.getElementById('shotFile').addEventListener('change', function () {
+    shotAdd(Array.from(this.files || []));
+    this.value = '';                   // 同一张图连着选两次也要有反应
+  });
+  p.addEventListener('dragover', e => { e.preventDefault(); p.style.borderColor = 'var(--accent)'; });
+  p.addEventListener('dragleave', () => { p.style.borderColor = 'var(--border)'; });
+  p.addEventListener('drop', e => {
+    e.preventDefault(); p.style.borderColor = 'var(--border)';
+    shotAdd(Array.from((e.dataTransfer && e.dataTransfer.files) || []));
+  });
+  document.addEventListener('paste', shotPaste);
+}
+shotInit();
+
 async function refix() {
   if (!TASK) return;
   const btn = document.getElementById('btnRefix');
@@ -1120,15 +1254,27 @@ async function refix() {
   btn.disabled = true; btn.textContent = '补正中…';
   box.style.display = 'block';
   box.dataset.sig = ''; box.dataset.at = '';
+  const note = (document.getElementById('shotNote').value || '').trim();
+  const useRaw = !!document.getElementById('shotUseRaw').checked;
   box.innerHTML = '<div style="color:var(--text-dim);font-size:12px">'
-                + '🩹 正在以编剧原稿为底重跑补正（几秒到一分多钟，取决于模型）…</div>';
+                + (SHOTS.length ? '🖼 先上传并识图（每张几秒，最多 6 张）…' : '🩹 正在以编剧原稿为底重跑补正…')
+                + '</div>';
+  let refs = [];
   try {
+    // 先传图再补正：后端要拿图的相对路径去读盘识图。传图失败就别假装补了。
+    refs = await shotUpload();
+    if (refs.length || useRaw || note) {
+      box.innerHTML = '<div style="color:var(--text-dim);font-size:12px">'
+        + '🩹 正在识图 + 补正（每张实图几秒到几十秒，补正本身 9~80 秒）…</div>';
+    }
     await api('/api/comic/fix', {task: TASK,
       provider: document.getElementById('prov').value,
-      model: document.getElementById('model').value});
+      model: document.getElementById('model').value,
+      refs: refs, feedback: note, use_raw: useRaw});
     // 补正是后台线程（实测 9~80 秒），轮询到 fix.json 换了一份为止。
     // 拿 `at` 当指纹：它就是这次重跑的结果，跟旧的那份区分得开。
-    for (let i = 0; i < 120; i++) {
+    // 上限 8 分钟：带实图时前面还压着一串识图（每张最长 90 秒），4 分钟会提前放弃。
+    for (let i = 0; i < 240; i++) {
       await new Promise(r => setTimeout(r, 2000));
       let s;
       try { s = await api('/api/comic/status?task=' + TASK); } catch (e) { break; }
@@ -1141,6 +1287,8 @@ async function refix() {
           if (t.script) document.getElementById('script').value = t.script;
         } catch (e) { console.warn(e); }
         renderSilverParts(null);   // 补正改写了正文，分栏作废
+        shotClear();               // 图已经消化进去了，别让下一轮又重识一遍
+        document.getElementById('shotNote').value = '';
         const bad = !!FIX_FAIL[s.fix.status];
         toast(bad ? ('补正失败：' + FIX_FAIL[s.fix.status] + '，请点「重新补正」重跑')
                   : (s.fix.adopted ? '补正已采纳'
@@ -1153,7 +1301,10 @@ async function refix() {
     }
   } catch (e) {
     toast(e.message, true);
-    box.style.display = 'none';
+    // 留在原地显示原因：上传失败 / 后端拒了，都得让用户看见（否则又是「它没反应」）
+    box.style.display = 'block';
+    box.innerHTML = '<div style="color:var(--error);font-size:12px">🩹 '
+                  + esc(e.message) + '</div>';
   } finally {
     btn.disabled = false; btn.textContent = '🩹 重新补正';
   }
@@ -2476,6 +2627,7 @@ async function loadTaskUI(name, prefix) {
   ta.style.display = 'none'; ta.value = '';
   document.getElementById('scriptOps').style.display = 'none';
   document.getElementById('chatBox').style.display = 'none';
+  document.getElementById('shotBox').style.display = 'none';
   document.getElementById('fixPanel').style.display = 'none';
   try {
     const s = await api('/api/comic/script_text?task=' + encodeURIComponent(name));
@@ -2488,6 +2640,7 @@ async function loadTaskUI(name, prefix) {
       ta.style.display = 'block'; ta.value = s.script;
       document.getElementById('scriptOps').style.display = 'flex';
       document.getElementById('chatBox').style.display = 'block';
+      document.getElementById('shotBox').style.display = 'block';
       loadChatHistory();
       renderFix(d.fix);
       // 自由视角任务重开时，固定/动态分栏从 fix.json 的 silver 段还原
@@ -2605,6 +2758,8 @@ function applyMode() {
     (showScript && !partsShown) ? 'block' : 'none';
   document.getElementById('scriptOps').style.display = showScript ? 'flex' : 'none';
   document.getElementById('chatBox').style.display = showScript ? 'block' : 'none';
+  // 贴实图跟着剧本一起露（2026-12-08）：补正是改剧本的一步，没有剧本就没得补。
+  document.getElementById('shotBox').style.display = showScript ? 'block' : 'none';
   const silver = !p && ['free', 'third'].indexOf(povMode()) >= 0;
   document.getElementById('fixPanel').style.display =
     (!p && !silver && document.getElementById('fixPanel').innerHTML.trim()) ? 'block' : 'none';

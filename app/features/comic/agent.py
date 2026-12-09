@@ -571,6 +571,84 @@ def pov_conflicts(text, allow_multi=False):
     return out
 
 
+# ── 餐桌戏构图判据（2026-12-08 用户实拍纠错后新增）──────────────────────────
+#
+# 明明写的是「面对面吃饭」，连出五格：斜侧坐、整条大腿露在外面、桌子缩成画面
+# 左边一角。这段代码负责在交稿时把构图当**硬事实**再核一遍——**只认词，不认意图**。
+#
+# ⚠️ 2026-12-08 二次修正（用户拿「生姜牛肉」那支实拍成片对照后推翻旧判据）：
+#
+# 旧判据要求 `eye level` + `upper body`，并把 `closed legs` / `knees together`
+# 当**安全词**（下面那行 `probe.replace(...)` 甚至主动把它们抹掉再检查）。结果
+# 照这套写的「减肥计划」五格全露腿——而用户认可的「生姜牛肉」一个腿部词都没写，
+# 腿一根没露。对照两版得到的结论，和旧判据正好相反：
+#
+#   露腿的真正诱因是**提示词里出现了腿部词**。`legs` / `knees` / `thighs` /
+#   `closed legs` / `knees together` 里都带着「腿」这个概念，模型看到就会判定
+#   「这张图该有腿」，然后拉远镜头去把它画出来——桌子跟着缩小、凳子被凭空补上。
+#   写这些词是想管住腿，实际是在召唤腿。
+#
+# 第二件事：`upper body` 单独压不住，要配 `waist up` 一起写；遮挡也不能说
+# 「桌沿在画面底部」（那等于告诉模型底部以下还有空间，它就拿腿去填），得说桌子
+# **占掉下半幅**（`fill the entire bottom half of the frame`）——占位而不是定位。
+#
+# 所以现在的要求是：**必须 `upper body` + `waist up`；禁一切腿部词。**
+# `eye level` 不再必填（生姜牛肉没写，照样合格），但写了也不拦。
+_TABLE_SCENE_MARKERS = ("dining table", "dining room", "cafeteria table",
+                        "table edge", "across the table")
+_TABLE_REQUIRED_TAGS = ("upper body", "waist up")
+# 出现这些就是「镜头会被拉远去展示腿」→ 必露腿。
+# 这里**故意包含 `closed legs` / `knees together`**：它们是坐姿词，但同样带着
+# 「腿」这个概念，实测写了反而更容易露腿（见上面那段对照）。
+_TABLE_BAD_TAGS = frozenset((
+    "full body", "cowboy shot", "bare legs", "legs", "thighs", "feet",
+    "closed legs", "knees", "sitting upright",
+    "sitting sideways", "sideways", "side view", "three quarter view",
+    "spread legs", "legs apart", "long pants", "jeans",
+    "from above", "high angle", "top down", "kneeling", "cross-legged",
+))
+
+
+def table_scene_composition(text):
+    """餐桌戏构图不合格的格 → [(格号, 说明), ...]。
+
+    说明是给人读的一句话（「禁词 `full body`」/「缺 `eye level`」），
+    调用方直接拼进问题清单。检测不到餐桌戏的格一律放行。
+    """
+    _, panels = comic.parse_script_text(text)
+    out = []
+    for p in panels:
+        scene = (p["scene"] or "").lower()
+        if not any(m in scene for m in _TABLE_SCENE_MARKERS):
+            continue
+        # 禁词按**子串**查：`light grey long pants`、`white loose full body …` 这类
+        # 带颜色/修饰的写法，精确集合匹配会漏（2026-12-08 实测漏掉 long pants）。
+        # 查中后从探针里删掉，避免 `bare legs` 与裸 `legs` 重复报。
+        #
+        # ⚠️ 原来这里还有 `.replace("closed legs", "").replace("knees together", "")`
+        # ——把两个坐姿词当安全词抹掉再查。2026-12-08 对照「生姜牛肉」成片后删掉：
+        # 它们不是安全词，是露腿的诱因（见上方常量区的说明）。现在它们进了
+        # `_TABLE_BAD_TAGS`，探针不再放行。
+        probe = scene
+        bad = []
+        for kw in sorted(_TABLE_BAD_TAGS, key=len, reverse=True):
+            if kw in probe:
+                bad.append(kw)
+                probe = probe.replace(kw, " ")
+        # 只硬卡「会不会露腿」的两件事：取景必须双重锁死（`upper body` + `waist up`）。
+        # `eye level` 不再列入必检——用户认可的「生姜牛肉」没写它，照样合格；
+        # 它防的是俯拍，而俯拍在 `waist up` 到位时本来就拍不到腿。
+        miss = [t for t in _TABLE_REQUIRED_TAGS if t not in scene]
+        if bad or miss:
+            parts = []
+            if bad:
+                parts.append("禁词 " + " / ".join("`%s`" % b for b in bad))
+            if miss:
+                parts.append("缺 " + " / ".join("`%s`" % m for m in miss))
+            out.append((p["no"], "；".join(parts)))
+    return out
+
+
 def pov_missing(text):
     """没写任何视角标签的格 → [(格号, "pov"), ...]。
 
@@ -608,9 +686,9 @@ def pov_mixed(text):
     return [(no, tag) for no in minority]
 
 
-# ─── POV V2 专用判据（2026-12-05）─────────────────────────
+# ─── POV V2 判据（2026-12-05 引入，2026-12-08 并入 V3）───────────
 #
-# 只服务 `pov_v2` 一档，原 `pov` 档的判据一条都不动。
+# 只服务 V3 一档（原 `pov_v2` 已并进 `pov_v3`），原 `pov` 档的判据一条都不动。
 # 起因：《猫神大人的愿望事务所》14 格实跑——许愿者 A/B/C 只活在旁白里，画面
 # 14/14 全是猫神一个人。用户认可这个写法（第三方走旁白转述），所以要把「第三
 # 方只走旁白」从口头约定变成代码查得到的事实。
@@ -779,7 +857,7 @@ def _appearance_colors(tags):
         low = tag.lower()
         if "hair" not in low and not any(m in low for m in _HAIR_MARKERS):
             continue
-        colors.update(w for w in re.split(r"[^a-z]+", low) if w in _COLOR_WORDS)
+        colors.update(w for w in re.split(r"[^a-z]+", low) if w in _HAIR_COLOR_WORDS)
     return colors
 
 
@@ -808,7 +886,7 @@ def merged_people(text):
     return out
 
 
-# ─── 第六档（pov_switch）专属判据（2026-12-06）───────────
+# ─── V3 专属判据（2026-12-06 随逐格换人引入，2026-12-08 并入 pov_v3）───
 #
 # 逐格换人这一档，画面里永远只有一个人，**所以「两个人」这件事不体现在人数
 # 标签上**——模型很可能老老实实写 `1girl, solo`，却把两位女主的头发 / 瞳色
@@ -1033,9 +1111,16 @@ _HAIR_MARKERS = (
     "hime_cut", "hime cut", "bob_cut", "bob cut", "ahoge", "drill",
 )
 
-# 色词表。**故意不含 `dark`／`light` 这类不是颜色的修饰**——`dark eyes` 会被
-# 误判成「写了颜色」。
-_COLOR_WORDS = frozenset((
+# 色词表（**发色专用**）。**故意不含 `dark`／`light` 这类不是颜色的修饰**——
+# `dark eyes` 会被误判成「写了颜色」。
+#
+# ⚠️ 2026-12-08 改名：这份原来也叫 `_COLOR_WORDS`，和上面第 401 行给**衣物**用的
+# 那份撞名。模块级同名变量后写的覆盖先写的 —— 于是 `bare_wearables()` 拿到的是
+# 这张窄表，`cream loose hoodie` / `beige …` / `ivory …` 这些明明写了颜色的，
+# 全被误报成「没写颜色」，白打回一稿。
+# 两张表用途不同（衣物要宽：cream/beige/khaki 都要算；发色要窄：dark/light 不能算），
+# 只能各起各的名字，不能共用一个变量。
+_HAIR_COLOR_WORDS = frozenset((
     "black", "brown", "blonde", "blond", "silver", "silver-white", "white", "pink",
     "red", "crimson", "blue", "purple", "violet", "green", "grey", "gray",
     "orange", "gold", "golden", "ash", "auburn", "crimson", "navy", "turquoise",
@@ -1051,7 +1136,7 @@ _NAME_RE = re.compile(r"\b([A-Z][a-z]{1,})(?:[ _]([A-Z][a-z]{1,}))+\b")
 def _has_color_word(tag):
     """这个标签里有没有色词（按词判，不看子串——`silver` 不能被 `silverware` 骗过）。"""
     for w in re.split(r"[^A-Za-z\-]+", tag):
-        if w.lower() in _COLOR_WORDS:
+        if w.lower() in _HAIR_COLOR_WORDS:
             return True
     return False
 
@@ -1143,7 +1228,7 @@ def audit_line(text, pov_mode="pov"):
     keys = [_db_key(_norm_tag(x)) for x in parts]
 
     out = []
-    if pov_mode in ("pov", "pov_multi", "pov_v2"):
+    if pov_mode in ("pov", "pov_multi", "pov_v3"):
         # ① solo 和第二方身体部位冲突
         if "solo" in keys:
             for k, orig in zip(keys, parts):
@@ -1228,12 +1313,12 @@ def collect_issues(text, brief="", original="", pov_mode="pov"):
     kind 取值：missing_hair_color / bare_wearable / duplicate_wearable /
     solo_conflict / banned_tag / pov_conflict / pov_missing / pov_mixed /
     pov_direction / merged_people / female_pov / composition_conflict /
-    invented_name / pov_in_third（只在 pov_mode="third" 下产生）。
+    table_scene / invented_name / pov_in_third（只在 pov_mode="third" 下产生）。
     """
     issues = []
     # 非 POV 模式（free / third）：下面 7 条 POV 判据整组停用（2026-10-22 用户拍板）。
     # 它们都以「全篇第一人称」为前提，模式换了前提就没了。其余判据照旧。
-    no_pov = pov_mode not in ("pov", "pov_multi", "pov_v2", "pov_switch")
+    no_pov = pov_mode not in ("pov", "pov_multi", "pov_v3")
 
     def _add(kind, pairs, detail, by_tag=True):
         for no, tag in pairs:
@@ -1243,6 +1328,16 @@ def collect_issues(text, brief="", original="", pov_mode="pov"):
     _add("missing_hair_color", bare_hair_color(text),
          "「%s」这一格画了头发却没写发色，规范要求发色必须写死"
          "（例：`black hair`、`silver-white long hair`）")
+    for no, msg in (() if pov_mode != "pov_v3" else table_scene_composition(text)):
+        issues.append({"no": no, "kind": "table_scene", "tag": msg,
+                       "detail": "餐桌戏构图不合格（%s）：面对面的餐桌戏只能是"
+                                 "「只到腰 + 桌子占掉下半幅」。补 `upper body` 和 "
+                                 "`waist up`（两个都要写），桌子写成 `<材质> table "
+                                 "filling the entire bottom half of the frame`；"
+                                 "**所有腿部词一律删光**（`legs` / `knees` / "
+                                 "`thighs` / `closed legs` / `knees together` / "
+                                 "`sitting upright`）——写了腿的模型就会去画腿，"
+                                 "这是露腿的直接原因，不是解决办法" % msg})
     if pov_mode == "third":
         # 这一档的跑偏（还留着 pov / pov hands / 1other）交给补正 AI 改：
         # **不判不合格、不回炉**——回炉会白烧一稿，而补正本来就要跑一遍。
@@ -1315,22 +1410,9 @@ def collect_issues(text, brief="", original="", pov_mode="pov"):
         issues.append({"no": no, "kind": "invented_name", "tag": name,
                        "detail": "画面里出现了「%s」，但原始需求和编剧原稿里都"
                                  "没有这个名字——**删掉它**" % name})
-    if pov_mode == "pov_v2":
-        # V2 专属两条：第三方被写成气泡、第三方被人数标签偷渡进画面。
-        for no, name in offstage_bubbles(text):
-            issues.append({"no": no, "kind": "offstage_bubble", "tag": name,
-                           "detail": "「%s」是画外第三方，不许写气泡——这句改成 "
-                                     "`标签:` 旁白转述（名字当前缀不在说话人词表"
-                                     "里，会被原样印到图上）" % name})
-        for no, tag in other_without_hands(text):
-            issues.append({"no": no, "kind": "stray_other", "tag": tag,
-                           "detail": "这一格写了 `%s` 却没有 `pov hands`：要么把"
-                                     "「我」的手真的写进画面（`pov hands` + 手部"
-                                     "动作标签），要么删掉退回 `1girl, solo`——"
-                                     "V2 里画外第三方永远不进画面" % tag})
-    if pov_mode == "pov_switch":
-        # 第六档：V2 那两条照旧（画外第三方仍只走旁白），再加三条「一格一人」
-        # 的结构判据。这三条都只看 `人物:` 行与外貌串，不猜语义。
+    if pov_mode == "pov_v3":
+        # V3：V2 那两条照旧（画外第三方仍只走旁白），再加「一格一人」的结构判据。
+        # 这三条都只看 `人物:` 行与外貌串，不猜语义。
         for no, name in offstage_bubbles(text):
             issues.append({"no": no, "kind": "offstage_bubble", "tag": name,
                            "detail": "「%s」不在这一格画面里，不许写气泡——这句"
@@ -1529,20 +1611,16 @@ def _story_spec_text(pov_mode="pov"):
 
     只要不是 pov（free / third）就把「全篇第一人称 POV」的三处章节裁掉（见上方
     说明）——两种非 POV 模式都要回到规范原本的能力：单人与**男女双人**都写。
-    `pov_v2` 是第一人称的衍生档，**不裁**，只在其后追加 V2 补充章。
+    `pov_v3` 是 V2 与逐格换人的合并档，**不裁**，在其后追加 V2 章 + V3 章。
     """
     try:
         text = comic_writer._spec_text()
     except OSError:
         log.warning("连续剧情规范读不到（%s）", comic_writer._SPEC_PATH)
         return ""
-    if pov_mode == "pov_v2":
-        # V2 继承全部 POV 章节（规则 14–20 原样有效），只在末尾追加三条新口径。
-        return text.rstrip() + "\n\n" + _SPEC_POV_V2 + "\n"
-    if pov_mode == "pov_switch":
-        # 第六档同样继承全部 POV 章节（它也是第一人称单人机位），末尾追加
-        # 「名册 / 一格一人 / 翻页转场」。V2 那章一并给出——24S 是它的放宽版，
-        # 补正员要知道放宽的是哪一条、没放宽的是哪几条。
+    if pov_mode == "pov_v3":
+        # V3 = V2 章 + 名册章 一并给出（V2 那章是 V3 的放宽对象，补正员要知道
+        # 放宽的是哪一条、没放宽的是哪几条）。全部 POV 章节原样有效。
         return (text.rstrip() + "\n\n" + _SPEC_POV_V2 + "\n\n"
                 + _SPEC_POV_SWITCH + "\n")
     if pov_mode != "pov":
@@ -2031,6 +2109,21 @@ _SAFE_MODE_SECTION = """【安全模式 · 规避擦边（2026-12-07 起，本�
      （crouching, kneeling, squatting, on knees, lying prone, spread legs,
      leaning forward, bent over）。
    - 景别用中景 / 半身 / 全身正常机位，不用低角度仰拍裙底，不用腿部特写。
+   - **坐着的格子写成正面端坐**（餐桌、书桌、沙发、床沿都算）。⚠️ 但**别写
+     `closed legs` / `knees together` / `sitting upright`**——这三个词都带着
+     「腿」这个概念，模型看到就会判定「这张图该有腿」，然后拉远镜头画出来。
+     2026-12-08 两次实拍对照确认：写了的全露腿，没写的全不露。
+     要管住腿，靠的是取景和遮挡（下一条），不是坐姿词。
+   - **有台面 / 桌子挡着时，必须补三件事**：`upper body` **和** `waist up`
+     （两个都要写，只写一个压不住）、`<材质> table filling the entire bottom
+     half of the frame`（说桌子**占掉下半幅**）、`table edge across the frame
+     bottom`。**别写** `table edge at the bottom of the frame`——只交代桌沿位置
+     等于告诉模型底部以下还有空间，它就拿腿去填。
+   - **坐具一律不写**：`sitting on a chair` / `on a stool` 会让模型给椅子留位置，
+     椅子进画面，腿就跟着进来。只写 `sitting across the table from viewer`。
+   - **禁侧坐 / 斜坐 / 全身入画**：`sitting sideways, sideways, side view,
+     three quarter view, legs apart, spread legs, full body, cowboy shot`。
+     面对面对话的戏，一律正面、只到腰。
 
 3. 双人接触：普通并排、对话同框可以；亲密肢体接触一律不写。
    - 禁摸头、搂抱、拥抱、贴贴、牵手、靠肩、贴脸、抚摸、搂腰、勾脖子、
@@ -2050,18 +2143,22 @@ _SAFE_MODE_SECTION = """【安全模式 · 规避擦边（2026-12-07 起，本�
    不要求把人物写得呆板——正常的说话、做事、反应都照旧写。"""
 
 
-# ─── 第六档：POV 第一人称 · 逐格换人（2026-12-06 用户拍板新增）───────
+# ─── 第五档：POV 第一人称 V3（2026-12-08 由原 V2 + 逐格换人合并）───────
 #
 # 用户原话：「多女主，说白了就是不同的页面去……相当于我作为第一人称 POV 视角，
 # 我看向谁？我看向妹妹，我看向妹妹闺蜜。加上旁白来去进行一个表现。」
 #
-# 与已有三档 POV 的分界（**这是加新档而不是改旧档的唯一理由**）：
-#   · `pov`        画面里只有**一个**女主，全篇都是她；
-#   · `pov_multi`  两位女主**同框**（`2girls`），靠左/右站位分人；
-#   · `pov_v2`     单女主 + 画外第三方只走旁白（反应向）；
-#   · `pov_switch` 画面里**始终只有一个**女主，但**格与格之间换人**——
-#                  这一格是妹妹，下一格是闺蜜，靠翻页切，不靠同框。
-# 所以它继承 V2 的全部口径（单人人身 + 反应向 + 服饰锚），只把「这一格是谁」
+# 2026-12-08 用户拍板：选项太多用不过来，把「V2（画外第三方走旁白）」和
+# 「逐格换人」合并成一档 `pov_v3`（默认档），V2 不再单独占一个选项。合并后
+# 三档的关系是：
+#   · `pov`        画面里只有**一个**女主，全篇都是她（**基线留档，界面灰选**）；
+#   · `pov_v3`     画面里**始终只有一个**女主，但**格与格之间换人**——这一格是
+#                  妹妹，下一格是闺蜜，靠翻页切，不靠同框；画外第三方只活在旁白
+#                  里。名册只写一位时，就等于原来的单女主反应向（即原 V2）；
+#   · `pov_multi`  两位女主**同框**（`2girls`），靠左/右站位分人（独立一套）。
+# 内部变量名沿用 `_POV_SWITCH_*` / `_SPEC_POV_SWITCH`，对外一律叫 V3 —— 改名
+# 面太大且无收益，只在对外 id 与文案层统一。
+# 它继承 V2 的全部口径（单人人身 + 反应向 + 服饰锚），只把「这一格是谁」
 # 从「全篇唯一」放宽成「名册里的一位」。
 _POV_SWITCH_EXTRA = """24S. **多女主名册：这一话有几位女主，全部写在需求「主角:」行里，各有各的外貌。**
    - 名册是**全篇唯一的外貌权威**：谁的黑发双马尾、谁的金发双马尾，都在
@@ -2117,12 +2214,52 @@ _POV_SWITCH_EXTRA = """24S. **多女主名册：这一话有几位女主，全�
    - 反过来也成立：**别为了让她出场就写成同框**（规则 25S）——正确做法是
      多给她一整格，而不是把她塞进别人那一格里。
    - 交稿前自查：把 `人物:` 列去重，应该正好等于需求「主角:」里的人数；
-     少一位，就说明有一段戏该单独成格却只写了旁白。"""
+     少一位，就说明有一段戏该单独成格却只写了旁白。
+
+30S. **餐桌戏（面对面吃饭）：只拍上半身，桌子占掉下半幅，提示词里一个腿部词都不许有。**
+
+   这条被实拍纠错过两次，别照着旧写法写：
+
+   **第一次（2026-12-08 上午）**：五格全废成「斜侧坐、整条腿露在外面、桌子缩成
+   画面左边一小块」。当时的结论是「要写 `eye level` + `closed legs` + `knees
+   together` 管住腿」。**这个结论是错的。** 照它写的下一版五格，腿一根没少。
+
+   **第二次（2026-12-08 下午）**：用户拿一支**成片合格**的样本对照（食堂戏，
+   五格全无腿），两版一比，差别只有一处——
+
+   **输的那版，每格都写了 `sitting upright, closed legs, knees together`；
+   赢的那版，一个腿部词都没有。两版都写了短裤。**
+
+   原因很直白：`legs` / `knees` / `thighs` 这些词本身就在描述下半身。模型看到
+   它们，就判定「这张图里应该有腿」，然后拉远镜头去把腿画出来，桌子自然缩小、
+   凳子被凭空补上。**你以为在约束它，其实是在提示它。** 越想管住腿，越会露腿。
+
+   所以现在一律按下面这套写，**一条不许省，一条不许加**：
+
+   - **取景双重锁**：`upper body, waist up`——两个词都要写。只写 `upper body`
+     压不住坐姿（实测照露）。
+   - **桌子说占位，不说位置**：`<材质> table filling the entire bottom half of
+     the frame` + `table edge across the frame bottom`。
+     **禁止** `table edge at the bottom of the frame` 这种只交代「桌沿在底部」的
+     写法——它等于告诉模型「底部以下还有空间」，模型就拿腿去填。
+   - **禁一切腿部词**：`legs`、`knees`、`knees together`、`closed legs`、
+     `thighs`、`bare legs`、`feet`、`full body`、`cowboy shot`、`sitting
+     upright`。**这些词一个都别写**，包括你以为是「安全写法」的 `closed legs`。
+   - **坐具不写**：不写 `sitting on a chair` / `sitting on a stool`。写了就得给
+     椅子留位置，椅子一进画面，腿就跟着进来。只写 `sitting across the table
+     from viewer`。
+   - **下半身穿什么照写**：`home shorts` / `sports shorts` 都可以写，腰以下被
+     桌子挡着，写了也不露。**别为了防露腿去删它或改成 `long pants`**——删了破坏
+     换装一致性，写长裤反而诱导镜头拉远去交代那条裤子。
+   - **`eye level` 可写可不写**：它防俯拍，但腿已经在画面外了，作用有限。
+
+   一句话口径：**「`upper body` + `waist up` + 桌子占满下半幅 + 零腿部词」**
+   ——四条到齐才算合格。交稿前拿这四条逐格念一遍，写了 `closed legs` 就删掉。"""
 
 
 _POV_SWITCH_RULES_SECTION = _POV_V2_RULES_SECTION.replace(
     "【POV 第一人称 V2 硬规则（规则 14–20 原样继承 + 21V2–23V2）开始】",
-    "【POV 第一人称 · 逐格换人硬规则（规则 14–20 + 21V2–23V2 原样继承 + 24S–28S）开始】",
+    "【POV 第一人称 · 逐格换人硬规则（规则 14–20 + 21V2–23V2 原样继承 + 24S–30S）开始】",
 ).replace(
     "【POV 第一人称 V2 硬规则结束】",
     _POV_SWITCH_EXTRA + "\n\n【POV 第一人称 · 逐格换人硬规则结束】",
@@ -2160,7 +2297,45 @@ _SPEC_POV_SWITCH = """## 十一·S  POV 第一人称 · 逐格换人（多女主
 ### 5. 与 V2 的关系
 - 画外第三方（非名册角色：许愿者、路人、围观群众）**仍按 21V2 处理**：
   不进画面、不写气泡，只走旁白转述。
-- 反应向（22S 对应的 22V2）、服饰锚（23V2）原样有效。"""
+- 反应向（22S 对应的 22V2）、服饰锚（23V2）原样有效。
+
+### 6. 餐桌戏：面对面、只到腰、桌子占掉下半幅（2026-12-08 两次实拍纠错后写死）
+**只要这一格是「两个人隔着桌子面对面吃饭」，就必须照下面这套写。**
+
+> ⚠️ 这一节被推翻过一次，别照旧版写。旧版要求「`eye level` + `closed legs` +
+> `knees together` 管住腿」，照它写的成片**五格全露腿**；而用户认可的合格成片
+> **一个腿部词都没写**，腿一根没露。两版都写了短裤——所以短裤无罪，
+> **腿部词才是露腿的诱因**。
+
+- **取景双重锁**：`upper body, waist up`，两个都要写。只写 `upper body` 压不住。
+- **桌子说占位，不说位置**：
+  `<材质> table filling the entire bottom half of the frame` +
+  `table edge across the frame bottom`。
+  **禁** `table edge at the bottom of the frame`（只交代桌沿位置，等于告诉模型
+  底部以下还有空间，它就拿腿去填）。
+- **零腿部词**：禁 `legs`、`knees`、`knees together`、`closed legs`、`thighs`、
+  `bare legs`、`feet`、`full body`、`cowboy shot`、`sitting upright`、
+  `sitting sideways`、`side view`、`three quarter view`、`spread legs`。
+- **坐具不写**：不写 `sitting on a chair` / `on a stool`。椅子一进画面，腿跟着进来。
+  只写 `sitting across the table from viewer`。
+- **下半身照写**：`home shorts` / `sports shorts` 照写不删（腰以下被桌子挡住，
+  写了也不露）。**别改成 `long pants` / `jeans`**——那会诱导镜头拉远去交代裤子。
+- **`eye level` 可写可不写**：它防俯拍，但腿已在画外，作用有限。
+
+**真实对照（记住这个差别就够）**：
+- 合格：`upper body, waist up, … cafeteria table filling the entire bottom half of
+  the frame, table edge across the frame bottom`——五格无腿。
+- 跑废：`upper body, eye level, … sitting upright, closed legs, knees together, …
+  wooden table edge at the bottom of the frame`——五格全露腿。
+
+### 7. 餐桌戏合格句式（照抄骨架，只换菜品、服饰和表情）
+```
+safe, 1girl, solo, pov, <发色>, <发型>, <瞳色>, <上衣>, home shorts,
+upper body, waist up, sitting across the table from viewer,
+<手里拿的东西>, <盘/碗> on the table, <表情>, <光>,
+cafeteria table filling the entire bottom half of the frame,
+table edge across the frame bottom
+```"""
 
 
 # 自由视角版（2026-10-22 用户要的）——**不加 POV 硬性规则**，让编剧按规范自己挑机位。
@@ -2865,19 +3040,14 @@ _MODE_BUNDLE = {
                   _COUNT_RULES_POV_MULTI, _HANDS_POV_MULTI, _NARR_LABEL_POV,
                   _SPEAKER_RULES_POV_MULTI, _NARR_PERSON_POV,
                   _SPEAKER_BRIEF_POV_MULTI),
-    # 2026-12-05 第五档：POV 第一人称 V2。规则 14–20 原样继承，追加「画外第三方
-    # 走旁白 / 反应向 / 服饰锚」。原 `pov` 那一档的 8 处文案一个字都没动。
-    "pov_v2": (_POV_V2_RULES_SECTION, _VIEW_DECL_POV_V2,
-               _COUNT_RULES_POV_V2, _HANDS_POV_V2, _NARR_LABEL_POV_V2,
-               _SPEAKER_RULES_POV_V2, _NARR_PERSON_POV_V2,
-               _SPEAKER_BRIEF_POV_V2),
-    # 2026-12-06 第六档：POV 第一人称 · 逐格换人。V2 全量继承（规则 14–20 +
-    # 21V2–23V2），追加「多女主名册 / 一格一人 / `人物:` 行 / 翻页转场 /
-    # 跨格一致」24S–28S。V2 档一个字都没动。
-    "pov_switch": (_POV_SWITCH_RULES_SECTION, _VIEW_DECL_POV_SWITCH,
-                   _COUNT_RULES_POV_SWITCH, _HANDS_POV_SWITCH,
-                   _NARR_LABEL_POV_SWITCH, _SPEAKER_RULES_POV_SWITCH,
-                   _NARR_PERSON_POV_SWITCH, _SPEAKER_BRIEF_POV_SWITCH),
+    # 2026-12-08 第五档：POV 第一人称 V3 —— 原「V2」与「逐格换人」两档合并后的
+    # 默认档。V2 全量继承（规则 14–20 + 21V2–23V2），再追加「多女主名册 /
+    # 一格一人 / `人物:` 行 / 翻页转场 / 跨格一致」24S–28S。原 `pov` 档一个字
+    # 都没动（它是留档对照的基线，界面上灰掉不可选）。
+    "pov_v3": (_POV_SWITCH_RULES_SECTION, _VIEW_DECL_POV_SWITCH,
+               _COUNT_RULES_POV_SWITCH, _HANDS_POV_SWITCH,
+               _NARR_LABEL_POV_SWITCH, _SPEAKER_RULES_POV_SWITCH,
+               _NARR_PERSON_POV_SWITCH, _SPEAKER_BRIEF_POV_SWITCH),
 }
 
 _MODE_KEYS = ("__POV_RULES__", "__VIEW_DECL__", "__COUNT_RULES__",
@@ -2895,8 +3065,9 @@ def _system_prompt(panels, no_search=False, pov_mode="pov", safe_mode=False):
         `free`  机位自己挑，可以双人同框
         `third` 第三人称旁观机位，双人为常态，禁用一切 POV 系标签
         `pov_multi` 第一人称、两位女主同框（2026-12-01）
-        `pov_v2`    第一人称 V2：规则 14–20 原样继承 + 画外第三方走旁白
-                    + 反应向 + 服饰锚（2026-12-05，不动原 `pov` 档）
+        `pov_v3`    第一人称 V3（默认档）：规则 14–20 原样继承 + 画外第三方走
+                    旁白 + 反应向 + 服饰锚 + 多女主名册逐格换人（2026-12-08
+                    合并原 V2 / 逐格换人；原 `pov` 档作基线留档，未动）
       - safe_mode=True  追加「规避擦边」安全段（2026-12-07，默认关）；不开
                         与现有行为完全一致。
 
@@ -3218,7 +3389,21 @@ def check(text, panels, brief="", pov_mode="pov"):
     # pov_missing / merged_people / female_pov_missing / pov_direction。
     # 禁用标签、没写颜色、漏发色、重复写、凭空人名**一条都不动**——那些跟
     # 机位无关，漏了画面直接崩。
-    no_pov = pov_mode not in ("pov", "pov_multi", "pov_v2", "pov_switch")
+    no_pov = pov_mode not in ("pov", "pov_multi", "pov_v3")
+    # 餐桌戏判据只挂 V3（2026-12-08）：原 `pov` 是留档对照锚点，规则段一个字
+    # 没改，给它报餐桌戏它也修不动，所以那一档连判据都不开。
+    tc = () if pov_mode != "pov_v3" else table_scene_composition(text)
+    if tc:
+        items = "、".join("格 %s（%s）" % (no, msg) for no, msg in tc[:8])
+        problems.append(
+            "这些格的**餐桌戏构图不合格**（%s）：面对面的餐桌戏只能是「只到腰 + "
+            "桌子占掉下半幅」。补 `upper body` 和 `waist up`（两个都要写）；桌子"
+            "写成 `<材质> table filling the entire bottom half of the frame`；"
+            "**所有腿部词删光**（`legs` / `knees` / `thighs` / `closed legs` / "
+            "`knees together` / `sitting upright`）——写了腿，模型就会去画腿，"
+            "这正是露腿的原因，不是解决办法。坐具也不要写（`sitting on a chair` "
+            "会让模型给椅子留位置）。下半身服饰照写不用删（腰以下被桌子挡住）。"
+            "详见规则 30S。" % items)
     conf = [] if no_pov else solo_conflicts(text)
     if conf:
         items = "、".join("格 %s 的 `%s`" % (no, tg) for no, tg in conf[:6])
@@ -3278,7 +3463,7 @@ def check(text, panels, brief="", pov_mode="pov"):
             "把计数标签删掉——「我」只以手或手臂入画，手部标签照旧（`pov hands` "
             "+ `holding another's wrist`）；也**不要给「我」写服饰**"
             "（`black hoodie` / `grey pants` 都会把整个人画出来）。" % items)
-    if pov_mode in ("pov_v2", "pov_switch"):
+    if pov_mode == "pov_v3":
         ob = offstage_bubbles(text)
         if ob:
             items = "、".join("格 %s 的 `（%s）`" % (no, nm) for no, nm in ob[:6])
@@ -3296,8 +3481,8 @@ def check(text, panels, brief="", pov_mode="pov"):
                 "外那只手入画」，没有手部标签它只会让模型补出一整个人——V2 里"
                 "画外第三方不进画面。要么补 `pov hands` + 手部动作标签，要么删掉"
                 " `1other` 退回 `1girl, solo`（见规则 21V2）。" % items)
-    if pov_mode == "pov_switch":
-        # 第六档三条：两套外貌挤进一格 / `人物:` 写了两位 / `人物:` 没写。
+    if pov_mode == "pov_v3":
+        # V3 三条：两套外貌挤进一格 / `人物:` 写了两位 / `人物:` 没写。
         # 全是结构判据，不猜语义，所以能直接判不合格。
         ml = mixed_leads(text)
         if ml:
@@ -3626,40 +3811,60 @@ _FIX_SYSTEM = """你是分镜剧本的**补正员**，也是出剧本前的最�
 
 **构图与遮挡审计（2026-12-06 用户拍板新增，和视角审计同级）。** `画面:` 里的机位、
 前景、遮挡经常被写成自然语言长句（`camera at my eye level on the opposite side of
-the table`、`table edge blocking everything below her waist`）。文生图模型**不认整句
-描述**，只认构图词和占位词——这类句子必须改写成等价的 tag 组合，否则模型按自己的
-先验画：写「坐在桌后」就画全身坐姿；写了 `upper body` 又写短裤，模型为了露出短裤
-只能把画面拉远，桌子变小、腿露出来。**用户报的「面对面坐却露出腿、桌子显得很小」
-就是这么来的，不是你该放过的问题。**
+the table`、`table edge blocking everything below her waist`「她的腿被前景完全挡住」）。
+文生图模型**不认整句描述**，只认构图词和占位词——这类句子必须改写成等价的 tag 组合，
+否则模型按自己的先验画：写「坐在桌后」就画全身坐姿，桌子缩小、腿露出来。
+
+**露腿的真正诱因是「提示词里出现了腿部词」，不是短裤**（2026-12-08 两次实拍对照
+确认）：`legs`、`knees`、`closed legs`、`knees together`、`sitting upright`、`thighs`
+这些词本身就在描述下半身，模型看到就判定「该有腿」，然后拉远镜头去画。
+**用户报的「面对面坐却露出腿、桌子显得很小」就是这么来的，不是你该放过的问题。**
 
 怎么改（按这个顺序）：
 ① 先看**原始需求**有没有明确的机位要求（「面对面坐」「下半部分全是桌子」「不露腿」
    「俯视」「只拍上半身」）。有，就是**硬约束**，优先级高于服饰完整度；没有，不许
    自己发明机位。
-② 把长句换成 tag：机位用 `pov` / `from above`；景别用 `upper body` / `waist up`；
-   前景占位用 `<物体> filling the bottom of the frame`。
-③ **被前景完全挡住、这一格画面里根本看不到的部位，它的服饰不写进这一格。**
-   只改这一格的 `画面:` 行：账本和后面各格照旧保留——账本是状态基准，画面行是
-   单格渲染，下一格遮挡没了照账本写回来，**不算换装**。这一步和第十八条
-   「改构图，绝不删服饰」不冲突：那里说的是**景别放大**不许靠删衣服解决，
-   这里说的是**前景全遮、根本拍不到**，两种情况判据不同。
-④ 需要时补负向（照本话约定，写在画面行末尾）：`legs, thighs, bare legs, knees,
-   feet, full body, sitting`。
+② 把长句换成 tag：机位用 `pov` / `from above`；景别用 `upper body` + `waist up`
+   （两个都写）；前景占位用 `<物体> filling the entire bottom half of the frame`
+   （**说占多少幅面，不说在哪个位置**）。
+③ **删光所有腿部词**：`legs` / `knees` / `closed legs` / `knees together` /
+   `sitting upright` / `thighs` / `bare legs` / `feet` / `full body` / `cowboy shot`。
+   这是本类问题的第一修法，比改机位、改景别都直接。**坐具也删**（`sitting on a
+   chair` 会让模型给椅子留位置，椅子进来腿就进来）。
+④ 下半身服饰（`home shorts` / `sports shorts`）**不要删**——腰以下被桌子挡住，
+   写了也不露；删了反而破坏换装一致性。同理**不要**改成 `long pants`。
 
 场景模板（照抄换词）：
 - **面对面隔桌坐、下半画面全是桌子**：
   `sitting across the table from viewer, upper body, waist up, <桌子> filling the
-  bottom half of the frame, table edge across the frame bottom`
-  删掉 `sitting behind the ... table`、所有下半身服饰（裙 / 裤 / 短裤）和鞋类；
-  负向 `legs, thighs, bare legs, knees, feet, full body`。
+  entire bottom half of the frame, table edge across the frame bottom`
+  **不要写任何腿部词**（`legs` / `knees` / `closed legs` / `knees together` /
+  `sitting upright` / `thighs` / `bare legs` / `feet`），一个都不许出现；
+  **不要写坐具**（`sitting on a chair` 会让模型给椅子留位置，椅子进来腿就进来）；
+  下半身服饰（`home shorts` / `sports shorts`）**照写不用删**——腰以下被桌子挡住，
+  写了也不露，删了反而破坏换装一致性。
 - **站立对话、只露上半身**：`upper body, waist up`，删鞋和裙裤。
 - **俯视桌面**：`from above, looking down at the table, table surface filling the
   frame`。
 
 反例（这样写必错）：
-❌ `upper body` + `blue shorts`——为了画短裤，模型会把腿一起画出来；
-❌ `sitting behind the table` + `camera at my eye level`——模型画成全身坐姿；
+❌ `sitting upright, closed legs, knees together`——三个词都在描述下半身，模型
+   看到就判定「该有腿」，然后拉远镜头画出来。**想管住腿，写这几个词反而会露腿。**
+❌ `table edge at the bottom of the frame`——只交代桌沿位置，等于告诉模型
+   底部以下还有空间，它就拿腿去填。要写「桌子占满下半幅」。
+❌ `upper body` 单独写、不配 `waist up`——一个词压不住坐姿，实测照露。
+❌ `sitting on a chair` / `on a stool`——坐具一写明，模型就得给椅子留位置，
+   椅子进画面，腿跟着进来。
 ❌ 只写「桌子挡住她的腿」这种描述句——模型不认，等于没写。
+
+> 注：**「`upper body` + 短裤」不是错误写法。** 2026-12-08 两次实拍对照确认：
+> 合格成片里短裤照写、腿一根没露；跑废那版短裤也写了，差别只在腿部词。
+> 所以不要为了防露腿去删短裤。
+
+改这一节要守边界：**只改这一格的 `画面:` 行**——账本和后面每一格照旧，别顺手
+把后续格一起改；删掉的是坐姿词和定位句，下半身服饰（`home shorts` /
+`sports shorts`）留在原处不删，**不算换装**，也不要换成 `long pants`。
+这条和第十八条「发现冲突时改构图，绝不删服饰」是同一件事：动构图、不动衣服。
 
 **颜色由你自己拍板。** 泛类（`backpack`、`pleated skirt`、`school uniform`、`jacket`
 之类）必须写成「颜色 + 款式/物件」。原始需求里写了的就用需求里的颜色；没写，
@@ -3753,6 +3958,9 @@ _FIX_POV_MULTI_AUDIT = """**你的头号职责是审计视角 + 双人分工。*
 ⑥ 视角标签每格必带，`pov` / `female_pov` 整话统一。
 问题清单没列到的同样要管——它核的是格式事实，视角归你审。"""
 
+# 2026-12-08：V3 统一用下面那份 `_FIX_POV_SWITCH_AUDIT`（它本身就是 V2 审计的
+# 加强版：V2 的两条 + 「一格一人」的结构审计）。这份 V2 审计文本**故意留着没人
+# 引用**——排查 V3 改坏了什么时，拿它当原 V2 口径的对照，不必翻历史版本。
 _FIX_POV_V2_AUDIT = """**你的头号职责是审计视角 + 画外第三方有没有跑进画面。** 这一话是 POV 第一人称
 **V2**：规则 14–20 原样有效（镜头＝观众的眼睛、画面里只有女主一个人、「我」只
 出手），另外多三条。附在下面的 V2 规则逐格过一遍：
@@ -3780,7 +3988,20 @@ POV 第一人称 · **逐格换人**：镜头仍是观众的眼睛，画面里**
 ④ **外貌不串味**：黑发那位写 `black hair`，金发那位写 `blonde hair`，写混了
    就是一个人长出两张脸，按名册改回来；
 ⑤ 画外第三方（名册以外的人）仍按 21V2 走旁白，`1other` 仍只跟 `pov hands`
-   成对出现。
+   成对出现；
+⑥ **餐桌 / 面对面坐着吃饭的格子，构图必须合规**（2026-12-08 两次实拍纠错后写死）：
+   这一格只要出现了桌子（`dining table` / `cafeteria table` / `table edge` / 碗盘），
+   就是三件套齐全才算过——`upper body` **和** `waist up`（两个都写）、
+   `<材质> table filling the entire bottom half of the frame`（说占多少幅面，
+   不说位置）、`table edge across the frame bottom`。缺哪个补哪个。
+   **出现任何腿部词一律删掉**：`legs` / `knees` / `closed legs` /
+   `knees together` / `sitting upright` / `thighs` / `bare legs` / `feet` /
+   `full body` / `cowboy shot` / `sitting sideways` / `side view` /
+   `three quarter view` / `spread legs`。
+   **写这些词想让腿别乱来，实际是让模型去画腿——露腿就是这么来的。**
+   坐具也不要写（`sitting on a chair` 会让模型给椅子留位置）。
+   下装 `home shorts` **照留别删、别改 `long pants`**（腰以下被桌子挡住，写了不露）。
+   用户已经连着废了两稿，这条不许漏。
 问题清单没列到的同样要管——它核的是格式事实，视角和换人节奏归你审。"""
 
 _FIX_FREE_AUDIT = """**你的头号职责是审计画面能不能画出来。** 这一话**不强制第一人称**——作者选了
@@ -3862,25 +4083,16 @@ def _fix_system_prompt(pov_mode="pov", safe_mode=False):
         head = ("\n\n以下是 POV 第一人称 · 多角色规则（与编剧同一份，补正时同样"
                 "必须遵守；这一话画面里**可以同时有两位女主**，"
                 "**不要把它改成单人**，也不要把 `2girls` 删成 `1girl, solo`）：\n\n")
-    elif pov_mode == "pov_v2":
-        # 2026-12-05 第五档：POV V2。补正员最容易犯的错是把旁白里的第三方
-        # 「补画」进画面，或把旁白转述改回气泡——两条都写在审计段最前面。
-        rules = _POV_V2_RULES_SECTION
-        base = _FIX_SYSTEM.replace(_FIX_POV_AUDIT, _FIX_POV_V2_AUDIT)
-        head = ("\n\n以下是 POV 第一人称 V2 规则（与编剧同一份，补正时同样必须"
-                "遵守；这一话**仍是第一人称、画面里仍然只有女主一个人**——"
-                "画外第三方只活在旁白里，**不要把他们补进画面**，也不要把旁白"
-                "转述改写成他们的气泡）：\n\n")
-    elif pov_mode == "pov_switch":
-        # 2026-12-06 第六档：POV 逐格换人。补正员最容易犯的两个错，一是看到
-        # 旁白提到另一位女主就把她「补画」进这一格（同框），二是把这一格画的人
-        # 改回上一篇那位。审计段把这两条写在最前面。
+    elif pov_mode == "pov_v3":
+        # 2026-12-08 第五档：POV V3（原 V2 + 逐格换人合并）。补正员最容易犯的
+        # 两个错，一是看到旁白提到另一位女主就把她「补画」进这一格（同框），二是
+        # 把这一格画的人改回上一篇那位。审计段把这两条写在最前面。
         rules = _POV_SWITCH_RULES_SECTION
         base = _FIX_SYSTEM.replace(_FIX_POV_AUDIT, _FIX_POV_SWITCH_AUDIT)
-        head = ("\n\n以下是 POV 第一人称 · 逐格换人规则（与编剧同一份，补正时"
+        head = ("\n\n以下是 POV 第一人称 V3 规则（与编剧同一份，补正时"
                 "同样必须遵守；这一话**仍是第一人称**，画面里**每格只有一位"
                 "女主**——格与格之间才换人。**不要因为旁白提到另一位就把她画进"
-                "这一格**，也不要把 `人物:` 行改掉或删掉）：\n\n")
+                "这一格**，也不要把 `人物:` 行改掉或删掉；画外第三方只活在旁白里）：\n\n")
     else:
         rules = _pov_rules_text()
         base = _FIX_SYSTEM
@@ -3998,28 +4210,110 @@ _SELF_AUDIT = {
                   " 是不是画面里真说话的那位、一格是不是只有一个主动作、两人的视线"
                   "有没有都写清、有没有残留 `solo` / `1boy`、`pov` 视角标签是否每格"
                   "都带、剧情有没有倒退回演过的节拍、服饰 / 道具有没有跨格回退。"),
-    # 2026-12-05 第五档：POV V2。在单人那套之外多查三件事。
-    "pov_v2": ("这一格画面里是不是真的只有女主一个人（画外第三方有没有被画进来："
-               "`1boy` / `1other` / `2girls` / 多余的手与头顶符号）、第三方的话有没有"
-               "被写成气泡（应该走 `标签` 旁白转述）、每格表情有没有明确且不重复、"
-               "服饰有没有拆成形制件写全（有没有只写总称、有没有混进 `camisole` 这类"
-               "改形制的词）、`1other` 是否都配了 `pov hands`、`pov` 视角标签是否"
-               "每格都带、剧情有没有倒退回演过的节拍、服饰 / 道具有没有跨格回退。"),
-    # 2026-12-06 第六档：POV 逐格换人。在单人那套之外多查「这一格是谁」。
-    "pov_switch": ("这一格画面里是不是真的只有一位女主（有没有把另一位的外貌 / "
-                   "头发 / 瞳色 / 服饰塞进来、有没有 `2girls` / `multiple girls` / "
-                   "`two people`）、`人物:` 行是不是一格只写了一个名字（空镜有没有"
-                   "写「无」）、换人的那一格旁白有没有交代镜头转向了谁、不换人的格"
-                   "子里旁白有没有提到另一位、外貌有没有在两位之间串味、画外第三方"
-                   "的话有没有被写成气泡（应走 `标签` 旁白转述）、`1other` 是否都配了"
-                   " `pov hands`、`pov` 视角标签是否每格都带、剧情有没有倒退回演过的"
-                   "节拍、服饰 / 道具有没有跨格回退。"),
+    # 2026-12-08 第五档：POV V3（原 V2 + 逐格换人合并）。在单人那套之外多查
+    # 「画外第三方有没有跑进画面」和「这一格是谁」。
+    "pov_v3": ("这一格画面里是不是真的只有一位女主（画外第三方有没有被画进来："
+               "`1boy` / `1other` / `2girls` / `multiple girls` / `two people` / "
+               "多余的手与头顶符号；有没有把另一位的外貌 / 头发 / 瞳色 / 服饰塞进来）、"
+               "`人物:` 行是不是一格只写了一个名字（空镜有没有写「无」）、换人的那一"
+               "格旁白有没有交代镜头转向了谁、不换人的格子里旁白有没有提到另一位、"
+               "外貌有没有在两位之间串味、第三方的话有没有被写成气泡（应走 `标签` 旁白"
+               "转述）、每格表情有没有明确且不重复、服饰有没有拆成形制件写全、`1other`"
+               " 是否都配了 `pov hands`、`pov` 视角标签是否每格都带、剧情有没有倒退回"
+               "演过的节拍、服饰 / 道具有没有跨格回退。"),
 }
+
+
+## ── 实图：让补正 / 修订看见真实出图结果（2026-12-08）──────────────────
+#
+# 用户实报（原话）：「补正 AI 看不到那个图，它就不知道自己有多傻，一直反问」
+# 「03 格这个姿势上去直接就给你封了」。
+#
+# 根因不是模型笨，是它没有眼睛：补正只吃文字，只能拿剧本里那几个词跟规范
+# 对，永远不知道那串词画出来是什么鬼样子。实据——`fix.json` 里它把「她让出
+# 的是鸡腿」读成「整盘空了」，两次把 `white ceramic plate of white rice`
+# 删成 `empty white ceramic plate`，于是 03 格画成一只空盘、旁白还在说那盘
+# 白饭。这就是「看不见图 → 靠猜 → 越改越乱」。
+#
+# 所以补正前先把实图过一遍识图（`vision.describe`），把图上**看得见的事实**
+# （机位到哪、腿有没有入画、碗里几个、多出来的耳朵/手）变成文字塞进提示词。
+# 不直接把 base64 喂给补正模型：火山那几家是纯文本模型，吃图会 ReadTimeout
+# 卡 180 秒（见 app/integrations/vision.py 模块注释），既定架构就是「先识图
+# 转文字」。
+
+_SHOT_VISION_PROMPT = """你是一张漫画分镜的取景质检员。只回答下面五行，每行一句话，
+只写你在这张图上**真的看见**的东西。不要评价、不要建议、不要猜剧情、不要复述台词。
+
+机位：镜头大概在什么高度（平视 / 略高 / 略低），画面从人物哪个部位入画、到哪个部位为止
+（例如「从头顶到膝盖，能看到大腿」）
+姿势：人物是坐在什么上面、身体朝哪边、双腿有没有入画、双膝是并拢还是分开
+桌子：桌子占了画面多少（整幅 / 下半幅 / 只占最底一条窄边），人物和桌子谁在前
+道具：画面里每一个碗/盘/杯里装了什么、各有几个；鸡腿这类主菜一共几个、在谁手里或在哪个碗里
+多余：画面里明显不该有的东西（多出来的人、动物耳朵、多余的手、同一件东西出现两份、悬空没落手的物件）
+
+⚠️ 如果这张图里并排放着好几格（整页截图 / 几张拼在一起），就**逐格分开说**：
+每格另起一段，段首写「第1格：」「第2格：」……，每格照样把这五行说全。
+一格都没漏，也不要把两格的姿势混成一句。"""
+
+
+def describe_shot(raw, timeout=None):
+    """一格实图（原始图片字节）→ 结构化人话。失败抛 RuntimeError，由调用方兜。
+
+    图片必须先转文字再喂给补正模型（纯文本模型吃 base64 会卡死），这一步就是
+    那个转写；`vision.describe` 自带主选 + 降级链，所以单家挂了不至于整轮没图。
+    """
+    from app.integrations import vision
+    return vision.describe(vision.to_data_url(raw), timeout=timeout,
+                           prompt=_SHOT_VISION_PROMPT)
+
+
+def fmt_shots(shots, feedback=""):
+    """把识图结果 + 作者原话拼成提示词的一段。没图没话就返回空串。
+
+    为什么规矩写得这么硬：模型看到「她的腿全画出来了」的第一反应是把这句描写
+    抄进 `画面:` 行（等于又写一遍腿部词，再跑一次还是露腿）。所以要明说「图是
+    结果，词才是原因，你的活是把原因改掉」。
+    """
+    shots = [s for s in (shots or []) if (s.get("desc") or "").strip()]
+    feedback = (feedback or "").strip()
+    if not shots and not feedback:
+        return ""
+    parts = []
+    if shots:
+        rows = []
+        for s in shots:
+            who = s.get("src") or "实图"
+            no = s.get("no") or ""
+            head = ("格 %s（%s）" % (no, who)) if no else who
+            body = "\n".join("    " + ln.strip()
+                             for ln in s["desc"].strip().splitlines() if ln.strip())
+            rows.append("- %s：\n%s" % (head, body))
+        parts.append("【实图】以下是**真跑出来的画面**（识图结果，不是剧本文字）。"
+                     "图上的样子，就是剧本里那几行词的实际效果。\n" + "\n".join(rows))
+        parts.append(
+            "对照图改的四条规矩：\n"
+            "1. 图跑坏了＝剧本里那几个词**锁不住**画面。你要找的是「哪个词把它"
+            "放出来了」（空泛的词、诱导下半身入画的词、让模型自己编姿势的词），"
+            "把它换成能单独锁住画面的一串具体词；**不要**把上面的识图描写抄进 "
+            "`画面:` 行——那等于又加了一遍腿部词，跑出来还是原样。\n"
+            "2. 图上多出来的东西（多出来的人 / 动物耳朵 / 多余的手 / 同一道具"
+            "两份 / 碗里数量不对）在剧本里一定有来源词（`holding another's plate`、"
+            "`drooping ears`、同一只道具写两遍、`in front of viewer`…）。把这些词"
+            "删掉或改成不冲突的写法。\n"
+            "3. 图上**已经对**的地方（景别、桌子占比、道具在谁手里、盘里有什么）"
+            "不要动，只改对不上的格。\n"
+            "4. 图上姿势会被平台判高危的（岔腿、髋部以下全入画、坐在地上、跪趴），"
+            "必须在 `画面:` 里用取景双重锁重写死：`upper body` + `waist up` + "
+            "`<材质> table filling the entire bottom half of the frame` + "
+            "`table edge across the frame bottom`，并删掉所有腿部词与坐具词。")
+    if feedback:
+        parts.append("【作者看完出图后亲口说的】\n" + feedback)
+    return "\n\n".join(parts)
 
 
 def fix_script(brief, text, provider=None, model=None, timeout=None,
                progress=None, issues=None, pov_mode="pov", strict=False,
-               safe_mode=False):
+               safe_mode=False, shots=None, feedback=""):
     """补正一遍剧本：代码出清单（**只做检测**）→ 模型照清单补 → **直接采纳**。
 
     ⚠️ 2026-10-12 用户拍板：**取消准入闸门**。代码的服饰词表盖不全几万种服饰，
@@ -4042,6 +4336,9 @@ def fix_script(brief, text, provider=None, model=None, timeout=None,
       - text：编剧交出的剧本（**原稿**，不是补正过的——重跑要从原稿重来）。
       - issues：不传就现算（`collect_issues`）；传了用传入的（界面重跑时复用）。
       - provider / model：与编剧同一套下拉，不传走全局默认。
+      - shots：实图识图结果 `[{"no": "03", "src": "任务底图", "desc": "机位：…"}]`。
+        给了就按图判对错（见 `fmt_shots`）；不给＝老行为，纯文本补正。
+      - feedback：作者看完出图后自己说的一句话（「03 格腿全画出来了」）。
 
     返回 dict：
       {"text": 采纳后的剧本（没采纳＝原稿一字未动）,
@@ -4060,7 +4357,7 @@ def fix_script(brief, text, provider=None, model=None, timeout=None,
               if issues is None else list(issues))
     out = {"text": text, "issues": issues, "diff": [], "adopted": False,
            "status": "ok", "warnings": [], "audit": [], "skipped": False,
-           "model": ""}
+           "model": "", "shots": []}
     _emit(progress, "补正：%d 处待补" % len(issues)
           if issues else "补正：代码没拦到问题，让补正员全文自审")
     if issues:
@@ -4074,13 +4371,24 @@ def fix_script(brief, text, provider=None, model=None, timeout=None,
         task_sec = ("【问题清单】\n（代码判据没拦到任何问题——但这只说明标签层干净。"
                     "你要自己把全文对照规范审一遍：%s）"
                     % _SELF_AUDIT.get(pov_mode, _SELF_AUDIT["pov"]))
+    shot_sec = fmt_shots(shots, feedback)
+    parts = ["【原始需求】\n%s" % (brief or "（作者没给需求）")]
+    if shot_sec:
+        parts.append(shot_sec)          # 实图在前：先说「图现在长什么样」
+        _emit(progress, "补正：带 %d 张实图的识图结果"
+              % len([s for s in (shots or []) if s.get("desc")]))
+    parts.append(task_sec)              # 再说「代码查出来的清单」
+    parts.append("【编剧交的剧本】\n%s" % text)
     messages = [
         {"role": "system", "content": _fix_system_prompt(pov_mode,
                                                          safe_mode=safe_mode)},
-        {"role": "user", "content":
-            "【原始需求】\n%s\n\n%s\n\n【编剧交的剧本】\n%s"
-            % (brief or "（作者没给需求）", task_sec, text)},
+        {"role": "user", "content": "\n\n".join(parts)},
     ]
+    # 记进返回值 → 落进 fix.json → 界面能回显「补正 AI 到底看见了什么」。
+    # 用户抱怨「听不懂它在干嘛」，看不见它看到了什么就永远没法判断它是不是瞎改。
+    out["shots"] = [{"no": s.get("no") or "", "src": s.get("src") or "实图",
+                     "desc": s.get("desc") or ""}
+                    for s in (shots or []) if (s.get("desc") or "").strip()]
     try:
         with usage.feature("comic"):
             fixed = _strip_preamble(llm.call_llm(messages, provider=provider,
@@ -4180,18 +4488,13 @@ def _chat_system_prompt(pov_mode="pov", safe_mode=False):
         head = ("\n\n以下是 POV 第一人称 · 多角色规则（与编剧同一份，改剧本时同样"
                 "必须遵守；这一话画面里**可以有两位女主**——作者要的双人同框是"
                 "合规的，别按单人 POV 把它删成一个人）：\n\n")
-    elif pov_mode == "pov_v2":
-        rules = _POV_V2_RULES_SECTION
-        head = ("\n\n以下是 POV 第一人称 V2 规则（与编剧同一份，改剧本时同样必须"
-                "遵守；这一话仍是第一人称、画面里仍然只有女主一个人——画外第三方"
-                "只写进 `标签` 旁白，别把他们画进画面，也别把旁白转述改成他们的"
-                "气泡）：\n\n")
-    elif pov_mode == "pov_switch":
+    elif pov_mode == "pov_v3":
         rules = _POV_SWITCH_RULES_SECTION
-        head = ("\n\n以下是 POV 第一人称 · 逐格换人规则（与编剧同一份，改剧本时"
+        head = ("\n\n以下是 POV 第一人称 V3 规则（与编剧同一份，改剧本时"
                 "同样必须遵守；这一话仍是第一人称、画面里每格只有一位女主，"
                 "作者要的「切到另一个人」是**靠翻页换人**实现的——不要为了切换"
-                "把两位写进同一格，也不要删掉 `人物:` 行）：\n\n")
+                "把两位写进同一格，也不要删掉 `人物:` 行；画外第三方只写进 "
+                "`标签` 旁白）：\n\n")
     else:
         rules = _pov_rules_text()
         head = ("\n\n以下是第一人称 POV 视角硬规则（与编剧同一份，改剧本时同样"
@@ -4258,7 +4561,7 @@ def _panel_mismatch_note(panels, orig_panels):
 
 def chat_revise(script, message, brief="", history=None, provider=None,
                 model=None, timeout=None, pov_mode="pov", strict=False,
-                safe_mode=False):
+                safe_mode=False, shots=None):
     """和修订助手聊一句：要么拿回一份改好的剧本，要么拿回一段答复。
 
     采纳判据与补正同一条哲学——**只判格式，不判内容**（用户 2026-10-12 拍板：
@@ -4273,6 +4576,11 @@ def chat_revise(script, message, brief="", history=None, provider=None,
 
     参数 history：此前几轮对话（[{role, content}]），只取文字、不判内容；
     传进来之前由调用方裁好长度。
+
+    参数 shots：实图识图结果（同 `fix_script` 的 shots）。作者常说「03 格那个
+    姿势太怪了，改掉」——没有图，修订助手只能猜「怪」指的是什么，于是把
+    `looking down` 统一改成 `looking at viewer`、把 `sitting still` 改成
+    `sitting upright`（正是餐桌戏新禁词）。给了图它才知道该动哪一个词。
 
     返回 dict：
       {"reply": 给作者看的那段话,
@@ -4295,13 +4603,14 @@ def chat_revise(script, message, brief="", history=None, provider=None,
         if role in ("user", "assistant") and content:
             clean_hist.append({"role": role, "content": content})
 
+    shot_sec = fmt_shots(shots, "")
+    user = "【原始需求】\n%s\n\n%s【当前剧本】%s\n%s\n\n【作者这句话】\n%s" % (
+        brief or "（作者没给需求）", (shot_sec + "\n\n") if shot_sec else "",
+        _script_count_note(script), script, message.strip())
     messages = ([{"role": "system", "content": _chat_system_prompt(
         pov_mode, safe_mode=safe_mode)}]
                 + clean_hist
-                + [{"role": "user", "content":
-                    "【原始需求】\n%s\n\n【当前剧本】%s\n%s\n\n【作者这句话】\n%s"
-                    % (brief or "（作者没给需求）", _script_count_note(script),
-                       script, message.strip())}])
+                + [{"role": "user", "content": user}])
     out = {"reply": "", "script": None, "changed": False, "diff": [],
            "warnings": [], "model": ""}
     try:

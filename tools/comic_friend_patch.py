@@ -553,10 +553,10 @@ def simplify_friend(s):
         </label>
         <span class="spacer" style="flex:1"></span>
         <label id="povModeWrap" style="font-size:12px;white-space:nowrap;color:var(--text-dim)"
-               title="POV 第一人称 V2（默认）：画面里只有女主，许愿者 / 路人只走旁白、不进画面，一格一拍她的反应。POV 第一人称（原版）：老那套硬规则。自由视角：机位由编剧挑。第三人称：双人同框。">
+               title="POV 第一人称 V3（默认）：镜头就是你的眼睛，每格只有一位女主，可以写多位女主、靠翻页换人、旁白转场。POV 多角色：两位女主同框（左右站位锁死，实测仅限两位）。自由视角：机位由编剧挑。第三人称：双人同框。">
           <select id="povMode" style="width:auto" onchange="rememberPovMode()">
-            <option value="pov_v2">POV 第一人称 V2（默认）</option>
-            <option value="pov">POV 第一人称（原版）</option>
+            <option value="pov_v3">POV 第一人称 V3（默认）</option>
+            <option value="pov_multi">POV 多角色（两位同框）</option>
             <option value="free">自由视角（自选机位）</option>
             <option value="third">第三人称（双人同框）</option>
           </select>

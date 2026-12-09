@@ -1251,19 +1251,23 @@ class PromptTest(unittest.TestCase):
         self.assertIn("blue pleated skirt", f)
 
     def test_fix_prompt_audits_composition_occlusion(self):
-        """补正员要审构图与遮挡（2026-12-06 用户拍板）。
+        """补正员要审构图与遮挡（2026-12-06 用户拍板，2026-12-08 按实拍改口径）。
 
         现场：用户要「面对面坐、画面下半部分全是桌子、不露腿」，补正员没动，
-        出图把女生的腿和短裤画了出来（`upper body` 配了 `blue sports shorts`，
-        模型为了露出短裤把画面拉远）。根因是模型不认自然语言长句，而补正员的
-        权限里没有「构图改写」这一类。这条钉住新加的那一节。
+        出图把女生的腿和短裤画了出来。根因是模型不认自然语言长句，而补正员的
+        权限里没有「构图改写」这一类。这条钉住新加的那一节——口径已按两次
+        实拍纠错换成「占满下半幅 + 零腿部词」。
         """
         f = comic_agent._fix_system_prompt()
         self.assertIn("构图与遮挡审计", f)
         self.assertIn("被前景完全挡住", f)
-        self.assertIn("filling the bottom of the frame", f)
+        # 要说「占满下半幅」，不能再是旧口径「桌沿在底部」
+        self.assertIn("filling the entire bottom half of the frame", f)
         self.assertIn("sitting across the table from viewer", f)
-        self.assertIn("legs, thighs, bare legs, knees", f)
+        # 腿部词整串列为禁词
+        for kw in ("`legs`", "`knees`", "`closed legs`", "`knees together`",
+                   "`sitting upright`", "`thighs`", "`bare legs`"):
+            self.assertIn(kw, f)
         # 例外必须带边界：只改这一格画面行，账本与后续格照旧，不算换装
         self.assertIn("只改这一格的 `画面:` 行", f)
         self.assertIn("不算换装", f)
@@ -2227,9 +2231,9 @@ class PovV2ModeTest(unittest.TestCase):
                       comic_agent._POV_RULES_SECTION)
 
     def test_v2_inherits_and_appends_three_rules(self):
-        p = comic_agent._system_prompt(3, pov_mode="pov_v2")
+        p = comic_agent._system_prompt(3, pov_mode="pov_v3")
         # 规则 14–20 原样继承（抽查几处只有原文才有的句子）
-        self.assertIn("POV 第一人称 V2 硬规则", p)
+        self.assertIn("逐格换人硬规则", p)
         for kw in ("pov hands", "female_pov", "1other", "镜头就是「我」的眼睛"):
             self.assertIn(kw, p)
         # 三条新口径各自的内核都在
@@ -2241,7 +2245,7 @@ class PovV2ModeTest(unittest.TestCase):
         self.assertIn("camisole", p)
 
     def test_v2_keeps_spec_and_adds_chapter(self):
-        spec = comic_agent._story_spec_text("pov_v2")
+        spec = comic_agent._story_spec_text("pov_v3")
         self.assertIn("十一、镜头人称", spec)      # POV 章节不裁
         self.assertIn("十一·V2", spec)             # 追加了 V2 章
         self.assertIn("画外第三方不进画面", spec)
@@ -2250,12 +2254,14 @@ class PovV2ModeTest(unittest.TestCase):
         self.assertNotIn("十一、镜头人称", comic_agent._story_spec_text("free"))
 
     def test_check_flags_offstage_bubble_and_stray_other(self):
-        ok, why = comic_agent.check(self.OK, 1, pov_mode="pov_v2")
+        # self.OK 是按 V2 口径写的稿子，没有 `人物:` 行；V3 多了这道要求，所以
+        # "干净稿不误报"用原版档验，V3 只验被污染的那两本会不会被抓住。
+        ok, why = comic_agent.check(self.OK, 1, pov_mode="pov")
         self.assertTrue(ok, why)
-        ok, why = comic_agent.check(self.OFFSTAGE_BUBBLE, 1, pov_mode="pov_v2")
+        ok, why = comic_agent.check(self.OFFSTAGE_BUBBLE, 1, pov_mode="pov_v3")
         self.assertFalse(ok)
         self.assertIn("画外第三方", why)
-        ok2, why2 = comic_agent.check(self.STRAY_OTHER, 1, pov_mode="pov_v2")
+        ok2, why2 = comic_agent.check(self.STRAY_OTHER, 1, pov_mode="pov_v3")
         self.assertFalse(ok2)
         self.assertIn("1other", why2)
 
@@ -2269,7 +2275,7 @@ class PovV2ModeTest(unittest.TestCase):
                   comic_agent.collect_issues(self.STRAY_OTHER, pov_mode="pov")}
         self.assertNotIn("stray_other", kinds2)
         v2 = {i["kind"] for i in
-              comic_agent.collect_issues(self.STRAY_OTHER, pov_mode="pov_v2")}
+              comic_agent.collect_issues(self.STRAY_OTHER, pov_mode="pov_v3")}
         self.assertIn("stray_other", v2)
 
     def test_offstage_bubbles_detector(self):
@@ -2282,11 +2288,134 @@ class PovV2ModeTest(unittest.TestCase):
 
     def test_fix_and_chat_prompt_follow_v2(self):
         for fn in (comic_agent._fix_system_prompt, comic_agent._chat_system_prompt):
-            v2 = fn("pov_v2")
+            v2 = fn("pov_v3")
             self.assertIn("21V2", v2)
             self.assertIn("画外第三方", v2)
             # 原档对照：不许被污染
             self.assertNotIn("21V2", fn("pov"))
+
+
+class TableSceneTest(unittest.TestCase):
+    """餐桌戏构图（2026-12-08 两次实拍纠错后写死）。
+
+    第一版判据要求「`eye level` + `closed legs` + `knees together` 管住腿」，
+    照它写的下一稿**五格全露腿**。用户拿一支成片合格的样本（食堂戏）对照，
+    两版唯一的差别是：赢的那版**一个腿部词都没写**，输的那版满篇
+    `sitting upright, closed legs, knees together`；两版都写了短裤。
+
+    所以判据改成：
+      ① 规则段 30S 与规范章十一·S §6 给出「`upper body` + `waist up` + 桌子
+         占满下半幅 + 零腿部词」这套写法，并明确点名禁词；
+      ② 代码判据只卡「会不会露腿」：餐桌格缺 `upper body` / `waist up`，或出现
+         任何腿部词（含 `closed legs` / `knees together`）就报；
+         非餐桌格一律放行。
+    合格样本用用户认可的成片原样抄，一个字不改。
+    """
+
+    # 2026-12-08 《生姜牛肉》01 格——成片五格全无腿，用户亲自认定的合格形态。
+    APPROVED = ("pov, 1girl, solo, upper body, waist up, "
+                "sitting across the table from viewer, black hair, twintails, "
+                "hair over one eye, blue eyes, white sports shirt with red collar "
+                "trim, blue sports shorts, cafeteria table filling the entire "
+                "bottom half of the frame, table edge across the frame bottom, "
+                "plate of potato and beef stew, two bowls of rice, chopsticks, "
+                "cheerful smile, looking at viewer, warm fluorescent lighting")
+
+    FAILED_01 = ("safe, 1girl, solo, pov, black hair, twintails, hair over one "
+                 "eye, blue eyes, white loose cotton t-shirt, light grey long "
+                 "pants, sitting on a wooden chair at the wooden dining table, "
+                 "holding chopsticks, looking at viewer, warm lamp light, "
+                 "upper body, table edge at the bottom of the frame")
+
+    # 《妹妹的减肥计划》01 格——写满坐姿词的那一版，成片整条大腿露在桌外。
+    FAILED_POSE_WORDS = ("safe, 1girl, solo, pov, black hair, twintails, "
+                         "hair over one eye, blue eyes, cream loose hoodie, "
+                         "light grey home shorts, sitting upright, closed legs, "
+                         "knees together, facing the viewer, across the table "
+                         "from the viewer, white ceramic bowl on the table, "
+                         "warm lamp light, upper body, eye level, wooden table "
+                         "edge at the bottom of the frame")
+
+    def _script(self, scene):
+        return ("# 标题：x\n\n## 01\n人物: 妹妹\n画面: " + scene +
+                "\n气泡: （女）哥\n标签1: x\n标签2: y\n")
+
+    def test_v3_rules_carry_the_hard_recipe(self):
+        p = comic_agent._system_prompt(3, pov_mode="pov_v3")
+        self.assertIn("30S", p)
+        for kw in ("upper body", "waist up",
+                   "filling the entire bottom half of the frame",
+                   "零腿部词", "closed legs", "sitting sideways"):
+            self.assertIn(kw, p)
+
+    def test_spec_chapter_carries_the_recipe(self):
+        for kw in ("餐桌戏：面对面", "waist up", "bottom half of the frame",
+                   "餐桌戏合格句式"):
+            self.assertIn(kw, comic_agent._SPEC_POV_SWITCH)
+        # 这一章要真的被拼进 V3 的规范全文（注入给补正员 / 修订助手）
+        self.assertIn("餐桌戏：面对面",
+                      comic_agent._story_spec_text("pov_v3"))
+
+    def test_original_pov_stays_clean(self):
+        p = comic_agent._system_prompt(3, pov_mode="pov")
+        self.assertNotIn("30S", p)
+        self.assertNotIn("bottom half of the frame", p)
+        # 判据也不许挂到原档：它规则里没这条，报了也无从修
+        kinds = [i["kind"] for i in comic_agent.collect_issues(
+            self._script(self.FAILED_01), pov_mode="pov")]
+        self.assertNotIn("table_scene", kinds)
+
+    def test_approved_sample_passes(self):
+        self.assertEqual(
+            comic_agent.table_scene_composition(self._script(self.APPROVED)), [])
+
+    def test_failed_panel_flags_pants_and_missing_waist_up(self):
+        got = comic_agent.table_scene_composition(self._script(self.FAILED_01))
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0][0], "01")
+        self.assertIn("long pants", got[0][1])
+        self.assertIn("waist up", got[0][1])
+
+    def test_pose_words_are_flagged_not_blessed(self):
+        """`closed legs` / `knees together` 从「安全词」翻成禁词。
+
+        旧版代码先把它们从探针里抹掉再检查，等于主动放行——这正是照旧规则
+        写出来的稿子全露腿、而判据全绿灯的原因。
+        """
+        got = comic_agent.table_scene_composition(
+            self._script(self.FAILED_POSE_WORDS))
+        self.assertEqual(len(got), 1)
+        msg = got[0][1]
+        for kw in ("closed legs", "knees", "sitting upright"):
+            self.assertIn(kw, msg)
+
+    def test_side_sitting_and_spread_legs_flagged(self):
+        s = ("safe, 1girl, solo, pov, black hair, long pants, "
+             "sitting sideways, spread legs, "
+             "table edge at the bottom of the frame")
+        got = comic_agent.table_scene_composition(self._script(s))
+        msg = got[0][1]
+        for kw in ("sitting sideways", "spread legs", "upper body", "waist up"):
+            self.assertIn(kw, msg)
+
+    def test_non_table_scene_is_ignored(self):
+        s = ("safe, 1girl, solo, pov, black hair, standing in the hallway, "
+             "upper body, waist up")
+        self.assertEqual(
+            comic_agent.table_scene_composition(self._script(s)), [])
+
+    def test_issues_list_reports_table_scene(self):
+        kinds = [i["kind"] for i in comic_agent.collect_issues(
+            self._script(self.FAILED_01), pov_mode="pov_v3")]
+        self.assertIn("table_scene", kinds)
+
+    def test_safe_mode_covers_seated_posture(self):
+        s = comic_agent._SAFE_MODE_SECTION
+        for kw in ("waist up", "filling the entire bottom",
+                   "sitting sideways", "full body"):
+            self.assertIn(kw, s)
+        # 坐姿词明确列为「别写」，不是「要写」
+        self.assertIn("别写", s)
 
 
 class ThirdViewModeTest(unittest.TestCase):

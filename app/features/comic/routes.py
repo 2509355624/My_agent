@@ -261,16 +261,20 @@ def _comfy_state():
 # 的请求，那时前端不一定会把模式带上。不读这个文件，补正员会拿着 POV 硬规则把
 # 作者刚写好的双人剧本又改回单人——这是模式切换最容易踩的坑。
 # 三档：pov 全篇第一人称 / free 机位自选 / third 第三人称旁观（双人为常态）。
-# 2026-12-01 加 pov_multi（第一人称多角色）；2026-12-05 加 pov_v2（第一人称 V2：
-# 原规则原样继承 + 画外第三方走旁白 + 反应向 + 服饰锚）；2026-12-06 加 pov_switch
-# （第一人称逐格换人：多女主名册，每格只有一位，翻页切换）。**pov 那档一个字
-# 没动**，用户明确要求「不想动原来那套」，所以新口径一律只做新增档位。
-_POV_MODES = ("pov", "free", "third", "pov_multi", "pov_v2", "pov_switch")
+# 2026-12-01 加 pov_multi（第一人称多角色）；2026-12-08 把原 pov_v2（V2：画外
+# 第三方走旁白）+ pov_switch（逐格换人）合并成 pov_v3 并设为默认档。**pov 那档
+# 一个字没动**——用户明确要求「不想动原来那套」，留它作对照基线，界面上灰选。
+_POV_MODES = ("pov", "free", "third", "pov_multi", "pov_v3")
 
-# 默认档（2026-12-05 用户拍板）：新任务不选就是 V2；原 `pov`（V1）仍可显式选回来。
-_DEFAULT_POV_MODE = "pov_v2"
-# 老任务的兜底：它们没有 mode.json，可它们确实是 V1 剧本——不能按新默认读成 V2，
-# 否则「重新补正」「修订助手」会拿 V2 规则去改一本 V1 的稿子。
+# 旧 id → 新 id。2026-12-08 合并前的两个档位名，历史 mode.json 里还留着；
+# 不映射的话补正 / 修订会拿错误的规则段去改旧稿。
+_POV_MODE_ALIASES = {"pov_v2": "pov_v3", "pov_switch": "pov_v3"}
+
+# 默认档（2026-12-08 用户拍板）：新任务不选就是 V3；原 `pov`（V1）仍可显式传回来
+# （界面上灰掉不可选，但代码路径留着，专门用来对照排查）。
+_DEFAULT_POV_MODE = "pov_v3"
+# 老任务的兜底：它们没有 mode.json，可它们确实是 V1 剧本——不能按新默认读成 V3，
+# 否则「重新补正」「修订助手」会拿 V3 规则去改一本 V1 的稿子。
 _LEGACY_POV_MODE = "pov"
 
 # 画风卡的进程内缓存（见 `_channel_cards`）：49 个渠道 × 读 md 太重。
@@ -281,11 +285,16 @@ _CHANNEL_CARDS_TTL = 60
 def _norm_pov_mode(v, default=_DEFAULT_POV_MODE):
     """归一成一个合法模式；没传 / 认不出就用 `default`。
 
+    `pov_v2` / `pov_switch`（2026-12-08 合并前的旧 id）先按别名映射成 `pov_v3`，
+    否则历史 mode.json 里的旧值会被当成"认不出"丢给 default，读任务目录时会变成
+    原 `pov` 的规则段——补正 / 修订就改错口径了。
+
     两个调用点的默认值**故意不同**，别合并：
-      - POST /api/comic/script 带来的值 → 新任务默认 `pov_v2`；
+      - POST /api/comic/script 带来的值 → 新任务默认 `pov_v3`；
       - 读任务目录 mode.json → 缺文件 / 坏 JSON 退回 `pov`（那些稿子就是 V1）。
     """
     v = str(v or "").strip().lower()
+    v = _POV_MODE_ALIASES.get(v, v)
     return v if v in _POV_MODES else default
 
 
@@ -1555,6 +1564,117 @@ def api_comic_resume():
     return jsonify({"ok": True, "phase": kind, "panels": len(task.panels)})
 
 
+# ── 实图：让补正 / 修订看见真实出图结果（2026-12-08）─────────────────
+#
+# 用户实报：「补正 AI 看不到那个图，它就一直反问我」「03 格这个姿势上去直接
+# 就给封了」「越改越乱」。补正只吃文字，于是把「她让出的是鸡腿」读成「整盘空
+# 了」，两次把 `plate of white rice` 删成 `empty plate`——它没有眼睛，只能猜。
+#
+# 这里把两条来源的图先过识图（`comic_agent.describe_shot` → `vision.describe`），
+# 再把文字交给补正：
+#   1. 任务里已经跑出来的底图 `raw/NN_raw.png` —— 用户的真实动线是「先出图，
+#      看着不对，再回来点重新补正」，所以重跑补正默认自动带上；
+#   2. 作者刚贴进来的截图（Ctrl+V / 选文件）—— 整屏截图、拼图、别人的成片都行。
+#
+# 识图是串行的一次几秒到几十秒，所以限张数、限单张超时；单张失败只记 warning
+# 继续跑，绝不因为「有一张没识出来」让整轮补正挂掉。
+
+_SHOT_MAX = 6          # 一次最多识 6 张：再多要等到天荒地老，收益也递减
+_SHOT_TIMEOUT = 90     # 单张识图上限（秒）
+
+
+def _shot_files(path):
+    """任务里已经出好的底图：[(格号, 绝对路径)]，按格号排序。"""
+    raw_dir = os.path.join(path, "raw")
+    out = []
+    if not os.path.isdir(raw_dir):
+        return out
+    for name in sorted(os.listdir(raw_dir)):
+        if not name.endswith("_raw.png"):
+            continue
+        out.append((name.split("_", 1)[0], os.path.join(raw_dir, name)))
+    return out
+
+
+def _safe_refs(path, refs):
+    """把前端传来的 refs 钉死在任务目录里 —— 别让它变成「读任意本机文件」。"""
+    root = os.path.abspath(path)
+    out = []
+    for r in (refs or []):
+        fp = os.path.abspath(os.path.join(root, str(r)))
+        try:
+            if os.path.commonpath([root, fp]) != root:
+                continue
+        except (OSError, ValueError):        # 跨盘符 commonpath 会抛 ValueError
+            continue
+        if os.path.isfile(fp):
+            out.append(fp)
+    return out
+
+
+def _collect_shots(path, refs=None, use_raw=True):
+    """实图 → `[{no, src, desc}]` + 提示语。返回 (shots, warns)，不抛异常。"""
+    items = []
+    if use_raw:
+        for no, fp in _shot_files(path):
+            items.append((no, "任务底图", fp))
+    listed = _safe_refs(path, refs)
+    for i, fp in enumerate(listed, 1):
+        items.append(("", "作者贴的截图 %d" % i, fp))
+    shots, warns = [], []
+    if len(items) > _SHOT_MAX:
+        warns.append("实图只识了前 %d 张（一共 %d 张）"
+                     % (_SHOT_MAX, len(items)))
+        items = items[:_SHOT_MAX]
+    for no, src, fp in items:
+        who = ("格 " + no) if no else src
+        try:
+            with open(fp, "rb") as f:
+                desc = comic_agent.describe_shot(f.read(), timeout=_SHOT_TIMEOUT)
+        except Exception as exc:             # 识图超时 / 额度 / 格式坏
+            comic.log.warning("实图识图失败 %s（%s）：%s", who,
+                              os.path.basename(fp), exc)
+            warns.append("%s 的实图没识出来（%s），这格还是瞎的" % (who, exc))
+            continue
+        desc = (desc or "").strip()
+        if not desc:
+            warns.append("%s 的实图识图返回空，这格还是瞎的" % who)
+            continue
+        shots.append({"no": no, "src": src, "desc": desc})
+        comic.log.info("实图识图 %s（%s）：%s", who, src, desc[:120])
+    return shots, warns
+
+
+@bp.route("/api/comic/fix_ref", methods=["POST"])
+def api_comic_fix_ref():
+    """收补正实图：作者 Ctrl+V / 选文件贴上来的截图存进任务目录，返回相对路径。
+
+    为什么单独一个端点，不把 base64 塞进 /fix 的 JSON：整屏截图 2~4MB，base64
+    再涨三成，一次传两三张很容易在反代层就把请求撑断；multipart 走
+    `_save_upload` 还顺便转成 PNG 并校验「这到底是不是图」。
+    """
+    try:
+        path = _task_dir(request.form.get("task"))
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 404
+    files = [f for f in request.files.getlist("file") if f and f.filename]
+    if not files:
+        return jsonify({"ok": False, "error": "没收到图片"}), 400
+    ref_dir = os.path.join(path, "refs")
+    stamp = time.strftime("%m%d_%H%M%S")
+    refs = []
+    for i, fs in enumerate(files[:_SHOT_MAX], 1):
+        name = "shot_%s_%d.png" % (stamp, i)
+        try:
+            _save_upload(fs, os.path.join(ref_dir, name))
+        except Exception as exc:             # 不是图 / 坏了 / 写不进去
+            return jsonify({"ok": False,
+                            "error": "这张图读不出来（%s）" % exc}), 400
+        refs.append("refs/" + name)
+    comic.log.info("补正实图已收 %d 张 → %s", len(refs), os.path.basename(path))
+    return jsonify({"ok": True, "refs": refs})
+
+
 @bp.route("/api/comic/fix", methods=["POST"])
 def api_comic_fix():
     """重跑补正：**从编剧原稿（script_original.md）重来一遍**，直接落地。
@@ -1566,6 +1686,11 @@ def api_comic_fix():
 
     异步跑（补正实测 9~80 秒，同步会堵死槽位轮询），前端轮询 /status 看结果——
     状态里带 fix.json。
+
+    **实图（2026-12-08）**：请求体可带 `refs`（/fix_ref 上传回来的截图相对路径）、
+    `feedback`（作者看完图说的一句话）、`use_raw`（默认 true，自动带上任务里已出
+    的底图）。带了图就先识图，识图结果连同作者原话一起进提示词——补正终于能看见
+    「自己改出来的东西到底长什么样」，而不是靠猜。
     """
     data = request.get_json(silent=True) or {}
     qq = _qq()
@@ -1594,12 +1719,46 @@ def api_comic_fix():
                         "error": "这个任务没存原始需求（老目录缺 brief.txt），"
                                  "请在请求里带上 brief"}), 400
 
+    # 实图（2026-12-08）：`refs` 是 /fix_ref 上传回来的相对路径；`feedback` 是
+    # 作者看完图自己说的一句人话；`use_raw` 默认开——任务里已出的底图自动带上。
+    refs = data.get("refs") or []
+    if isinstance(refs, str):           # 前端只传一张时容易退化成字符串
+        refs = [refs]
+    feedback = str(data.get("feedback") or "").strip()
+    use_raw = data.get("use_raw")
+    if use_raw is None:
+        # 站主默认带上（他的真实动线就是「先出图，再回来重跑补正」）；群友默认
+        # 不带——识图花的是站主的 key，不给他们自动烧额度，想看图就自己贴截图。
+        use_raw = not qq
+    else:
+        use_raw = bool(use_raw)
+
+    # 识图只做一次：_friend_llm 在官方失败时会再调一遍 _fix_once，识图重跑一遍
+    # 既慢又白花钱，所以结果缓存在这个 dict 里。
+    _shot_cache = {}
+
+    def _shots():
+        if "v" not in _shot_cache:
+            _shot_cache["v"] = _collect_shots(path, refs, use_raw)
+        return _shot_cache["v"]
+
     def _fix_once(provider_, model_, strict_):
-        return comic_agent.fix_script(
+        shots, warns = _shots()
+        fix = comic_agent.fix_script(
             brief, original, provider=provider_, model=model_, strict=strict_,
             progress=lambda m: comic.log.info("[comic-fix] %s", m),
             pov_mode=_read_pov_mode(path),
-            safe_mode=_read_safe_mode(path))
+            safe_mode=_read_safe_mode(path),
+            shots=shots, feedback=feedback)
+        # 兜一道：`fix_script` 在「调用失败 / 返回空 / 解析不出」这些早退路径上
+        # 还没写 shots，而用户最想看的恰恰是「它到底是看着什么把活干砸的」。
+        if shots and not fix.get("shots"):
+            fix["shots"] = [{"no": s.get("no") or "",
+                             "src": s.get("src") or "实图",
+                             "desc": s.get("desc") or ""} for s in shots]
+        if warns:
+            fix["warnings"] = list(fix.get("warnings") or []) + warns
+        return fix
 
     def _work():
         charged = False
@@ -2154,6 +2313,18 @@ def api_comic_chat_revise():
             brief = f.read().strip()
     history = _read_chat_history(path)
 
+    # 实图：只吃作者主动贴的截图，**不自动带底图**——改稿多数是「女主加长发」这种
+    # 跟画面无关的小修，每句话都先识 5 张图会把一次聊天拖到两分钟。
+    refs = data.get("refs") or []
+    if isinstance(refs, str):
+        refs = [refs]
+    _shot_cache = {}
+
+    def _shots():
+        if "v" not in _shot_cache:
+            _shot_cache["v"] = _collect_shots(path, refs, False)
+        return _shot_cache["v"]
+
     # 结算：中转站路径没扣过账；官方代充路径扣了 1 次，但「修订助手真的改了
     # 剧本才扣」的口径保留——反问/答疑/落地失败都退回去。扣发生在 _work 线程里
     #（中转站挂了才知道要走官方），原子的 quota RLock 保证并发扣不超。
@@ -2185,12 +2356,20 @@ def api_comic_chat_revise():
             _CHAT_JOBS.pop(k, None)
 
     def _chat_once(provider_, model_, strict_):
-        return comic_agent.chat_revise(script, message, brief=brief,
-                                       history=history[-8:],   # 最近 4 轮够用了
-                                       provider=provider_, model=model_,
-                                       strict=strict_,
-                                       pov_mode=_read_pov_mode(path),
-                                       safe_mode=_read_safe_mode(path))
+        # 实图（2026-12-08）：作者贴了截图就带上——“03 格那个姿势太怪了”这种话
+        # 没图的话修订助手只能猜，实测把 `looking down` 统一改成 `looking at
+        # viewer`、`sitting still` 改成 `sitting upright`（正好是餐桌戏禁词）。
+        shots, warns = _shots()
+        r = comic_agent.chat_revise(script, message, brief=brief,
+                                    history=history[-8:],   # 最近 4 轮够用了
+                                    provider=provider_, model=model_,
+                                    strict=strict_,
+                                    pov_mode=_read_pov_mode(path),
+                                    safe_mode=_read_safe_mode(path),
+                                    shots=shots)
+        if warns:
+            r["warnings"] = list(r.get("warnings") or []) + warns
+        return r
 
     def _work():
         if qq:
