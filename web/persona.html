@@ -734,6 +734,26 @@
     line-height: 1.6; }
   .pnote b { color: var(--accent); font-weight: 500; }
 
+  /* 「已经发生的事」折叠（2026-12-07）：长档这条列表会堆到几十条，
+     把下面的状态栏挤出可视区。默认收起、开合记 localStorage；
+     标题旁标条数，收起时也知道里面有没有；列表底部再放一个收起按钮，
+     滚到底就能收，不用往回找标题。 */
+  .his { margin: 10px 0 4px; }
+  .his-head { display: flex; align-items: center; gap: 6px; cursor: pointer;
+    padding: 4px 0; user-select: none; -webkit-tap-highlight-color: transparent; }
+  .his-head .k { flex: 1 1 auto; font-size: 11px; color: var(--text-mute); }
+  .his-count { flex: none; font-size: 10px; color: var(--text-dim); }
+  .his-toggle { flex: none; font: inherit; font-size: 11px; line-height: 1;
+    color: var(--accent); background: transparent;
+    border: 1px solid var(--accent); border-radius: 10px;
+    padding: 3px 9px; cursor: pointer; white-space: nowrap; }
+  .his-toggle:hover { background: var(--accent-dim); }
+  .his-body { display: none; padding-top: 4px; }
+  .his.open .his-body { display: block; }
+  .his-foot { margin-top: 6px; text-align: center; }
+  .his-foot .his-toggle { color: var(--text-mute); border-color: var(--border); }
+  .his-foot .his-toggle:hover { color: var(--accent); border-color: var(--accent); }
+
   /* ─── 攻略模式（好感度）── */
   /* 气泡下方的状态行：档位名是重点，增减跟着走一条 */
   .aff { font-size: 11.5px; color: var(--text-mute); margin-top: 5px;
@@ -3710,17 +3730,82 @@ function renderPanel(a, p) {
     head.appendChild(hb); body.appendChild(head);
     if (p.relationDesc) line(p.relationDesc, true);
 
-    sec("已经发生的事");
-    if (p.contacts && p.contacts.length) {
-      p.contacts.forEach(function (c) {
+    // ── 「已经发生的事」折叠（2026-12-07）──
+    // 长档这条列表会一直堆到几十条，把下面的状态栏挤出可视区。默认收起，
+    // 开合记 localStorage；标题旁标条数，收起时也知道里面有没有；
+    // 列表底部再放一个收起按钮，滚到底就能收，不用往回找标题。
+    const HIS_KEY = "persona_v2_history_open";
+    const his = document.createElement("div");
+    his.className = "his";
+    const hisHead = document.createElement("div");
+    hisHead.className = "his-head";
+    hisHead.setAttribute("role", "button");
+    hisHead.tabIndex = 0;
+    const hisTitle = document.createElement("span");
+    hisTitle.className = "k";
+    hisTitle.textContent = "已经发生的事";
+    const hisCount = document.createElement("span");
+    hisCount.className = "his-count";
+    const hisBtn = document.createElement("button");
+    hisBtn.type = "button";
+    hisBtn.className = "his-toggle";
+    hisHead.appendChild(hisTitle);
+    hisHead.appendChild(hisCount);
+    hisHead.appendChild(hisBtn);
+    const hisBody = document.createElement("div");
+    hisBody.className = "his-body";
+    his.appendChild(hisHead);
+    his.appendChild(hisBody);
+    body.appendChild(his);
+
+    const contacts = (p.contacts && p.contacts.length) ? p.contacts : [];
+    hisCount.textContent = contacts.length ? contacts.length + " 条" : "";
+    let footBtn = null;
+    if (contacts.length) {
+      contacts.forEach(function (c) {
         let t = "第" + (c.day | 0) + "天 · " + (c.place || "当时的地方")
           + " · " + (c.cause || "自然发生的") + "：" + (c.excerpt || "");
         if (c.first) t += "（第一次）";
-        line(t, false);
+        const d = document.createElement("div");
+        d.style.cssText = "font-size:12px;line-height:1.7;color:var(--text)";
+        d.textContent = t;
+        hisBody.appendChild(d);
       });
+      const foot = document.createElement("div");
+      foot.className = "his-foot";
+      footBtn = document.createElement("button");
+      footBtn.type = "button";
+      footBtn.className = "his-toggle";
+      footBtn.textContent = "收起 ▴";
+      foot.appendChild(footBtn);
+      hisBody.appendChild(foot);
     } else {
-      line("还没有超出客套的接触。", true);
+      const d = document.createElement("div");
+      d.style.cssText = "font-size:12px;line-height:1.7;color:var(--text-dim)";
+      d.textContent = "还没有超出客套的接触。";
+      hisBody.appendChild(d);
     }
+
+    const setHisOpen = function (on, remember) {
+      his.classList.toggle("open", on);
+      hisBody.style.display = on ? "" : "none";
+      hisBtn.textContent = on ? "收起 ▴" : "展开 ▾";
+      if (remember) {
+        try { localStorage.setItem(HIS_KEY, on ? "1" : "0"); } catch (e) {}
+      }
+    };
+    let hisOpen = false;
+    try { hisOpen = localStorage.getItem(HIS_KEY) === "1"; } catch (e) {}
+    setHisOpen(hisOpen, false);
+    const toggleHis = function () {
+      setHisOpen(hisBody.style.display === "none", true);
+    };
+    hisHead.addEventListener("click", toggleHis);
+    hisHead.addEventListener("keydown", function (e) {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleHis(); }
+    });
+    hisBtn.addEventListener("click", function (e) { e.stopPropagation(); toggleHis(); });
+    if (footBtn) footBtn.addEventListener("click", toggleHis);
     const cur = document.createElement("div");
     cur.style.cssText = "font-size:12px;padding:5px 0 2px;color:var(--text)";
     cur.textContent = "现在到这一步：";

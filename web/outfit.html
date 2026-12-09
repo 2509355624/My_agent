@@ -97,7 +97,8 @@
   @media (max-width: 560px) {
     .wrap { padding: 14px 12px 30px; }
     .card { padding: 12px; }
-    .pair { gap: 8px; }          /* 两张图并排，别逼用户上下滑着对比 */
+    /* 手机端两张图上下单列，各占满宽；桌面端仍左右并排 */
+    .pair { grid-template-columns: 1fr; gap: 10px; }
     .slot .ph { padding: 8px; font-size: 11.5px; }
     .slot .ph b { font-size: 13px; margin-bottom: 3px; }
   }
@@ -136,8 +137,7 @@
     <input type="file" id="fileA" accept="image/*">
     <input type="file" id="fileB" accept="image/*">
     <div class="poses" id="posePick">
-      <div class="head">选一张<b>白模姿势卡</b>当目标姿势（卡里没有的姿势可以点左框自己传白模，
-        <b>别传真人照</b>——模型会把那个人拼进画面）。</div>
+      <div class="head">选一张<b>白模姿势卡</b>当目标姿势（用白模素体，别用真人照——模型会把那个人拼进画面）。</div>
       <div class="grid" id="poseGrid"></div>
     </div>
     <p class="tip" id="pairTip"><b>左：来源；右：被换的人。</b></p>
@@ -261,6 +261,8 @@
     $("slot" + slot.toUpperCase()).addEventListener("click", function(e){
       if(e.target.classList.contains("clr")) return;
       if(busy) return;
+      // 姿势模式左槽只从下方白模网格选卡，不再点开文件选择传白模
+      if(slot === "a" && mode === "pose") return;
       pick(slot);
     });
     $("file" + slot.toUpperCase()).addEventListener("change", function(e){
@@ -288,6 +290,8 @@
       if(/^image\//.test(items[i].type)){
         var f = items[i].getAsFile();
         var slot = !files.a ? "a" : (!files.b ? "b" : "b");
+        // 姿势模式左槽只收白模卡，粘贴图不进左槽，落到右槽（被换的人）
+        if(mode === "pose" && slot === "a") slot = "b";
         onFile(slot, f); e.preventDefault(); return;
       }
     }
@@ -299,6 +303,14 @@
   // 姿势源必须是白模素体，真人图会被模型当成「要画的人」拼进去（实测结论）。
   function syncMode(){
     var isPose = mode === "pose";
+    // 切回换衣服：复位姿势模式留下的白模选择，左槽回到上传来源图
+    if(!isPose && poseId){
+      poseId = ""; files.a = null;
+      document.querySelectorAll(".pcell").forEach(function(x){ x.classList.remove("on"); });
+      var ia = $("imgA"); ia.classList.add("hidden"); ia.src = "";
+      var sa = $("slotA"); sa.classList.remove("has");
+      sa.querySelector(".ph").style.display = "";
+    }
     $("posePick").classList.toggle("show", isPose);
     $("pairTip").innerHTML = isPose
       ? "<b>左：白模姿势卡；右：要换姿势的人（全身图最准）。</b>"
@@ -306,7 +318,7 @@
     var sa = $("slotA");
     sa.querySelector(".badge").textContent = isPose ? "图 1 · 姿势卡" : "图 1 · 来源";
     sa.querySelector(".ph").innerHTML = isPose
-      ? "<b>姿势卡</b>下面选一张，或点这里传白模"
+      ? "<b>姿势卡</b>下面选一张白模"
       : "<b>来源</b>点这里选图";
     if(isPose && !poseLoaded) loadPoses();
     refresh();
@@ -334,6 +346,10 @@
           d.addEventListener("click", function(){ if(!busy) pickPose(p, d); });
           g.appendChild(d);
         });
+        // 默认预选第一张白模卡：用户只需再传右槽原图即可
+        if(!poseId && j.poses.length){
+          pickPose(j.poses[0], g.firstChild);
+        }
       })
       .catch(function(){ poseLoaded = false; });
   }

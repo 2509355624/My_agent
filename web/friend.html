@@ -124,6 +124,11 @@
     margin: -2px 0 9px; }
   .pquota b { color: var(--text-dim); font-weight: 600; }
 
+  /* 内联起名条：不依赖浏览器原生 prompt（手机 QQ 内置 WebView 会吞掉弹窗） */
+  .namer { margin: 2px 0 4px; }
+  .namer-btns { display: flex; gap: 8px; margin-top: 8px; }
+  .namer-btns .btn { flex: 1; }
+
   .sw { display: flex; align-items: center; gap: 8px; font-size: 12px;
     color: var(--text-dim); cursor: pointer; margin-top: 10px; }
   .sw input { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; }
@@ -305,6 +310,15 @@
       </div>
       <div class="pquota" id="presetQuota"></div>
       <div class="chips" id="presetList"></div>
+      <div class="namer" id="namer" hidden>
+        <input type="text" id="namerInput" maxlength="16"
+               placeholder="预设名字（1~16 个字）" autocomplete="off">
+        <div class="namer-btns">
+          <button class="btn sm primary" id="namerOk">保存</button>
+          <button class="btn sm" id="namerCancel">取消</button>
+        </div>
+        <div class="msg" id="namerMsg"></div>
+      </div>
       <div class="msg" id="presetMsg"></div>
     </div>
 
@@ -370,7 +384,7 @@
   var $ = function (id) { return document.getElementById(id); };
   var state = { qq: '', slots: [], presets: [], quota: null, prefix: 'zdy-',
     hist: [], boxTag: null, timer: null,
-    stageFile: null, stageTag: null, stageLoras: null };
+    stageFile: null, stageTag: null, stageLoras: null, pendingLoras: null };
 
   function api(path, opts) {
     opts = opts || {};
@@ -618,11 +632,29 @@
   $('savePresetBtn').onclick = function () {
     var on = state.slots.filter(function (s) { return s.on; });
     if (!on.length) { say($('presetMsg'), '先勾上至少一个 LoRA', 'err'); return; }
-    var name = prompt('给这套组合起个名字（1~16 个字，之后发「' +
-      state.prefix + '名字 + 提示词」就能用）');
-    if (!name) return;
-    savePresetNamed(name.trim(), currentLoras());
+    openNamer(currentLoras());
   };
+
+  // 内联起名：原生 prompt 在手机 QQ 内置浏览器里会被吞掉、静默返回空，
+  // 导致点了保存却不发请求。改成页面内输入条，拿不到名字时给明确提示。
+  function openNamer(loras) {
+    state.pendingLoras = loras;
+    $('namerInput').value = '';
+    say($('namerMsg'), '', '');
+    $('namer').hidden = false;
+    setTimeout(function () { $('namerInput').focus(); }, 0);
+  }
+  function closeNamer() {
+    state.pendingLoras = null;
+    $('namer').hidden = true;
+  }
+  function confirmNamer() {
+    var name = ($('namerInput').value || '').trim();
+    if (!name) { say($('namerMsg'), '请先填名字', 'err'); return; }
+    var loras = state.pendingLoras;
+    closeNamer();
+    if (loras) savePresetNamed(name, loras);
+  }
 
   function savePresetNamed(name, loras) {
     api('/api/friend/preset', { method: 'POST', body: { name: name, loras: loras } })
@@ -814,12 +846,9 @@
     // 优先用这张图当初的 LoRA 组合；老记录没带就用当前界面的
     var use = loras && loras.length ? loras : currentLoras();
     if (!use.filter(function (l) { return l.on; }).length) {
-      alert('这张图没有开 LoRA，存不了预设'); return;
+      say($('presetMsg'), '这张图没有开 LoRA，存不了预设', 'err'); return;
     }
-    var name = prompt('给这套组合起个名字（1~16 个字，之后发「' +
-      state.prefix + '名字 + 提示词」就能用）');
-    if (!name) return;
-    savePresetNamed(name.trim(), use);
+    openNamer(use);
   }
 
   // ── 灯箱 ──────────────────────────────────────────
@@ -843,6 +872,16 @@
   $('boxPreset').onclick = function () {
     saveFromLoras(state.boxLoras);
   };
+
+  // 内联起名条事件
+  $('namerOk').onclick = confirmNamer;
+  $('namerCancel').onclick = closeNamer;
+  $('namerInput').onkeydown = function (e) {
+    if (e.key === 'Enter') { e.preventDefault(); confirmNamer(); }
+  };
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') closeNamer();
+  });
 
   // ── 启动 ──────────────────────────────────────────
 

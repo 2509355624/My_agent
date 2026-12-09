@@ -24,10 +24,12 @@ class OutfitSimpleTest(unittest.TestCase):
         self.assertIn('<a class="back" href="/">← 回首页</a>', html)
         self.assertIn("两张图，换衣服或姿势。", html)
 
-    def test_mobile_keeps_two_slots_side_by_side(self):
+    def test_mobile_stacks_slots_full_width(self):
         html = _html()
-        self.assertNotIn(".pair{grid-template-columns:1fr;}", html)
-        self.assertIn(".pair { gap: 8px; }", html)
+        # 桌面端两张图仍左右并排双列
+        self.assertIn(".pair{display:grid;grid-template-columns:1fr 1fr;", html)
+        # 手机窄屏改为上下单列、各占满宽（不再各占半屏）
+        self.assertIn(".pair { grid-template-columns: 1fr;", html)
 
     def test_ids_are_kept(self):
         html = _html()
