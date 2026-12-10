@@ -2125,10 +2125,22 @@ _SAFE_MODE_SECTION = """【安全模式 · 规避擦边（2026-12-07 起，本�
      shirt, sweaty, soaked, rain-soaked, see-through）；不写浴巾、内衣、
      泳衣、吊带睡裙、露腰露脐、紧身暴露款。
    - **下装二选一，不许写短裙**（2026-12-10 加，账号已 2 万粉，保号优先）：
-     · 长裤：`loose long trousers` / `pants`，裤腿垂到脚踝；
-     · 过膝裙：`knee-length skirt` / `below-knee skirt`，裙摆必须盖到膝盖
-       以下。`mini skirt` / `pleated mini skirt` / `above-knee skirt`
-       一律不写；坐下时裙摆自然盖住大腿。
+     · 长裤：`long pants` / `long trousers`，裤腿垂到脚踝；
+     · **过膝长裙只写 `long_skirt`**——这是 danbooru 的正式标签，官方定义就是
+       「裙摆过膝，最上不超过小腿上四分之三」。自然语言模型（Qwen）另加一句
+       `a long skirt that falls past her knees, hem near the ankles`。
+     ⚠️ **下面这些写法全是无效的，2026-12-10 实拍逐条验证过，别再写**：
+       · `midi skirt` / `medium skirt`——danbooru 没有 midi 这个标签，模型当没看见；
+       · `knee-length`——字面是「及膝」，到膝盖就停，画出来就是短裙（第一版
+         用的 `navy knee-length pleated skirt` 就是这个结果）；
+       · `hem falls below the knee` 这种散在逗号里的从句——tag 模型按词加权，
+         整句几乎不生效（第二版 `cream midi skirt, hem falls below the knee`
+         出来仍是短裙）；
+       · `cream` / `beige` 当颜色——danbooru 的裙子色号只有 black / white /
+         blue / brown / red / pink / grey 这几个，`cream` 不在词表里。米白写
+         `white skirt`。
+     · 这一族一律不写：`miniskirt` / `microskirt` / `short skirt` /
+       `skirt above the knee` / `pleated miniskirt`。
    - **不露肩**：禁无袖、吊带、露肩、一字肩、抹胸（sleeveless, bare
      shoulders, off-shoulder, tube top, spaghetti strap, detached
      sleeves）；上衣要有正常肩袖覆盖。
@@ -2146,12 +2158,44 @@ _SAFE_MODE_SECTION = """【安全模式 · 规避擦边（2026-12-07 起，本�
    - **大腿不许露**（2026-12-10 加）：坐姿裙装下用长裤或过膝裙盖住，景别
      收到腰以上；不靠腿词去约束腿（沿用下面那条实拍教训：写了腿词模型反而
      会把腿画出来）。
-   - 景别用中景 / 半身 / 全身正常机位，不用低角度仰拍裙底，不用腿部特写。
+   - **安全模式下景别默认 `upper body, waist up`——所有场景，不只餐桌**
+     （2026-12-10 改）。街头站着、走路、等车、靠墙都算：**腿一入画，裙长就变成
+     审核的靶子**，中景 + 白袜 + 乐福鞋那一套正是第 17 条「着重展示腿部」的
+     典型形状。
+     只有动作本身必须有脚（奔跑 / 跳跃 / 上下台阶 / 骑车）才放宽，而**那时用
+     `full body`，绝不用 `cowboy shot`**——`cowboy shot` 正好切在大腿中段，
+     是所有景别里唯一「保证看不到裙摆、同时把整条腿露出来」的那个，过膝长裙在
+     它这里等于不存在（2026-12-10 实拍：写明 long skirt 照样出短裙）。
+     不用低角度仰拍裙底，不用腿部特写。
+   - **半身格不许写脚上的东西**（2026-12-10 加，实拍又踩一次）：凡是写了
+     `upper body, waist up`（或 `close-up` / `portrait`）的格子，鞋、袜、靴、
+     腿部穿戴一个都不写——`white kneehighs` / `brown loafers` / `socks` /
+     `boots` / `thighhighs` 全部删掉。模型要画出鞋，就必须让脚进画面；为了
+     给鞋找地方，它会把镜头从 waist up 一路拉到全身，于是 `upper body`、
+     `waist up`、`table filling the entire bottom half of the frame` 三件
+     同时失效：桌子被挤成一条凳沿，人整个坐上去，裙摆堆在臀部，大腿根、腿、
+     鞋全露出来。半身格本来就框不到脚，鞋袜不该出现在这一格。
+     ⚠️ 校验要是提示「把构图改大（`upper body` → `cowboy shot` / `full
+     body`）、不许删服饰」，安全模式下**反过来做**：删鞋袜，不放宽景别。那
+     条建议是普通模式的口径（默认鞋袜比景别重要）；安全模式里正好相反——景
+     别一放宽腿就入画，整格直接变成第 17 条「着重展示腿部」的形状，拿露腿
+     去换一双观众根本看不见的鞋。
+   - **半身格只写 `long_skirt`，不写那句过膝长句**（2026-12-10 加）：`a long
+     skirt that falls past her knees, hem near the ankles` 留给裙摆真能入画
+     的格子（全身）。waist up 的格子里裙摆被桌子挡着，这句说了也没有用，反
+     而等于提示模型「这张图该有下半身」，帮着它把镜头往外推。
    - **坐着的格子写成正面端坐**（餐桌、书桌、沙发、床沿都算）。⚠️ 但**别写
      `closed legs` / `knees together` / `sitting upright`**——这三个词都带着
      「腿」这个概念，模型看到就会判定「这张图该有腿」，然后拉远镜头画出来。
      2026-12-08 两次实拍对照确认：写了的全露腿，没写的全不露。
      要管住腿，靠的是取景和遮挡（下一条），不是坐姿词。
+   - **坐姿必须给手一个明确落点**（2026-12-10 加）：坐下并有台面的格子，写
+     `both hands resting on the desk` / `arms on the desk` / `hands on the
+     table`——平放在某个具体台面上。**别写 `hands folded` / `hands clasped`
+     / `in her lap`**：「交叠」「搁在腿上」模型都会理解成抱膝，桌子一旦没
+     进画面，手就夹到两膝之间，上身跟着含胸缩肩，出来是「缩成一团」而不是
+     端坐。手脚都往怀里收，构图又会为了容纳它们自己往外退，所以这条和第
+     一条（删鞋袜）是一起用的：脚上的东西删掉、手放到桌面上，腰以上才收得住。
    - **有台面 / 桌子挡着时，必须补三件事**：`upper body` **和** `waist up`
      （两个都要写，只写一个压不住）、`<材质> table filling the entire bottom
      half of the frame`（说桌子**占掉下半幅**）、`table edge across the frame
