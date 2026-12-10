@@ -174,6 +174,11 @@
   #toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);
     background: var(--bg-input); border: 1px solid var(--accent); color: var(--text);
     padding: 10px 18px; border-radius: var(--radius-sm); display: none; z-index: 9; max-width: 80%; }
+  /* 剧本正文高度（2026-12-10）：原来没设高度，被下面那块内容补正挤成一条，第 4、5
+     格的画面词只能在小窗口里抠着看。补正藏掉之后把高度定死，一屏能读完。 */
+  #script { height: 62vh; min-height: 420px; }
+  /* 补正助手聊天区（2026-12-10 合并）：原来 220px，几百字的回复根本看不到上下文。 */
+  #chatLog { height: 56vh; min-height: 320px; }
 
   /* ── 群友版补丁：母本 UI 一律保留，这里只加就地反馈 / 双 Tab / 耗时 / 发送卡 ── */
   .hidden-by-friend { display: none !important; }
@@ -362,34 +367,32 @@
     <!-- 自由视角（silver）：固定部分 / 逐格动态部分分开显示。跑图时每格 =
          固定部分 + 该格动态部分，跟 skill 示例的结构一致。 -->
     <div id="silverParts" style="display:none;margin-top:10px"></div>
-    <div id="fixPanel" style="display:none;margin-top:10px"></div>
+    <!-- 内容补正（2026-12-10 用户拍板）：面板整块不显示。写补正结果的 diff 用户既
+         不能编辑、也早就同步进上面的正文了，留着只是拿红线挤掉正文的可读高度。
+         DOM 必须留着：#fixPanel 被 JS 引用 6 处（含 refix 的进度回显），删节点会崩。
+         现在它退化成一行的状态条（补正中 / 补正完成改了 N 格），不再是那张长报告。 -->
+    <div id="fixPanel" style="display:none;margin-top:10px;font-size:12px;color:var(--text-dim);line-height:1.6"></div>
+    <!-- 补正助手（2026-12-10 合并）：原来「和修订助手聊剧本」+「贴实图给补正」是两块
+         并列卡片，一个只能打字、一个专门贴图——用户看不懂一句话为什么要分两个框说。
+         现合成一块：上面大片聊天区，下面一个输入框，粘图直接挂在同一个框上。
+         后端不用改：chat_revise 本来就吃 refs（截图先传 /fix_ref 换相对路径）。 -->
     <div id="chatBox" style="display:none;margin-top:10px;border:1px solid var(--border);border-radius:8px;padding:10px">
-      <div style="font-size:13px;margin-bottom:6px">和修订助手聊剧本
-        <span style="color:var(--text-dim);font-size:12px">——说「女主加长发」「03 格背景换成暖色」，它只动点名的地方；也可以直接问它问题</span>
+      <div style="font-size:13px;margin-bottom:8px">💬 补正助手
+        <span style="color:var(--text-dim);font-size:12px">——说「03 格腿全画出来了」，它只改你点名的格子；也可以把截图直接粘进来</span>
       </div>
-      <div id="chatLog" style="max-height:220px;overflow-y:auto;font-size:13px;line-height:1.55;margin-bottom:8px"></div>
+      <div id="chatLog" style="height:56vh;min-height:320px;overflow-y:auto;font-size:13px;line-height:1.65;margin-bottom:8px;padding-right:4px"></div>
+      <div id="shotList" style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px"></div>
       <div class="row">
-        <input id="chatInput" style="flex:1" placeholder="例如：女主的头发改成长直发；02 格背景改成暖色系……" onkeydown="if(event.key==='Enter')chatSend()">
+        <input id="chatInput" style="flex:1" placeholder="例如：03 格的腿全画出来了，桌子只剩一条边（也可以在这 Ctrl+V 粘一张截图）" onkeydown="if(event.key==='Enter')chatSend()">
+        <button class="btn small" id="shotPaste" type="button" title="选图片（也可以直接粘 / 拖进来）">📎</button>
         <button class="btn primary" id="btnChat" onclick="chatSend()">发送</button>
-        <button class="btn" id="btnChatUndo" onclick="chatUndo()" title="回退到最近一次对话改稿之前" style="display:none">撤销改动</button>
-      </div>
-    </div>
-    <div id="shotBox" style="display:none;margin-top:10px;border:1px solid var(--border);border-radius:8px;padding:10px">
-      <div style="font-size:13px;margin-bottom:6px">🖼 贴实图给补正
-        <span style="color:var(--text-dim);font-size:12px">——补正 AI 只吃文字，看不到自己改出来的画面，就会瞎猜、把盘删成空的。截好图点下面这块按 <b>Ctrl+V</b> 直接贴，它先识图再改剧本（最多 6 张）</span>
-      </div>
-      <div id="shotPaste" tabindex="0"
-           style="border:1px dashed var(--border);border-radius:8px;padding:16px;text-align:center;font-size:12px;color:var(--text-dim);cursor:pointer;outline:none">
-        点这里 → Ctrl+V 粘贴截图（也可以拖进来 / 点这里选文件）
+        <button class="btn" id="btnChatUndo" onclick="chatUndo()" title="回退到最近一次对话改稿之前" style="display:none">↩️ 撤销</button>
       </div>
       <input type="file" id="shotFile" accept="image/*" multiple style="display:none">
-      <div id="shotList" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px"></div>
-      <div class="row" style="margin-top:8px">
-        <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--text-dim);cursor:pointer">
-          <input type="checkbox" id="shotUseRaw" checked> 自动带上任务里已出的底图
-        </label>
-        <input id="shotNote" style="flex:1" placeholder="再补一句人话：例如「03 格腿全画出来了，桌子只剩一条边」">
-      </div>
+      <!-- 这两个由「🩹 重新补正」读取。合并后不再暴露给用户：note 走对话框，
+           use_raw 保持原来的默认勾选状态（true），行为与合并前一致。 -->
+      <input id="shotNote" style="display:none">
+      <input type="checkbox" id="shotUseRaw" checked style="display:none">
     </div>
     <div class="row" id="scriptOps" style="display:none;margin-top:10px">
       <span style="color:var(--text-dim);font-size:12px">剧本可直接改字（场景行/台词行都行），改完点确认开跑按改过的跑</span>
@@ -587,6 +590,10 @@
 
 <script>
 let TASK = null;          // 任务 id（C<日期>-<序号>）
+
+// 内容补正报告的总开关（2026-12-10 用户：「内容补正隐藏掉，我不需要看到」）。
+// 改成 true 就把整块 diff 放回来，用于排查补正到底改了什么——平时保持 false。
+const SHOW_FIX_PANEL = false;
 
 // ── 阶段向导（2026-11-23）────────────────────────────────────────
 // 三步只显示当前步需要的控件，降低「一屏 44 个按钮」的认知负担。
@@ -1060,7 +1067,6 @@ async function pollScript() {
   renderFix(d.fix);                       // 补正报告（编剧之后那一步）
   document.getElementById('scriptOps').style.display = 'flex';
   document.getElementById('chatBox').style.display = 'block';
-  document.getElementById('shotBox').style.display = 'block';
   loadChatHistory();
   loadRenderOpts();                       // 渲染参数卡（这个任务的 render.json）
   applyMode();                            // 编剧期间可能被切到生图模式，这里再收一次
@@ -1180,6 +1186,10 @@ const FIX_FAIL = {error: '调用失败', empty: '模型返回空',
                   unparseable: '返回的格式解析不出剧本', structure: '格号与原稿对不上'};
 function renderFix(fix) {
   const box = document.getElementById('fixPanel');
+  // 内容补正面板总开关（2026-12-10 用户拍板：「我不需要看到」）。那块红线 diff
+  // 用户既不能编辑，内容又早就同步进正文了，占着位置只会把剧本可读高度挤成一条。
+  // 要排查补正时把 false 改 true，整块原样回来——函数体一行没删。
+  if (!SHOW_FIX_PANEL) { box.style.display = 'none'; return; }
   const silver = ['free', 'third'].indexOf(povMode()) >= 0;
   if (silver || !fix) { box.style.display = 'none'; return; }
   const sig = JSON.stringify([fix.status, fix.adopted, fix.skipped, fix.diff,
@@ -1289,13 +1299,13 @@ function shotDrop(i) {
 
 function shotClear() { while (SHOTS.length) shotDrop(SHOTS.length - 1); }
 
-// 粘贴：停在截图框 / 备注框 / 页面空白处都收；停在剧本正文和聊天输入框里不管
-// （那两处粘的是文字）。
+// 粘贴：补正助手那块卡片里都收（停在输入框 / 卡片空白处都算）；只排除剧本正文
+// （那里粘的是要改的字，抢粘贴会很烦）。2026-12-10 合并后输入框本身也吃图。
 function shotPaste(e) {
-  const box = document.getElementById('shotBox');
+  const box = document.getElementById('chatBox');
   if (!box || box.style.display === 'none') return;
   const ae = document.activeElement;
-  if (ae && (ae.id === 'script' || ae.id === 'chatInput')) return;
+  if (ae && ae.id === 'script') return;
   const dt = e.clipboardData || window.clipboardData;
   if (!dt) return;
   const files = [];
@@ -1377,7 +1387,12 @@ async function refix() {
       let s;
       try { s = await api('/api/comic/status?task=' + TASK); } catch (e) { break; }
       if (s.fix && s.fix.at && s.fix.at !== box.dataset.at) {
-        renderFix(s.fix);
+        // 内容补正不再展示 diff（2026-12-10 用户拍板「我不需要看到」）：正文本来
+        // 就已经同步成补正后的了，状态条只留一行「改了没有、改了几处」。
+        const n = (s.fix.diff || []).length;
+        box.innerHTML = '<span>🩹 ' + (n ? ('补正完成 · 改了 ' + n + ' 格')
+                                         : '补正没改动任何一处')
+                      + '</span>';
         // ⚠️ 必须把 textarea 里的正文刷新成补正后的——不然用户接着点「确认开跑」
         // 会把内存里的旧文本存回去，补正结果直接作废（见 script_text 端点注释）。
         try {
@@ -1453,17 +1468,36 @@ function chatShowUndo(has) {
 async function chatSend() {
   const input = document.getElementById('chatInput');
   const msg = input.value.trim();
-  if (!msg) { toast('先写一句话再发送', true); return; }
+  const hasImg = SHOTS.length > 0;
+  if (!msg && !hasImg) { toast('先写一句话，或者粘一张截图', true); return; }
   if (!TASK) { toast('还没有任务', true); return; }
   if (CHAT_JOB) { toast('上一句还在跑…', true); return; }
-  input.value = '';
-  CHAT_HIST.push({role: 'user', content: msg});
-  CHAT_HIST.push({role: 'assistant', content: '…修订助手在想'});
-  renderChat();
   const btn = document.getElementById('btnChat');
-  btn.disabled = true; btn.textContent = '修订中…';
+  btn.disabled = true;
+  // 图先传（multipart），换回任务内的相对路径，再随这一句一起交给 chat_revise。
+  // 上传失败就别假装发了——用户会盯着「补正助手在想」等一个永远不会来的回复。
+  let refs = [];
+  if (hasImg) {
+    btn.textContent = '传图中…';
+    try {
+      refs = await shotUpload();
+    } catch (e) {
+      btn.disabled = false; btn.textContent = '发送';
+      toast(e.message, true);
+      return;
+    }
+  }
+  const shown = msg || '（看这张图，说说哪里不对）';
+  input.value = '';
+  CHAT_HIST.push({role: 'user',
+    content: shown + (refs.length ? '　[图 ' + refs.length + ' 张]' : '')});
+  CHAT_HIST.push({role: 'assistant', content: '…补正助手在想'});
+  renderChat();
+  shotClear();                          // 图已经跟着这句发出去了，别让下一句又带一遍
+  btn.textContent = '修订中…';
   try {
-    const d = await api('/api/comic/chat_revise', {task: TASK, message: msg,
+    const d = await api('/api/comic/chat_revise', {task: TASK, message: shown,
+      refs: refs,
       provider: document.getElementById('prov').value,
       model: document.getElementById('model').value});
     CHAT_JOB = d.job;
@@ -1489,7 +1523,7 @@ async function pollChat() {
 
   // 把「…修订助手在想」占位换成真回答（失败也换，作者看得见原因）。
   const reply = d.state === 'error' ? ('✗ 调用失败：' + d.error) : (d.reply || '（无回答）');
-  if (CHAT_HIST.length >= 2 && CHAT_HIST[CHAT_HIST.length - 1].content === '…修订助手在想')
+  if (CHAT_HIST.length >= 2 && CHAT_HIST[CHAT_HIST.length - 1].content === '…补正助手在想')
     CHAT_HIST[CHAT_HIST.length - 1].content = reply;
   else CHAT_HIST.push({role: 'assistant', content: reply});
   for (const w of (d.warnings || [])) CHAT_HIST.push({role: 'assistant', content: '⚠ ' + w});
@@ -2726,7 +2760,6 @@ async function loadTaskUI(name, prefix) {
   ta.style.display = 'none'; ta.value = '';
   document.getElementById('scriptOps').style.display = 'none';
   document.getElementById('chatBox').style.display = 'none';
-  document.getElementById('shotBox').style.display = 'none';
   document.getElementById('fixPanel').style.display = 'none';
   try {
     const s = await api('/api/comic/script_text?task=' + encodeURIComponent(name));
@@ -2739,7 +2772,6 @@ async function loadTaskUI(name, prefix) {
       ta.style.display = 'block'; ta.value = s.script;
       document.getElementById('scriptOps').style.display = 'flex';
       document.getElementById('chatBox').style.display = 'block';
-      document.getElementById('shotBox').style.display = 'block';
       loadChatHistory();
       renderFix(d.fix);
       // 自由视角任务重开时，固定/动态分栏从 fix.json 的 silver 段还原
@@ -2821,8 +2853,7 @@ function syncModeInputs() {
   document.getElementById('silverModeWrap').style.display = silver ? '' : 'none';
   document.getElementById('povModeWrap').style.display = p ? 'none' : '';
   document.getElementById('btnRefix').style.display = silver ? 'none' : '';
-  document.getElementById('fixPanel').style.display =
-    (!p && !silver && document.getElementById('fixPanel').innerHTML.trim()) ? 'block' : 'none';
+  document.getElementById('fixPanel').style.display = 'none';
   document.getElementById('brief').placeholder = p
     ? '想拍什么：花田里回眸、天台看夕阳、教室靠窗午睡……（一次多张，每张换场景/服装/构图）'
     : '视角: 哥哥\n主角: 妹妹\n剧情: 下雨天兄妹俩在公交站躲雨……（前两行是硬约束：视角=镜头后的「我」，男性→pov、女性→female_pov；主角=画面里唯一入画的人）';
@@ -2857,11 +2888,11 @@ function applyMode() {
     (showScript && !partsShown) ? 'block' : 'none';
   document.getElementById('scriptOps').style.display = showScript ? 'flex' : 'none';
   document.getElementById('chatBox').style.display = showScript ? 'block' : 'none';
-  // 贴实图跟着剧本一起露（2026-12-08）：补正是改剧本的一步，没有剧本就没得补。
-  document.getElementById('shotBox').style.display = showScript ? 'block' : 'none';
+  // 内容补正面板（2026-12-10）：不再跟着剧本露出来，它退化成一行状态条，由
+  // refix 自己管显隐——这里一律收起，免得旧任务的报告又冒出来。
+  document.getElementById('fixPanel').style.display = 'none';
   const silver = !p && ['free', 'third'].indexOf(povMode()) >= 0;
-  document.getElementById('fixPanel').style.display =
-    (!p && !silver && document.getElementById('fixPanel').innerHTML.trim()) ? 'block' : 'none';
+  document.getElementById('fixPanel').style.display = 'none';
   // 角色 LoRA 只属于剧本任务：切到生图模式（写真）时整行收起，免得用户
   // 以为选了会对写真生效（写真渲染走 portrait.py，不读这个字段）。
   const cRow = document.getElementById('charLoraRow');
