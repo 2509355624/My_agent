@@ -6,6 +6,8 @@ import os
 import sys
 from typing import List
 
+from app.config import BASE_DIR
+
 QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章："
 DEFAULT_MODEL = "BAAI/bge-m3"
 
@@ -13,18 +15,38 @@ log = logging.getLogger("local_embeddings")
 
 
 def _local_snapshot_dirs(model_name: str) -> List[str]:
-    """本机缓存里这个模型落在哪些目录（新到旧），认不出来返回 []。
+    """这个模型的本地目录（新到旧），认不出来返回 []。
+
+    顺序 = 优先级：
+    1. **项目自带的 `models/`**（2026-12-12 站主要求）：开机自启时 nano 代理
+       还没开，网络一定不通，靠用户缓存目录总归是运气；把权重拷进仓库旁边的
+       `models/<模型名>`（`models/` 本来就在 .gitignore 里），开机就一定能用。
+    2. 再退到 `~/.cache/modelscope` / `~/.cache/huggingface` 的快照。
 
     2026-12-12 站主报「重启后跑图台第一张卡好几分钟，生图队列里还看不见任务」：
     `snapshot_download` 联网失败就把异常吞了，把裸的 `BAAI/bge-small-zh-v1.5`
     交给 sentence-transformers → 它去 huggingface.co 一个文件一个文件查元数据
-    → 这台机器连不上，每个文件退避重试 5 次 → 那张图在「拼工作流」里钉住几分钟，
-    压根没进队列。**两份缓存（modelscope / huggingface）其实都是全的**，
-    所以先在盘上认目录：认得到就绝不碰网络。
+    → 这条路走到黑，那张图在「拼工作流」里钉住几分钟，压根没进队列。
     """
-    name = str(model_name or "").replace("/", "--")
-    if not name:
+    if not model_name:
         return []
+    name = str(model_name).replace("/", "--")
+    short = str(model_name).split("/")[-1]
+    found = []
+
+    def _usable(p):
+        return (os.path.isdir(p)
+                and os.path.isfile(os.path.join(p, "config.json")))
+
+    proj = os.path.join(BASE_DIR, "models")
+    if os.path.isdir(proj):
+        for d in os.listdir(proj):
+            p = os.path.join(proj, d)
+            if not _usable(p):
+                continue
+            if d in (str(model_name), name, short):
+                found.append(p)          # 项目自带：最高优先，顺序按 listdir 无妨
+
     home = os.path.expanduser("~")
     roots = []
     for env in ("MODELSCOPE_CACHE",):
@@ -35,7 +57,7 @@ def _local_snapshot_dirs(model_name: str) -> List[str]:
     hf_home = os.environ.get("HF_HOME") or os.path.join(
         home, ".cache", "huggingface")
     roots += [os.path.join(hf_home, "hub"), hf_home]
-    found = []
+    cached = []
     for root in roots:
         if not root or not os.path.isdir(root):
             continue
@@ -46,12 +68,10 @@ def _local_snapshot_dirs(model_name: str) -> List[str]:
                 continue
             for d in os.listdir(snaps):
                 p = os.path.join(snaps, d)
-                # 有 config.json 才算一份能直接喂给 sentence-transformers 的快照
-                if os.path.isdir(p) and os.path.isfile(
-                        os.path.join(p, "config.json")):
-                    found.append(p)
-    found.sort(key=lambda p: os.path.getmtime(p), reverse=True)
-    return found
+                if _usable(p):
+                    cached.append(p)
+    cached.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    return found + cached
 
 
 def _resolve_model_path(model_name: str) -> str:
