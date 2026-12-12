@@ -307,11 +307,12 @@ MAX_HEAVY_IN_QUEUE = 3
 # 跟本地那一组**同值但独立定义**：NAI 只对开了白名单的群开放，成本是群主的
 # token（按量付），将来想单独收紧改这三个数就行，不用碰本地的 20/5。
 #
-# 并发给 2 而不是 1：NAI 单张 5~15 秒，一个群连点两张、或者两个群同时点，
-# 1 个 worker 就又排起来了——而这条通道的意义正是「云端不排本地那条队」。
-# 也不能太大：同一进程里每张图都要落盘 + 审核 + 发消息，三个云端请求同时
-# 回来时这些本地动作会挤在一起。
-NAI_CONCURRENCY = 2
+# 并发必须给 1（2026-12-09 实测改的）。原先写 2 的理由是「一个群连点两张
+# 别排队」，但 NAI 服务端**对同一个 token 有并发锁**：两个请求同时打过去，
+# 两边一起被回 429 "Concurrent generation is locked"，两张全废。
+# 实测：单张 200、串行两张 200/200、并发两张 429/429。串行只多等 10 秒，
+# 并发是直接丢图，所以锁死 1。
+NAI_CONCURRENCY = 1
 NAI_MAX_QUEUE = 20
 NAI_MAX_INFLIGHT = 5
 
@@ -463,12 +464,37 @@ SKILL_TIMEOUTS = {
     #       8 步 cfg1 画风会漂成厚涂写实，cfg3 才是干净平涂。
     #       ⚠️ 步数不改峰值显存（每步 activation 同大），降尺寸才是真削峰；
     #       420 秒超时留着不动（8 步热态约 80 s，冷启仍吃读盘 + 编码器重载）。
+    #    ⚠️ 2026-12-10 用户拍板回档：步数 8 → **20**、画布 832×1216 →
+    #       **1024×1536**（原话「8 步长效果太垃圾，改成 20 步长」「1024×1536，
+    #       这样就行了，不用多做别的事」）。12-07 那次小画布只当应急预案。
+    #       OOM 靠重启 + 启动侧 `expandable_segments` 兜；失败时只跟对方说
+    #       「重新生成一次」，不提显存/内存（见 `_fail_text`）。
+    #    ⚠️ 2026-12-10 晚再拍板：1024×1536 → **896×1344**（原话「896×1344 吧，
+    #       默认这个档位」）。理由：1024×1536 下 `expandable_segments` 也兜不住，
+    #       峰值中位 12059 MB / 整卡 12227 MB，12-07、12-08（3 次）、12-09 都有
+    #       `KSampler: torch.OutOfMemoryError`，**每次都是跑 200~235 秒才炸**
+    #       （成功时只要 27~78 秒）——那 3~4 分钟不是采样慢，是 OOM 前反复换页，
+    #       420 秒超时永远轮不到触发。896×1344 仍 2:3，像素 -23%。
+    #       `moss-light` 同步降到同一档（见下面那条）。
     #    ⚠️ 模块级常量 —— 改完必须**重启常驻 flask（5174）**才生效。
     "moss-qunyou": 420,
+    # 2026-12-10 新增 `anima-2n`（`skills/anima-2n/`）：anima-line 只换一段底模
+    #    （1.3B → realskin **2.9B**）+ 一段 cfg 1 → 3，画布 1024×1536、20 步，
+    #    6 条 LoRA 与两侧放大照旧（2x 那截由 `bypass_image_upscale()` 摘掉）。
+    #    为什么给 300 而不是 180：2.9B 比 1.3B 深一倍多，实测 832×1216 / 20 步
+    #    单张 **81 秒**（含换模型），推算 1024×1536 ≈ 145 秒；再叠冷启读盘
+    #    （2.9B 冷载比 1.3B 慢）就咬到 180 了。300 ≈ 热态的 2 倍余量。
+    #    ⚠️ 模块级常量，改完重启 5174 生效。
+    "anima-2n": 300,
     # 光影档（`skills/moss-light/`，2026-10-29 定档）：原 moss 默认那套多 LoRA
     #    组合（光影+nai5+米山舞+光润皮肤）搬到独立渠道，与竖版同一份骨架
-    #    （1024×1536 / 25 步 / cfg 3）——像素数、步数全同 → 耗时同档，420 照抄。
+    #    （896×1344 / 20 步 / cfg 3）——像素数、步数全同 → 耗时同档，420 照抄。
     #    moss-wide（横版）、moss-light1/2 已于同日下架，目录移到 `skills/_off/`。
+    #    ⚠️ 2026-12-10 这张在 1024×1536 / 20 步下 OOM 过：峰值 12149 MB
+    #       （整卡 12227），`KSampler: torch.OutOfMemoryError`，撑了 253.8 秒才炸。
+    #       历史 215 张 job_end 峰值中位 12027、最大 12176——一直在红线上。
+    #       12-10 晚与 `moss-qunyou` 同步降到 **896×1344**。420 秒不用动：
+    #       降尺寸后热态约 60~80 秒，420 仍留给冷启读盘 + 9B 编码器重载。
     #    ⚠️ 模块级常量，重启 5174 生效。
     "moss-light": 420,
     # 连续漫画批量（`skills/_comic_batch/`，**不是可点名渠道**，由
@@ -822,9 +848,17 @@ class Job:
                  nai_i2i=None, tag=None, prompt=None, intent=None, seed=None,
                  chan=None, landscape=False, quiet=False, batch=None,
                  out_dir=None, comfy_down=False, reply_to="", at_user=None,
-                 i2i_src=None, i2i_name="", anima_draw=None, lock_key=None):
+                 i2i_src=None, i2i_name="", anima_draw=None, lock_key=None,
+                 owner=""):
         self.target = target
         self.target_id = target_id
+        # 归属（2026-12-10 用户拍板「我需要知道归属，不然会出大问题」）：
+        # QQ 侧恒为空（target/target_id 已经够定位到具体人），**网页侧才是
+        # 这个字段的全部意义**——跑图台 / 工作台的任务 target 是 "web"、
+        # 没有 QQ 号，不记 owner 的话状态页只能显示「网页」，等于无主。
+        # 值就是 routes 那层的 `job["owner"]`（真人是 QQ 号，未登录是
+        # `guest_xxxx`）。只用于**展示与排查**，不参与限流/排队任何判断。
+        self.owner = str(owner or "")
         # 限流名额的键（2026-11-24）。群聊里是 `(group, "群号:用户号")`，
         # 私聊/网页就是 `(target, target_id)`。**必须入队时算好存下来**：
         # 出队（`_finish`）要在 worker 线程里减回去，那时候 qq_api 的线程
@@ -1639,6 +1673,12 @@ def snapshot():
             return {
                 "target": job.target,
                 "target_id": job.target_id,
+                # 归属（2026-12-10）：网页任务（跑图台 / 工作台）的提交人，
+                # 真人是 QQ 号、未登录是 `guest_xxxx`；QQ 任务恒为空。
+                # 状态页用它把「网页」那一行补成「网页 · 2509355624」，
+                # 不然队列里全是无主任务，排查时分不清是谁排的。
+                "owner": getattr(job, "owner", "") or "",
+                "name": getattr(job, "owner_name", "") or "",
                 "skill": job.skill or "",
                 "weight": job.weight,
                 "age": round(now - job.created, 1),
@@ -1692,7 +1732,7 @@ def enqueue(target, target_id, workflow, skill=None, nai_i2i=None, prompt=None,
             intent=None, seed=None, resample_fn=None, landscape=None,
             quiet=False, batch=None, out_dir=None, comfy_down=False,
             reply_to=None, at_user=None, i2i_src=None, i2i_name="",
-            priority=False, anima_draw=None, web_job=""):
+            priority=False, anima_draw=None, web_job="", owner=""):
     """把一张图排进**它该去的那条通道**的队列，返回 (job, reason)。
 
     prompt 是模型写的那段原始提示词，只用来**出图后记进账本**（编号 → 提示词，
@@ -1790,7 +1830,7 @@ def enqueue(target, target_id, workflow, skill=None, nai_i2i=None, prompt=None,
                   out_dir=out_dir, comfy_down=comfy_down,
                   reply_to=reply_to, at_user=at_user,
                   i2i_src=i2i_src, i2i_name=i2i_name,
-                  anima_draw=anima_draw, lock_key=key)
+                  anima_draw=anima_draw, lock_key=key, owner=owner)
         # 优先票（2026-11-11 漫画台「独占通道」）：worker 拿锁时登记优先票，
         # 排到所有已排队普通票前面（见 comfy_gate.hold 的 priority 说明）。
         # 只影响独木桥顺序，不改变任何出图行为；QQ / 群友路径不传，恒 False。
@@ -2378,6 +2418,29 @@ def _manager_reboot(timeout=15):
     return status
 
 
+def _comfy_queue_idle(timeout=5):
+    """端口答得上话，但 ComfyUI 队列是空的吗？
+
+    2026-12-10 事故现场：`/manager/reboot` 发出去时旧进程手上那张 qwen 还在
+    跑（12:47:32 才 `Prompt executed in 50.57 seconds`），而 `/system_stats`
+    是纯读内存的 handler，跑图期间照样秒回 200 —— 于是 13 秒就判「已重启完成」。
+    新实例随后起来抢 8188，旧实例的 listen socket 被打成
+    `[WinError 64] 指定的网络名不再可用`，端口没了、进程和 8GB 显存焊住。
+
+    所以「回来了」不能只看 `/system_stats`：真重启后的新进程里一张活都没有。
+    队列里有 running/pending 就是旧进程还在干活；答不上来（超时/异常/非 200）
+    同样算没就绪 —— 宁可多等一轮，也别把半死状态当成功。
+    """
+    try:
+        resp = requests.get(COMFYUI_URL + "/queue", timeout=timeout)
+        if resp.status_code != 200:
+            return False
+        data = resp.json() or {}
+    except Exception:                                    # noqa: BLE001
+        return False
+    return not (data.get("queue_running") or data.get("queue_pending"))
+
+
 def _restart_comfy_unlogged(timeout=COMFY_RESTART_WAIT):
     """重启 ComfyUI 进程并等它回来；成功返回 True。
     （内部实现；外面那层 `_restart_comfy` 只负责记一条探针日志，行为不变。）
@@ -2435,6 +2498,14 @@ def _restart_comfy_unlogged(timeout=COMFY_RESTART_WAIT):
                     log.warning("只用了 %.1f 秒就探到在线，判定是假重启"
                                 "（旧进程没退），改走进程级强制重启", elapsed)
                     return _force_restart_comfy(timeout)
+                # 第二道（2026-12-10）：端口能应答 ≠ 真的换了一个干净进程。
+                # 旧进程还在跑图时 `/system_stats` 照样回 200，但 `/queue` 里
+                # 有活 —— 那种状态判成功，后面就是 8188 被抢死。
+                if not _comfy_queue_idle():
+                    log.warning("端口回话了但队列里还有活在跑（旧进程没退干净），"
+                                "继续等，已等 %.0f 秒", time.time() - start)
+                    time.sleep(POLL_INTERVAL)
+                    continue
                 log.info("ComfyUI 已重启完成，耗时 %.0f 秒", elapsed)
                 # 新进程里一个模型都没加载，别让「换渠道先 /free」以为还是热的。
                 with _lock:
@@ -2806,6 +2877,38 @@ def _is_heavy_skill(skill):
     return str(skill or "").lower().startswith(HEAVY_SKILL_PREFIXES)
 
 
+# 同一族的渠道变体（2026-12-10 用户拍板：「anima 渠道就是同一族的呀」）。
+# `_maybe_restart_for_heavy_switch` 原来是按 skill **全名**比较，于是
+# `anima-line → anima-2s` 也被算成「换了渠道」→ 每张图都重启一次 ComfyUI。
+# 实测 12:33~12:59 半小时里 `已重启完成` 记了 14 次（平均两分钟一次），
+# 而频繁重启正是 12:47 那次事故的温床：reboot 发出去时旧进程手上那张 qwen
+# 还在跑（50.57 秒后才 `Prompt executed`），新实例同时抢 8188，旧实例的
+# listen socket 被打成 `[WinError 64] 指定的网络名不再可用`，端口死掉、
+# 进程和 8GB 显存焊住，之后所有任务只能撞「ComfyUI 没在线」。
+#
+# 这两条 anima 变体共用 silvermoonmixAnimaEvolved 系底模和同一批 LoRA，两段
+# 采样只是裁剪不同，进程里驻留的权重几乎一样 —— 同族互切没有重启的必要。
+# 归族只放宽「要不要重启」这一个判断，显存不够那条闸（`free >= need`）照旧
+# 兜底，真装不下还是会重启。
+SKILL_FAMILIES = (
+    # (族名, 前缀组)；前缀按小写匹配，`anima_` 那句是给 `_anima_*` 老目录留的
+    ("anima", ("anima-", "anima_")),
+)
+
+
+def _skill_family(skill):
+    """渠道归族名：同族变体之间不算「换渠道」。
+
+    认不出的渠道返回自己的全名 —— 也就是维持原来「全名不同就重启」的口径，
+    不会因为归族把不该省的省掉。
+    """
+    s = str(skill or "").lower()
+    for fam, prefixes in SKILL_FAMILIES:
+        if s.startswith(prefixes):
+            return fam
+    return s
+
+
 def _maybe_restart_for_heavy_switch(job):
     """渠道切换只要沾到重渠道（重↔重、重→轻、轻→重）就先重启一次 ComfyUI。
 
@@ -2839,6 +2942,14 @@ def _maybe_restart_for_heavy_switch(job):
     skill = job.skill or ""
     prev = _COMFY.last_skill
     if not prev or prev == skill:
+        return
+    # 同族变体（2026-12-10）：anima-line ↔ anima-2s 这类只在采样裁剪上不同的
+    # 兄弟渠道，权重几乎一样，重启纯属浪费（半小时 14 次）。判据放在重渠道
+    # 判定**之前**：同族哪怕两边都重也不重启。
+    fam = _skill_family(skill)
+    if fam == _skill_family(prev):
+        log.info("渠道 %s → %s 同族（%s），不重启 ComfyUI，残留交给下游 /free",
+                 prev, skill, fam)
         return
     if not (_is_heavy_skill(skill) or _is_heavy_skill(prev)):
         return
@@ -2973,6 +3084,7 @@ def _store_queued(job):
             "workflow": job.workflow,
             "target": job.target,
             "target_id": job.target_id,
+            "owner": getattr(job, "owner", "") or "",
             "skill": job.skill or "",
             "prompt": job.prompt or "",
             "seed": job.seed,
@@ -3014,6 +3126,11 @@ def _ledger_queued(job):
     if getattr(job, "skill", None) in NAI_SKILLS \
             or getattr(job, "quiet", False):
         return
+    # 网页端托管的单由 routes 的 `_JOBS` 台账自己存档/重建，队列层不记
+    # 这份账本——否则跑完任务号被换成 GP 号，收尾按新号删不到旧记录，
+    # 残档留到重启会被当成没跑完重画一张（与 `_store_queued` 同款跳过口径）。
+    if getattr(job, "web_job", ""):
+        return
     if not getattr(job, "tag", ""):
         return
     try:
@@ -3024,6 +3141,10 @@ def _ledger_queued(job):
             "pid": os.getpid(),
             "target": job.target,
             "target_id": job.target_id,
+            # 归属（2026-12-10）：网页任务在这里原本是彻底无主的——target
+            # 是 "web"、target_id 是空，状态页只能写「网页」。往后写进
+            # pending_jobs.json，重启恢复后仍能说清是谁排的。
+            "owner": getattr(job, "owner", "") or "",
             "skill": job.skill or "",
             "prompt": job.prompt or "",
             "created": job.created,
@@ -3050,6 +3171,7 @@ def _ledger_add(job):
             "prompt_id": pid,
             "target": job.target,
             "target_id": job.target_id,
+            "owner": getattr(job, "owner", "") or "",
             "skill": job.skill or "",
             "prompt": job.prompt or "",
             "seed": job.seed,
@@ -4243,13 +4365,27 @@ def _fail_text(exc, stage="submit", skill=None, peak_mb=None):
             detail += "…"
         tail = "，这次显存峰值 %d MB" % int(peak_mb) if peak_mb else ""
         if any(k in (exc.detail or "").lower() for k in _OOM_HINTS):
-            return ("图没画出来——这张把显存/内存撑爆了（%s%s）。"
-                    "换个渠道或小一点的尺寸再试。" % (detail, tail))
+            # 2026-12-10 用户拍板：**不跟对方解释显存/内存**。对方既看不懂也
+            # 决定不了（尺寸、步数、LoRA 都在我们这边定），把「撑爆了」甩给他
+            # 只会变成一句无用的技术噪音。所以 OOM 也统一成「失败→重喊一次」，
+            # 真正的原因留在 `process` 的 log.warning 里，排查时看日志。
+            return "这张图没画出来，重新生成一次就行。"
         return "图没画出来——ComfyUI 跑这张时报错了（%s%s）。" % (detail, tail)
     if skill in NAI_SKILLS:
         if isinstance(exc, TimeoutError) or _is_unreachable(exc):
             return ("图没画出来——连不上 NovelAI 的服务器（多半是网络或代理问题）。"
                     "让对方稍后再试；一直连不上就让群主检查 NAI 的代理设置。")
+        # 2026-12-09：402 和 429 必须分开说。前者是额度不够，后者是同一个 token
+        # 被并发锁（两张同时打过去，两张一起废，见 NAI_CONCURRENCY）。混成一句
+        # 「图没画出来（NAI：402 Client Error: Payment Required for url…）」，
+        # 对方不知道是该等、该换渠道、还是该充钱。
+        text = str(exc or "")[:120]
+        if "429" in text or "并发被锁" in text:
+            return ("图没画出来——NovelAI 说这个号正在生成，同一时间只能跑一张。"
+                    "等十几秒再喊我一次就行。")
+        if "402" in text or "余额" in text or "配额" in text:
+            return ("图没画出来——NovelAI 的额度不够了（这个渠道按张扣 Anlas）。"
+                    "让群主看一眼账户余量，或者换别的渠道。")
         return "图没画出来（NAI：%s）" % _reason(exc)
     if isinstance(exc, ComfyGone):
         # 「掉线」和「超时」是两回事：前者重画也没用，得先把服务拉起来。
@@ -4737,7 +4873,8 @@ def _restore_one(rec):
               i2i_src=blob, i2i_name=rec.get("i2i_name") or "",
               anima_draw=rec.get("anima_draw"),
               tag=tag,
-              lock_key=tuple(lk) if lk else None)
+              lock_key=tuple(lk) if lk else None,
+              owner=rec.get("owner") or "")
     job.priority = bool(rec.get("priority"))
     job.web_job = ""
     # 重抽钩子（`resample_fn`）是 callable，存不下来：恢复的这张没有「被审核

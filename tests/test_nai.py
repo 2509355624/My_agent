@@ -65,6 +65,32 @@ class GenerateTest(unittest.TestCase):
         self.assertEqual(body["parameters"]["prompt"], "a cat")
         self.assertEqual(body["input"], "a cat")
 
+    def test_http_error_reports_body_instead_of_bare_status(self):
+        # 2026-12-09：402 / 429 必须能分开看。原先 raise_for_status() 只留一句
+        # 「402 Client Error: Payment Required」，日志里分不出「余额不足」和
+        # 「同 token 并发被锁」。现在异常里要带状态码 + 人话 + NAI 原文。
+        sess = self._fake_session(status=429)
+        fail = sess.post.return_value
+        fail.text = '{"statusCode": 429, "message": "Concurrent generation is locked"}'
+        fail.json = lambda: {"statusCode": 429,
+                             "message": "Concurrent generation is locked"}
+        with self.assertRaises(RuntimeError) as cm:
+            self._run(sess)
+        msg = str(cm.exception)
+        self.assertIn("429", msg)
+        self.assertIn("并发被锁", msg)
+        self.assertIn("Concurrent generation is locked", msg)
+
+    def test_http_402_reads_as_balance(self):
+        # 402 专属：翻译成「余额/配额不足」，别让用户以为是代码坏了。
+        sess = self._fake_session(status=402)
+        fail = sess.post.return_value
+        fail.text = '{"statusCode": 402, "message": "Payment Required"}'
+        fail.json = lambda: {"statusCode": 402, "message": "Payment Required"}
+        with self.assertRaises(RuntimeError) as cm:
+            self._run(sess)
+        self.assertIn("余额/配额不足", str(cm.exception))
+
     def test_missing_key_raises(self):
         sess = self._fake_session()
         with self.assertRaises(RuntimeError):

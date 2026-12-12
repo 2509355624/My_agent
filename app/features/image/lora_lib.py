@@ -296,7 +296,7 @@ def preview_block(text, k=PREVIEW_K):
     return block
 
 
-ANIMA_CHANNELS = ["anima_clear", "anima-line", "anima-2s", "anima-real",
+ANIMA_CHANNELS = ["anima_clear", "anima-line", "anima-2s", "anima-2n", "anima-real",
                   "hd_3_clear", "hd_3_curvy", "hd_3_gloss", "hd_3_soft",
                   "silver", "silver-hd"]
 # 用户 2026-11-06 拍板：

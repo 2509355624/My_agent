@@ -446,7 +446,7 @@ _RECEIPT_CHANNEL = "当前渠道：%s"
 #    否则就是从群友眼前彻底消失了。
 _RECEIPT_NOTE_DEFAULT = (
     "想换渠道就发「渠道名 + 你的需求」（例：anima 女骑士 ｜ krea2 日系 银发少女）\n"
-    "常用：silver（默认·快）/ anima（三档·最高清）/ krea2 系 13 风格"
+    "常用：silver（默认·快）/ anima（三档·最高清）/ krea2 系 8 风格"
     " / qwen（写实·能写中文）/ miao（皮肤质感）\n"
     "剧情：私聊发「gal 开局」→ 回 A/B 推进 ｜ gal 状态 / 存档 / 读档 / 结束\n"
     "全部渠道 / 引用玩法 / 造卡 / 聊角色：@%s /更多渠道"
@@ -1499,7 +1499,7 @@ def _enqueue_nai(prompt, target, target_id, nai_i2i=None, intent=None,
 # 两族仍按「族」压缩，不逐个列：
 #   - `hd_3_` 的 4 个画风在 Available Skills 里有逐条摘要，参数里再抄一遍是浪费
 #     （见 test_skill_param_does_not_relist_channels）；
-#   - `krea2-` 有 13 条，逐个列会把参数说明撑爆。
+#   - `krea2-` 有 8 条（2026-12-10 封存 4 条后），逐个列会把参数说明撑爆。
 # 族里一个都没装时，这一族整条不出现。
 _FAMILY_TEXT = (("hd_3_", "`hd_3_<画风>`"), ("krea2-", "krea2系"))
 
@@ -1560,8 +1560,14 @@ def _skill_param_desc():
     if {"anima-line", "anima-2s", "anima-real", "anima-guizhencao",
             "anima-flesh", "anima-clear-2", "anima-soft-2",
             "anima-gloss-2"} <= set(_CHANNELS):
-        parts.append("anima线条 / anima 2s / 写实 / 鬼针草 / 肉感 / Clear 二 / "
-                     "Soft 二 / Gloss 二 是八个独立渠道，别拆成 anima 加画风。")
+        # 2026-12-10：加 `anima 2n`（anima-line 只换 2.9B 底模 + 一段 cfg 3 的那条）。
+        # 必须在句子里点名，只靠 `本机装了：…` 那串 id，9B 认不出「2n」→ 会自己
+        # 填 `anima-2s`（14:44 实测），白跑一张。
+        parts.append("anima线条 / anima 2n / anima 2s / 写实 / 鬼针草 / 肉感 / "
+                     "Clear 二 / Soft 二 / Gloss 二 是九个独立渠道，别拆成 anima 加画风。")
+    if "anima-2n" in set(_CHANNELS):
+        # 单独一句，理由同上：它和 `anima-2s` 只差一个字母，模型最容易张冠李戴。
+        parts.append("「anima 2n」是独立渠道（2.9B 底模 / cfg 3），别传 anima-2s。")
     parts.append("平时只在用户点名画风、尺寸、渠道时才传；分不清就照 Available Skills 摘要选。"
                  "引用图默认不垫图：按图反推 / 沿用原渠道改词文生图重画；"
                  "只有他明说图生图 / 在这张上改才垫——**能垫图的只有 qwen（修复用 "
@@ -1606,15 +1612,18 @@ tool = {
                   "prompt 写完整主谓宾的句子，不写标签堆、不写负面词、不传 lora；只出单张，要多变体分多次调用。\n"
                   "- `qwen-restore`：只在明说修复（修复 / 修清楚 / 去糊 / qwen 修复）时传，必须配 `source_image=1`，prompt 可留空。\n"
                   "- moss 系：`moss-qunyou` / `moss-light` / `moss-warm`。说 moss 就传 `moss-qunyou`。\n"
-                  "- krea2 系 15 条：`krea2米山舞` / `krea2日系` / `krea2亚洲真人` / `krea2动漫真人` / "
-                  "`krea2真人cos` / `krea2宝可梦` / `krea2柔光` / `krea2奶油` / `krea2写实` / `krea2通用` / "
-                  "`krea2铭音` / `krea2鬼针草` / `krea2铭鬼` / `krea2现实` / `krea2闪亮`。"
+                  "- krea2 系 8 条：`krea2亚洲真人` / `krea2动漫真人` / "
+                  "`krea2真人cos` / `krea2奶油` / `krea2通用` / `krea2极光` / "
+                  "`krea2现实` / `krea2闪亮`。"
                   "`krea2动漫真人` 必须带触发词 `transform the image to realistic photograph`。"
-                  "`krea2米山舞` / `krea2铭音` / `krea2铭鬼` 的风格前缀自动拼，不要自己写；其余标签式英文自己写。"
                   "`krea2现实` / `krea2闪亮` 都是双 LoRA（极光旧梦 + 第二个风格 LoRA），别写 anime / illustration；"
                   "**裸「闪亮」是形容词、不是渠道名**，用户只说「闪亮一点」不要换渠道。"
                   "只点名 krea2 就传 `krea2-jiguang`。"
-                  "极光是 krea2 里**唯一能接参考图**的一条（另一个能垫图的就是 qwen）。\n"
+                  "极光是 krea2 里**唯一能接参考图**的一条（另一个能垫图的就是 qwen）。"
+                  # 2026-12-10：米山舞 / 柔光 / 写实 / 鬼针草已封存（挪进 skills/_off/），
+                  # 旧说法照样认但落默认档；日系/pokemon/铭音/铭鬼的目录也早就不在了。
+                  "（`krea2米山舞` / `krea2柔光` / `krea2写实` / `krea2鬼针草` 等旧说法已封存，"
+                  "照样认但落默认档，别当渠道填。）\n"
                   "- `nffa`：点名才用。标签式英文自己写全，不叠负面词；传 lora 会把画风顶掉；不支持垫图。\n"
                   "- `image_gen_v1`：只在点名 sd 或 sd 模型时用，不支持垫图。\n"
                   "`silver` 是默认渠道，不传 skill 就走它；明说用 silver 也可以显式传。\n"

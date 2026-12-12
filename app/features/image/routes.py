@@ -282,7 +282,7 @@ def _translate_prompt(skill, prompt):
 # 列表展示顺序：最常用的排前面，其余按名字。QQ 那边渠道词一堆，这里只挑
 # 头部的几个——其余字母序也够找。
 _HEAD = ("silver", "hd_3_clear", "hd_3_curvy", "hd_3_gloss",
-         "hd_3_soft", "anima-line", "anima-2s", "anima-real",
+         "hd_3_soft", "anima-line", "anima-2n", "anima-2s", "anima-real",
          "qwen_image_v1", "qwen-charsheet", "krea2-jiguang",
          "nai", "nai_wide", "cunny", "miao", "jank", "nffa")
 
@@ -566,7 +566,11 @@ def _run(job):
                 or ("web_" + str(job.get("owner") or "anonymous")),
                 # 这张由本台台账管（2026-12-05）：队列层别存它的存档，
                 # 重启时由 `restore_jobs` 重建，不然两边各恢复一遍就是两张。
-                web_job=job["id"])
+                web_job=job["id"],
+                # 归属（2026-12-10 用户拍板）：网页任务的 target 恒为 "web"，
+                # 只有这个字段能说清是谁提交的（真人是 QQ 号、未登录是
+                # guest_xxx）。状态页与 pending_jobs 账本都靠它。
+                owner=str(job.get("owner") or ""))
             if queued is None:
                 raise RuntimeError(reason or "NAI 队列拒绝了这张图")
             queued.cancel = job["abort"]
@@ -608,7 +612,11 @@ def _run(job):
                 or ("web_" + str(job.get("owner") or "anonymous")),
                 i2i_src=i2i_src, i2i_name=_I2I_PLACEHOLDER,
                 # 同上：本台台账管，队列层不存二份。
-                web_job=job["id"])
+                web_job=job["id"],
+                # 归属（2026-12-10 用户拍板）：网页任务的 target 恒为 "web"，
+                # 只有这个字段能说清是谁提交的（真人是 QQ 号、未登录是
+                # guest_xxx）。状态页与 pending_jobs 账本都靠它。
+                owner=str(job.get("owner") or ""))
             if mj is None:
                 raise RuntimeError(reason or "没排上队")
             mj.cancel = job["abort"]
@@ -708,7 +716,7 @@ def _run(job):
                                       with_entry=True, abort=job["abort"],
                                       task_tag=job["id"], on_pid=_on_pid,
                                       out_dir=_out_dir_for(job),
-                                      batch="workspace"),
+                                      batch="workspace", web_job=job["id"]),
                 "[跑图台 %s]" % job["id"])
             # 采完样才出的图，也可能已经被终止（_submit 在回调里看 abort 会抛）
             if job["abort"].is_set():

@@ -672,8 +672,10 @@ class WorkerSpawnTest(unittest.TestCase):
             ["image-worker-nai-%d" % i
              for i in range(image_jobs.NAI_CONCURRENCY)])
         # 每个线程拿到的都是自己那条通道——拿错了就是把云端任务喂给 ComfyUI
+        # （2026-12-09：NAI_CONCURRENCY 从 2 改成 1，这里跟着并发数走，别再写死）
         self.assertEqual([args[0] for _, args in self.started],
-                         [image_jobs._COMFY, image_jobs._NAI, image_jobs._NAI])
+                         [image_jobs._COMFY] +
+                         [image_jobs._NAI] * image_jobs.NAI_CONCURRENCY)
 
     def test_second_call_starts_nothing(self):
         image_jobs._COMFY.worker_started = False
@@ -1991,6 +1993,29 @@ class FailTextTest(unittest.TestCase):
         self.assertIn("没在线", text)
         self.assertNotIn("HTTPConnectionPool", text)
 
+    def test_nai_402_and_429_get_different_advice(self):
+        """402 和 429 要说成两件事（2026-12-09）。
+
+        现场：跑图台一次连发 5 张 nai，全挂 402，日志只有「402 Client Error:
+        Payment Required」，谁都看不出是额度没了；另一头同号并发又会 429
+        Concurrent generation is locked。两句混成一句「图没画出来（NAI：402
+        Client Error…）」，对方不知道该等还是该充钱。
+        """
+        exc429 = RuntimeError(
+            "NAI 生成失败 429：并发被锁（同一 token 不能同时生成）"
+            "（NAI 原文：Concurrent generation is locked）")
+        t429 = image_jobs._fail_text(exc429, skill="nai")
+        self.assertIn("正在生成", t429)
+        self.assertIn("等", t429)
+
+        exc402 = RuntimeError(
+            "NAI 生成失败 402：Anlas 余额/配额不足（NAI 原文：Payment Required）")
+        t402 = image_jobs._fail_text(exc402, skill="nai")
+        self.assertIn("额度不够", t402)
+        self.assertIn("Anlas", t402)
+        # 两句话术必须真的不同，别又混成一句
+        self.assertNotEqual(t429, t402)
+
     def test_timeout_keeps_its_own_wording(self):
         text = image_jobs._fail_text(TimeoutError("生成超时 (600s)"))
         self.assertIn("超时", text)
@@ -2557,6 +2582,26 @@ class HeavySwitchRestartTest(unittest.TestCase):
             self.assertEqual(self._run("moss", "anima-line"), [])
             self.assertEqual(self._run("qwen_image_v1", "anima-line"), ["restart"])
 
+    # ── 2026-12-10 归族：同族变体互切不重启 ───────────────────────────
+    def test_same_family_variants_do_not_restart(self):
+        """`anima-line ↔ anima-2s` 是同一族，不重启（用户原话「anima 渠道就是
+        同一族的呀」）。
+
+        现场代价：这两条被当成「换了渠道」，任务一交替就每张重启一次，
+        12:33~12:59 半小时记了 14 次「已重启完成」，12:47 那次 reboot 撞上
+        旧进程还在跑图，8188 的 listen socket 被打成 `WinError 64` 死掉。
+        """
+        for a, b in (("anima-2s", "anima-line"), ("anima-line", "anima-2s"),
+                     ("anima-real", "anima-line"), ("anima-tags", "anima-2s")):
+            self.assertEqual(self._run(a, b), [], "%s → %s 同族不该重启" % (b, a))
+
+    def test_family_grouping_does_not_swallow_other_families(self):
+        """归族只收 anima，别把别的渠道也顺手并进来。"""
+        self.assertEqual(image_jobs._skill_family("anima-line"), "anima")
+        self.assertEqual(image_jobs._skill_family("anima-2s"), "anima")
+        for other in ("moss-qunyou", "krea2-real", "qwen_image_v1", "silver"):
+            self.assertEqual(image_jobs._skill_family(other), other)
+
 
 class _TickingClock:
     """每读一次往前走 step 秒——把轮询循环快速推到超时。"""
@@ -2589,6 +2634,12 @@ class RestartOnLowRamTest(unittest.TestCase):
         self._threshold(3.0)
         self.stat_calls = []
         self.reboot_calls = []
+        # `_comfy_queue_idle`（2026-12-10）在「重启完成」判定里会多问一次
+        # `/queue`；默认应答是空队列 = 真重启后的干净进程。要模拟「旧进程
+        # 还在跑图」的用例自己改 `self.queue_payload`。
+        self.queue_calls = []
+        self.queue_payload = {"queue_running": [], "queue_pending": []}
+        self.queue_error = None
         # `_restart_comfy` 探到「太快回来」时会转去进程级强杀。测试里绝不能
         # 让它真跑——那会 os.kill 掉本机 8188 上正在出图的 ComfyUI。
         p = mock.patch.object(image_jobs, "_force_restart_comfy",
@@ -2624,6 +2675,14 @@ class RestartOnLowRamTest(unittest.TestCase):
             if url.endswith("/system_stats"):
                 self.stat_calls.append(url)
                 return _next_stats()
+            if url.endswith("/queue"):
+                self.queue_calls.append(url)
+                if self.queue_error is not None:
+                    raise self.queue_error
+                resp = mock.Mock()
+                resp.status_code = 200
+                resp.json = mock.Mock(return_value=self.queue_payload)
+                return resp
             if url.endswith("/manager/reboot"):
                 self.reboot_calls.append(url)
                 if reboot_error is not None:
@@ -2708,6 +2767,33 @@ class RestartOnLowRamTest(unittest.TestCase):
         self._patch([OSError("down"), OSError("down"), 6.0],
                     clock=_TickingClock())
         self.assertTrue(image_jobs._restart_comfy(timeout=120))
+
+    def test_busy_queue_means_the_old_process_is_still_drawing(self):
+        """端口回话 ≠ 换了个干净进程（2026-12-10 实录）。
+
+        `reboot` 发出去时旧进程手上那张图还在跑（50.57 秒后才
+        `Prompt executed`），而 `/system_stats` 是纯读内存的 handler、照样
+        秒回 200 —— 13 秒就判「重启完成」，新实例随后抢 8188，旧实例的
+        listen socket 被打成 `WinError 64`，端口死掉、8GB 显存焊住。
+        """
+        self.queue_payload = {"queue_running": [[0, "qwen", {}, {}, ["7"]]],
+                              "queue_pending": []}
+        self._patch([6.0], clock=_TickingClock())
+        self.assertFalse(image_jobs._restart_comfy(timeout=30))
+        self.assertTrue(self.queue_calls, "判完成之前必须先问一次 /queue")
+
+    def test_pending_queue_also_blocks_the_judgement(self):
+        """排队中也一样：新进程里不可能有排队。"""
+        self.queue_payload = {"queue_running": [],
+                              "queue_pending": [[1, "anima-2s", {}, {}, ["8"]]]}
+        self._patch([6.0], clock=_TickingClock())
+        self.assertFalse(image_jobs._restart_comfy(timeout=30))
+
+    def test_unreachable_queue_is_not_ready(self):
+        """`/queue` 答不上来也算没回来，宁可多等一轮。"""
+        self.queue_error = OSError("Connection refused")
+        self._patch([6.0], clock=_TickingClock())
+        self.assertFalse(image_jobs._restart_comfy(timeout=30))
 
     def test_instant_come_back_is_treated_as_a_fake_restart(self):
         """「0 秒就重启好了」= 旧进程一步都没动（2026-10-24 现场）。
@@ -3627,8 +3713,13 @@ class TaskTimeoutBySkillTest(unittest.TestCase):
         #   末尾 2x → 3328×4864（16.19 MP，1.5× 的 1.78 倍）。同日 1.5× 实测
         #   51.7~131.8 秒（37 张，中位 ≈77），2.0× 估 90~210 ⇒ 180 接不住。
         #   ⚠️ 只这一条，其余 krea2 仍 1.5× / 180。
+        # 2026-12-10 加 `anima-2n`(300)：anima-line 只换一段底模（1.3B → realskin
+        #   2.9B）+ 一段 cfg 1 → 3，画布 1024×1536、20 步。2.9B 比 1.3B 深一倍多，
+        #   实测 832×1216 / 20 步单张 81 s，外推 1024×1536 ≈145 s；再叠冷载
+        #   读盘就咬到 180 的兜底了，所以单给 300（≈ 热态 2 倍余量）。
         self.assertEqual(sorted(image_jobs.SKILL_TIMEOUTS),
-                         ["_comic_batch", "krea2-jiguang", "moss", "moss-light",
+                         ["_comic_batch", "anima-2n", "krea2-jiguang", "moss",
+                          "moss-light",
                           "moss-qunyou", "moss50", "moss8", "moss_page",
                           "qwen-charsheet", "qwen-hd", "qwen-real",
                           "qwen-restore", "qwen30",
@@ -3649,6 +3740,8 @@ class TaskTimeoutBySkillTest(unittest.TestCase):
         self.assertEqual(image_jobs.task_timeout("sf"), 360)
         # 2026-11-16 极光单独 2.0× → 300（见上面键清单那条注释）
         self.assertEqual(image_jobs.task_timeout("krea2-jiguang"), 300)
+        # 2026-12-10 anima-2n 单独 300（2.9B 比 1.3B 慢，180 咬不住）
+        self.assertEqual(image_jobs.task_timeout("anima-2n"), 300)
         # 其余 krea2 渠道没进表，照旧回落全局 180
         self.assertEqual(image_jobs.task_timeout("krea2-general"),
                          image_jobs.TASK_TIMEOUT)
@@ -5030,13 +5123,21 @@ class ComfyFailedTest(_Base):
         self.assertIn("OutOfMemoryError", str(job.error))
         notice.assert_called_once()
 
-    def test_fail_text_says_oom_and_peak(self):
+    def test_fail_text_hides_oom_from_the_user(self):
+        """OOM 不给对方看技术细节（2026-12-10 用户拍板）。
+
+        原先会回「这张把显存/内存撑爆了（…），这次显存峰值 12082 MB」。
+        用户原话：「用户他不需要看到这个东西，你只需要告诉用户，刚才那张图
+        画失败了，重新生成一次就行」。所以这里钉死：文本里不出现显存/内存/
+        峰值数字，只留一句重喊。
+        """
         exc = image_jobs.ComfyFailed(
             detail="torch.OutOfMemoryError: Allocation on device failed",
             node="VAEDecodeTiled")
         text = image_jobs._fail_text(exc, skill="moss-qunyou", peak_mb=12082)
-        self.assertIn("撑爆", text)
-        self.assertIn("12082", text)
+        for banned in ("显存", "内存", "12082", "撑爆", "OutOfMemory"):
+            self.assertNotIn(banned, text)
+        self.assertIn("重新生成", text)
         self.assertNotIn("跑完了", text)
 
     def test_fail_text_without_oom_keeps_the_reason(self):

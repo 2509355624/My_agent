@@ -34,6 +34,16 @@ QQ_EXE = Path(r"D:\APP\qq\QQ.exe")
 _SYS32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+# 「进程活着但端口不通」判僵尸的门槛（秒，2026-12-10）。
+# 现场：ComfyUI 的 listen socket 被 `[WinError 64] 指定的网络名不再可用`
+# 打断后，进程和 8GB 显存还焊着，但 8188 已经没人监听。控制台原来只看
+# `_existing_comfy_pids()`，见到 PID 就当「已有进程启动中」直接返回，于是
+# 用户点多少次「启动」都不会真的换进程（面板上还显示「启动中 · 1 分钟」，
+# 那是 started_at 的读数，不是真在启动）。
+# 正常启动十几秒就能监听，给 90 秒的窗口：没到就不动它（可能真在加载），
+# 超过了还没端口，才按僵尸清掉重来。
+COMFY_ZOMBIE_AFTER_SECONDS = 90
+
 
 def _sys_tool(name: str) -> str:
     """系统命令走全路径，别依赖 PATH（有些 cmd 环境里 System32 不在 PATH）。"""
@@ -159,6 +169,20 @@ class ServiceManager:
             # 用户看到的就是“一直闪”的 cmd 窗口（2026-11-18 实测）。
             if spec.id == "comfyui":
                 existing = self._existing_comfy_pids()
+                # 僵尸先清掉（2026-12-10）：进程在、端口不通、活得也够久了，
+                # 就是那次 `WinError 64` 之后的半死状态。不清它，下面这段
+                # 「已有进程启动中」会把用户永远挡在门外。
+                if existing and not self._port_open(spec.port or 0):
+                    age = self._oldest_age(existing)
+                    if age is not None and age >= COMFY_ZOMBIE_AFTER_SECONDS:
+                        log.warning(
+                            "ComfyUI 进程在（PID %s，已活 %.0f 秒）但 %s 端口"
+                            "不通，判为僵尸，清掉重来",
+                            "、".join(str(pid) for pid in existing[:3]),
+                            age, spec.port)
+                        for pid in existing:
+                            self._kill_pid(pid, tree=True)
+                        existing = []
                 if existing:
                     with self._lock:
                         st = self._states[spec.id]
@@ -459,6 +483,26 @@ class ServiceManager:
             return list(comfy_launch.process_pids() or [])
         except Exception:                                # noqa: BLE001
             return []
+
+    @staticmethod
+    def _oldest_age(pids: list[int]) -> float | None:
+        """这组 PID 里活得最久的那个活了多少秒；问不到就 None。
+
+        None 的语义是「信息不明」，调用方据此**不动手**：宁可再等一轮，
+        也不要在一个可能正忙着加载权重的进程头上硬杀。
+        （已经跑起来的孩子不会因为被多等 90 秒出事，被误杀的会。）
+        """
+        if psutil is None:
+            return None
+        ages = []
+        for pid in pids:
+            try:
+                ages.append(time.time() - psutil.Process(pid).create_time())
+            except Exception:                            # noqa: BLE001
+                continue
+        if not ages:
+            return None
+        return max(ages)
 
     def _wait_ready(self, spec: ServiceSpec, proc: subprocess.Popen) -> tuple[str, str]:
         deadline = time.time() + spec.start_timeout

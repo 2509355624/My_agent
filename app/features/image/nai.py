@@ -228,6 +228,40 @@ def _build_body(prompt, seed, image_b64=None, strength=None,
     return body
 
 
+# NAI 4xx 的人话解释（2026-12-09 实测补的）。原先只 `raise_for_status()`，
+# 日志里只剩「402 Client Error: Payment Required for url: …」，402 和 429
+# 混成一团分不清——到底是余额不够，还是同 token 并发被锁，看日志完全看不
+# 出来（实测并发两张会被回 429 "Concurrent generation is locked"，两张一起
+# 废）。这几条把状态码翻成一眼能懂的话，原文也留着备查。
+_NAI_ERR_HINTS = {
+    401: "token 无效或已失效",
+    402: "Anlas 余额/配额不足",
+    429: "并发被锁（同一 token 不能同时生成）",
+}
+
+
+def _error_detail(resp):
+    """把 NAI 的 4xx 响应体压成一句话。
+
+    NAI 的错误体长这样：{"statusCode": 402, "message": "..."}。能解析就取
+    message，解析不出来就退回原文前缀，绝不再抛第二个异常。
+    """
+    raw = (resp.text or "").strip()
+    msg = ""
+    try:
+        body = resp.json()
+        if isinstance(body, dict):
+            msg = str(body.get("message") or "").strip()
+    except ValueError:
+        pass
+    hint = _NAI_ERR_HINTS.get(resp.status_code, "")
+    if hint and msg:
+        return "%s（NAI 原文：%s）" % (hint, msg[:160])
+    if hint:
+        return hint
+    return (msg or raw)[:200]
+
+
 def _post_png(body, timeout, seed):
     """发请求 → 解包。文生图 / 图生图共用这一段（差异全在 body 里）。"""
     session = requests.Session()
@@ -252,7 +286,12 @@ def _post_png(body, timeout, seed):
         json=body,
         timeout=timeout,
     )
-    resp.raise_for_status()
+    # 不直接 raise_for_status：那样只剩一句「402 Client Error」，看不出是
+    # 余额不够还是并发被锁。这里把状态码 + 响应体意思一起塞进异常。
+    if resp.status_code >= 400:
+        detail = _error_detail(resp)
+        log.warning("NAI 生成被拒 %d：%s", resp.status_code, detail)
+        raise RuntimeError("NAI 生成失败 %d：%s" % (resp.status_code, detail))
 
     # 不能靠 Content-Type：NAI 实际返回的是 binary/octet-stream（不是
     # application/zip），按 ctype 判断会把整个 zip 当 png 发出去——群里

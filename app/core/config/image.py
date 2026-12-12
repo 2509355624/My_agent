@@ -293,17 +293,16 @@ NAI_PROXY = os.getenv("NAI_PROXY", "")
 NAI_ENABLED = os.getenv("NAI_ENABLED", "true").lower() not in ("0", "false", "no", "")
 NAI_OPEN_ACCESS = os.getenv("NAI_OPEN_ACCESS", "true").lower() not in ("0", "false", "no", "")
 
-# NAI 展示开关（2026-12-06 封存）。用户已经没有 NAI 账号了，要求**隐藏而不是删除**：
-# - 跑图台的渠道清单里不再出现 nai / nai_wide；
-# - QQ 那边的菜单、`generate_image` 的渠道说明里不再提它（模型根本不知道有这个渠道，
-#   也就不会推荐、不会去点名）；
-# - 管理页不再显示 NAI 总闸和单群「NAI」开关。
+# NAI 展示开关。2026-12-06 曾封存（当时没账号了，要求隐藏而不是删除）；
+# **2026-12-09 账号接回**（新 persistent token 实测出图成功），按原设计只翻这一处：
+# - 跑图台渠道清单重新出现 nai / nai_wide；
+# - QQ 菜单、`generate_image` 的渠道说明恢复提及；
+# - 管理页 NAI 总闸与单群开关重新显示。
 #
-# **只关展示，逻辑全留**：`app/features/image/nai.py`、jobs 里的云端分支、
-# `nai_allowed()`、settings 里的 nai_enabled / nai_groups / nai_private 一个没动，
-# 已在跑的任务也不受影响（它们按 skill 名走，不看这个开关）。
-# 哪天把账号接回来，把这里改回 True 就全恢复，不用改任何别的地方。
-NAI_VISIBLE = False
+# 封存期间逻辑一条没删（`app/features/image/nai.py`、jobs 云端分支、
+# `nai_allowed()`、settings 的 nai_enabled / nai_groups / nai_private 全在），
+# 所以这里改回 True 就全恢复。
+NAI_VISIBLE = True
 
 # ─── 生图审核（出图前最后一道闸）────────────────────
 # 单张的识图超时。**故意比 VISION_TIMEOUT 短**：

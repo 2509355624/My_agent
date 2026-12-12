@@ -1182,15 +1182,20 @@ class HdChannelTest(unittest.TestCase):
 
 
 KREA2_CHANNELS = [
-    "krea2-yoneyama", "krea2-rella", "krea2-asianmix", "krea2-anime2real",
-    "krea2-coscandid", "krea2-pokemon", "krea2-softlight", "krea2-creamy",
-    "krea2-real", "krea2-general", "krea2-mingyin", "krea2-guizhencao",
-    "krea2-minggui",
+    "krea2-anime2real", "krea2-asianmix", "krea2-coscandid", "krea2-creamy",
+    "krea2-general", "krea2-jiguang", "krea2-shanliang", "krea2-xianshi",
 ]
 
-# 含骨架 `krea2` 自己：它已下架（不在 `list_skills()` 里、点名不到），但目录和
-# 文档都还在原地，改骨架时照样得跟着走。形状锁只圈那 13 条在卖的，文档锁得算它。
-KREA2_ALL_DIRS = ["krea2"] + KREA2_CHANNELS
+# 2026-12-10 用户拍板封存四条（30 天用量 ≤10 次）：米山舞 / 柔光 / 写实 / 鬼针草。
+# 目录已挪进 `skills/_off/`，不再进形状锁；旧点名词仍留在 `_FIXED_CHAN_MAP`
+# 里兜底（点了落默认档，不会把词塞进提示词）。
+KREA2_ARCHIVED_20261210 = [
+    "krea2-yoneyama", "krea2-softlight", "krea2-real", "krea2-guizhencao",
+]
+
+# 骨架 `krea2` 和 rella / pokemon / mingyin / minggui / jiguang-1x 的目录早就不在了，
+# 不再算「原地保留」——这里只圈还在卖的 8 条。
+KREA2_ALL_DIRS = list(KREA2_CHANNELS)
 
 # 中文点名别名 → 目录名。顺序与 `direct_gen._FIXED_CHAN_RE` 里的分支一致
 # （同族里没有互相做前缀的名字，所以顺序不敏感，但保持一致好核对）。
@@ -1208,6 +1213,11 @@ KREA2_ALIASES = (
     ("krea2铭音", "krea2-mingyin"),
     ("krea2鬼针草", "krea2-guizhencao"),
     ("krea2铭鬼", "krea2-minggui"),
+)
+
+# 还在卖的 8 条对应的别名（工具描述里必须写全这几个，封存的不算）。
+KREA2_LIVE_ALIASES = tuple(
+    (a, c) for a, c in KREA2_ALIASES if c in KREA2_CHANNELS
 )
 
 
@@ -1439,15 +1449,21 @@ class Krea2ChannelTest(unittest.TestCase):
         self.assertEqual(_parse_channel("krea2米山舞 1girl")[0], "krea2-yoneyama")
 
     def test_tool_description_lists_all_ten(self):
-        """工具描述那张渠道清单要写全 13 条**别名**，否则模型编不出新渠道名。"""
+        """工具描述那张渠道清单要写全在卖的 8 条**别名**，否则模型编不出新渠道名。
+
+        2026-12-10：米山舞 / 柔光 / 写实 / 鬼针草封存后，描述里只留 8 条，
+        旧说法用一句「已封存、落默认档」兜底。
+        """
         from app.tools.normal.generate_image import tool
         desc = tool["description"]
-        for alias, _cid in KREA2_ALIASES:
+        for alias, _cid in KREA2_LIVE_ALIASES:
             self.assertIn(alias, desc, "工具描述没写渠道 %s" % alias)
-        self.assertIn("13 条", desc)
+        self.assertIn("8 条", desc)
+        for gone in ("krea2米山舞", "krea2柔光", "krea2写实", "krea2鬼针草"):
+            self.assertNotIn(gone + "`", desc, "描述里还把封存的 %s 当渠道列着" % gone)
 
     def test_revise_template_lists_all_ten_ids(self):
-        """改图管道（`_REVISE_TEMPLATE`）里要写全 13 条**目录名**。
+        """改图管道（`_REVISE_TEMPLATE`）里要写全在卖的 8 条**目录名**。
 
         它不走 `_MASTER_TEMPLATE`，渠道清单得自己写一份——两处漏一处，
         那条管道就认不出新渠道（用户引用一张图 + 点名 krea2奶油 → 静默走默认档）。
@@ -2482,6 +2498,153 @@ class Anima2sChannelTest(unittest.TestCase):
         self.assertNotIn(self.NAME, gi._I2I_SKILLS)
 
 
+class Anima2nChannelTest(unittest.TestCase):
+    """`anima-2n` —— 2026-12-10 用户从 anima-line 派生的第二个换底模版。
+
+    用户原话：「就叫做 anima-2n 吧，然后默认 1024×1536，然后的话那个 2x 放大的
+    节点是有函数屏蔽的这个不用担心」。
+
+    跟 `anima-2s` 是两回事（别混）：本渠道**只换一段底模 + 抬一段 cfg**，
+    6 条 LoRA（含双 detailer）、二段 euler 20 步、1.2× latent 全照 anima-line；
+    anima-2s 那条是 15/10 步、双 er_sde、第 5 条换 Anima_in_real。
+    """
+
+    NAME = "anima-2n"
+
+    def test_loads_as_image_skill(self):
+        data = load_skill(self.NAME)
+        self.assertIsNotNone(data, self.NAME)
+        self.assertEqual(data["kind"], "生图", self.NAME)
+        # 18 = 20 个节点里摘掉了 2x 放大的那对（bypass 开着时，见下面那条）
+        self.assertGreaterEqual(len(data["workflow"]), 16, self.NAME)
+
+    def test_stage1_is_the_29b_base(self):
+        wf = _load(self.NAME)
+        base = _base_file(wf, wf[_stage1(wf)]["inputs"]["model"])
+        self.assertEqual(base, "miaomiaoRealskin_anima29B10.safetensors")
+
+    def test_stage2_is_silvermoonmix_and_bare(self):
+        wf = _load(self.NAME)
+        ref = wf[_stage2(wf)]["inputs"]["model"]
+        self.assertEqual(wf[ref[0]]["class_type"], "UNETLoader")
+        self.assertEqual(wf[ref[0]]["inputs"]["unet_name"],
+                         "silvermoonmixAnimaEvolved_v2329BTurbo.safetensors")
+
+    def test_first_pass_is_cfg_3_while_the_turbo_refiner_stays_at_1(self):
+        """2.9B 是 bf16 非 turbo，一段 cfg 1 会向均值塌缩（实测发灰发软）。
+
+        二段是 turbo，cfg 1 才是它的正常档，跟着抬到 3 只会把图烧掉。
+        """
+        wf = _load(self.NAME)
+        s1, s2 = wf[_stage1(wf)]["inputs"], wf[_stage2(wf)]["inputs"]
+        self.assertEqual(s1["cfg"], 3, "一段必须是 cfg 3")
+        self.assertEqual(s2["cfg"], 1, "二段 turbo 保持 cfg 1")
+        self.assertEqual(s1["steps"], 20)
+        self.assertEqual(s2["steps"], 20)
+        self.assertEqual(s1["sampler_name"], "er_sde")
+        self.assertEqual(s2["sampler_name"], "euler")
+        self.assertEqual(s1["denoise"], 1)
+        self.assertEqual(s2["denoise"], 0.25)
+
+    def test_skeleton_is_identical_to_anima_line(self):
+        """6 条 LoRA 同序同强度（连第 5 条双 detailer 都一致）。"""
+        mine, theirs = _load(self.NAME), _load("anima-line")
+        _, chain = _lora_chain(mine)
+        _, ref_chain = _lora_chain(theirs)
+        self.assertEqual(len(chain), 6, self.NAME)
+        self.assertEqual(len(chain), len(ref_chain), self.NAME)
+        for i, ((_, f1, s1), (_, f2, s2)) in enumerate(zip(chain, ref_chain)):
+            self.assertEqual((f1, s1), (f2, s2), "第 %d 条 LoRA 应与 anima-line 同" % (i + 1))
+        self.assertEqual(mine[_upscale(mine)]["inputs"]["scale_by"], 1.2)
+        self.assertEqual(mine["8"]["inputs"]["text"],
+                         theirs["8"]["inputs"]["text"])
+        prefix = ("tianliang_duohe_fangdongye, (ask $askzy$:0.6), "
+                  "ciloranko, (sho_(sho_lwlw):0.8), masterpiece, best quality, "
+                  "ultra-detailed, absurdres, sensitive, ")
+        text = mine["4"]["inputs"]["text"]
+        self.assertTrue(text.startswith(prefix))
+        self.assertEqual(text[len(prefix):], "__MULTI_PROMPTS__")
+        self.assertEqual(_raw(self.NAME).count("__SEED__"), 2)
+
+    def test_canvas_is_1024x1536(self):
+        wf = _load(self.NAME)
+        latent = _all(wf, "EmptyLatentImage")
+        self.assertEqual(len(latent), 1, self.NAME)
+        self.assertEqual(wf[latent[0]]["inputs"]["width"], 1024)
+        self.assertEqual(wf[latent[0]]["inputs"]["height"], 1536)
+
+    def test_upscale_nodes_are_kept_on_disk_and_the_policy_function_strips_them(self):
+        """用户的「函数屏蔽」：节点留在工作流里，运行时由 `bypass_image_upscale()` 摘掉。
+
+        本文件顶部把 `upscale_bypass_enabled` 打了 `lambda: False` 的桩（其余用例
+        要看未旁路的完整骨架），所以这里不验 `load_skill()`，直接验那个函数本身：
+        磁盘原文必须有 2x 放大这对节点，函数一跑就得消失、SaveImage 回接到 VaEDecode。
+        """
+        from app.core import skills as _skills
+        import copy as _copy
+        raw = _skills.load_workflow(os.path.join(SKILLS, self.NAME, "workflow.json"),
+                                    apply_policy=False)
+        up = _all(raw, "UpscaleModelLoader")
+        self.assertEqual(len(up), 1, "磁盘原文里 2x 放大节点必须还在")
+        self.assertEqual(raw[up[0]]["inputs"]["model_name"],
+                         "2x_Ani4Kv2_G6i2_Compact_107500.pth")
+        self.assertEqual(len(_all(raw, "ImageUpscaleWithModel")), 1)
+
+        stripped = _skills.bypass_image_upscale(_copy.deepcopy(raw))
+        self.assertEqual(len(_all(stripped, "UpscaleModelLoader")), 0)
+        self.assertEqual(len(_all(stripped, "ImageUpscaleWithModel")), 0)
+        save = _one(stripped, "SaveImage")
+        src = stripped[save]["inputs"]["images"][0]
+        self.assertIn(src, stripped, "SaveImage 的上游被摘没了")
+        self.assertEqual(stripped[src]["class_type"], "VAEDecode")
+        self.assertEqual(len(stripped), len(raw) - 2)
+
+    def test_named_forms_resolve(self):
+        from app.features.image.direct_gen import _parse_channel, _strip_own_names
+        for text, want in (("anima 2n 少女", "anima-2n"),
+                           ("anima2n 少女", "anima-2n"),
+                           ("anima-2n 少女", "anima-2n"),
+                           ("用 anima 2n 画", "anima-2n")):
+            with self.subTest(text=text):
+                self.assertEqual(_parse_channel(text)[0], want)
+        # 2026-12-10 群里真事：手滑多打一个 b（「animab2n」）也得认出来，
+        # 认不出就会被模型自己填的 `anima-2s` 顶掉，白跑一张。
+        for text in ("，animab2n", "animab2n", "anima b 2n"):
+            with self.subTest(text=text):
+                self.assertEqual(_parse_channel(text)[0], "anima-2n")
+        # 别把 2s 抢过来（两条只差一个字母）
+        self.assertEqual(_parse_channel("anima 2s 少女")[0], "anima-2s")
+        self.assertEqual(
+            _parse_channel(_strip_own_names("大大怪，anima 2n，一个少女")),
+            ("anima-2n", "一个少女"))
+
+    def test_registered_everywhere_a_channel_needs(self):
+        from app.core import agents
+        from app.features.image import char_loras, lora_lib
+        from app.features.image.direct_gen import _allowed_skills
+        from app.features.image import routes
+        self.assertTrue(agents.allows_skill("qq", self.NAME))
+        self.assertIn(self.NAME, _allowed_skills())
+        self.assertIn(self.NAME, [c["id"] for c in routes.channels()])
+        self.assertEqual(
+            routes.channels()[[c["id"] for c in routes.channels()].index(self.NAME)]["label"],
+            "anima-2n")
+        self.assertIn(self.NAME, char_loras.CHAR_LORA_SKILLS)
+        self.assertIn(self.NAME, lora_lib.ANIMA_CHANNELS)
+        self.assertEqual(routes.channels()[0]["id"], "silver", "排序没被这条改动带歪")
+
+    def test_timeout_is_more_than_the_default(self):
+        """2.9B 比 1.3B 慢：180 秒（默认）咬不住，得单独给到 300。"""
+        from app.features.image import jobs
+        self.assertEqual(jobs.SKILL_TIMEOUTS.get(self.NAME), 300)
+
+    def test_no_i2i_skeleton(self):
+        from app.tools.normal import generate_image as gi
+        self.assertNotIn("workflow_i2i.json",
+                         os.listdir(os.path.join(SKILLS, self.NAME)))
+        self.assertNotIn(self.NAME, gi._I2I_SKILLS)
+
+
 class AnimaGuizhencaoTest(unittest.TestCase):
     """`anima-guizhencao` —— 2026-10-15 用户加的第三条独立动漫渠道。
 
@@ -2617,13 +2780,15 @@ class MossFourStepRetiredTest(unittest.TestCase):
                 self.assertNotIn(gone, ids)
         self.assertIn("moss-qunyou", ids)
 
-    def test_moss_comic_runs_thirty_steps_while_the_pad_template_stays_8(self):
-        """漫画台 30 步 / cfg 3.5，跑图台模板 8 步 / cfg 3.0（2026-12-07 压消耗）。
+    def test_moss_comic_runs_thirty_steps_while_the_pad_template_stays_20(self):
+        """漫画台 30 步 / cfg 3.5，跑图台模板 20 步 / cfg 3.0。
 
         **这是刻意分档，不是漂移。** 两边的取值路径本来就不一样：
 
-        · 跑图台直接吃 `skills/moss-qunyou/workflow.json` → 8 步 / cfg 3.0，
-          用户在跑图台可以手填覆盖；2026-12-07 因真 OOM 从 25 步降到 8 步；
+        · 跑图台直接吃 `skills/moss-qunyou/workflow.json` → 20 步 / cfg 3.0，
+          用户在跑图台可以手填覆盖；步数沿革：25 步（初始）→ 12-07 因真 OOM
+          临时压到 8 步 → 12-10 用户拍板回到 20 步（「8 步效果太垃圾」），
+          画布同时从 1024×1024 改到 1024×1536；
         · 漫画台 `_draw()` 提交前按 `moss_api.STEPS / CFG` 覆写 → 30 步 / cfg 3.5，
           六格版式（每格仅 341px 宽）留一点采样余量。
 
@@ -2636,8 +2801,11 @@ class MossFourStepRetiredTest(unittest.TestCase):
         samplers = [n for n in wf.values()
                     if n.get("class_type") in ("KSampler", "KSamplerAdvanced")]
         self.assertEqual(len(samplers), 1)
-        self.assertEqual(samplers[0]["inputs"]["steps"], 8)      # 跑图台模板
+        self.assertEqual(samplers[0]["inputs"]["steps"], 20)     # 跑图台模板
         self.assertEqual(samplers[0]["inputs"]["cfg"], 3.0)
+        latent = [n for n in wf.values()
+                  if n.get("class_type") == "EmptyFlux2LatentImage"][0]["inputs"]
+        self.assertEqual((latent["width"], latent["height"]), (1024, 1536))
         self.assertEqual(moss_api.STEPS, 30)                     # 漫画台覆写
         self.assertEqual(moss_api.CFG, 3.5)
         self.assertEqual(moss_api.SKILL, "moss-qunyou")
@@ -2701,7 +2869,11 @@ class MossTwoChannelTest(unittest.TestCase):
         self.assertEqual(got, self.LIGHT_SLOTS)
 
     def test_light_same_skeleton_as_the_default(self):
-        """同骨架：1024×1536 / 25 步 / cfg 3 —— 别偷偷改尺寸或步数。"""
+        """同骨架：1024×1536 / 20 步 / cfg 3 —— 别偷偷改尺寸或步数。
+
+        步数 25 → 20 是 2026-12-10 用户拍板，与 `moss-qunyou` 同步（原话
+        「改成 20 步长」「8 步长效果太垃圾」）。
+        """
         wf = load_skill("moss-light")["workflow"]
         lat = [n for n in wf.values()
                if n.get("class_type") == "EmptyFlux2LatentImage"][0]
@@ -2709,7 +2881,7 @@ class MossTwoChannelTest(unittest.TestCase):
                           lat["inputs"]["height"]), (1024, 1536))
         ks = [n for n in wf.values()
               if n.get("class_type") in ("KSampler", "KSamplerAdvanced")][0]
-        self.assertEqual(ks["inputs"]["steps"], 25)
+        self.assertEqual(ks["inputs"]["steps"], 20)
         self.assertEqual(ks["inputs"]["cfg"], 3)
 
     def test_light_bakes_the_nai5_prefix(self):
@@ -2758,7 +2930,7 @@ class MossTwoChannelTest(unittest.TestCase):
         from app.features.image.routes import channels
         by_id = {c["id"]: c for c in channels()}
         self.assertEqual(by_id["moss-light"]["label"], "moss光影")
-        self.assertEqual(by_id["moss-light"]["steps"], "25")
+        self.assertEqual(by_id["moss-light"]["steps"], "20")
 
 
 class JiguangSingleChannelTest(unittest.TestCase):

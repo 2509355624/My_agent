@@ -323,6 +323,34 @@ function renderSessions(list) {
   }
 }
 
+// 归属（2026-12-10 站主要求）：网页排队的任务没有 QQ 目标，只有提交人。
+// 真人是 QQ 号，未登录是 guest_xxx —— 前者直接显示号，后者显示「游客」+ 尾号，
+// 悬停能看到完整 id。这一格空着就等于「不知道是谁排的」，正是出过大问题的那处。
+function jobWho(j) {
+  if (j.target === "private") {
+    return { main: "私聊 " + (j.name || j.target_id || ""),
+             sub: j.name ? j.target_id : "", title: "" };
+  }
+  if (j.target === "group") {
+    return { main: "群 " + (j.name || j.target_id || ""),
+             sub: j.name ? j.target_id : "", title: "" };
+  }
+  var own = j.owner || "";
+  if (!own) return { main: j.src || "", sub: "", title: "" };
+  if (own.indexOf("guest_") === 0) {
+    return { main: "游客", sub: own.slice(-8), title: own };
+  }
+  return { main: own, sub: "", title: own };
+}
+
+function whoHtmlOf(j) {
+  var w = jobWho(j);
+  var html = esc(w.main);
+  if (w.sub) html += '<br><span class="meta-id">' + esc(w.sub) + '</span>';
+  if (w.title) html = '<span title="' + esc(w.title) + '">' + html + '</span>';
+  return html;
+}
+
 function collectLocal(snap, src) {
   var out = [];
   if (snap && snap.running) out.push({ j: snap.running, running: true, src: src });
@@ -354,6 +382,8 @@ function renderLocalQueue(d) {
     var who = prefix + (j.name || j.target_id || j.src || "");
     var whoHtml = esc(who);
     if (j.name && j.target_id) whoHtml += '<br><span class="meta-id">' + esc(j.target_id) + '</span>';
+    // 网页任务：target 是 "web"、没有 QQ 目标，归属只认 owner（见 jobWho）。
+    if (!j.target_id && !j.name) whoHtml = whoHtmlOf(j);
     // 状态：有 ComfyUI 提交编号 = 采样中；running 但没提交 = 等锁；其余排队
     var stateTag;
     if (running && j.pid) stateTag = '<span class="tag" style="color:var(--success)">采样中</span>';
@@ -391,9 +421,11 @@ function renderNaiQueue(d) {
     var tr = document.createElement("tr");
     var prefix = j.target === "private" ? "私聊 " : (j.target === "group" ? "群 " : "");
     var who = prefix + (j.name || j.target_id || j.src || "");
+    // 同本地队列：没 QQ 目标的（网页）就按 owner 显示归属。
+    var whoHtml = (!j.target_id && !j.name) ? whoHtmlOf(j) : esc(who);
     tr.innerHTML =
       '<td class="who">' + esc(pair.src) + '</td>' +
-      '<td class="who">' + esc(who) + '</td>' +
+      '<td class="who">' + whoHtml + '</td>' +
       '<td class="st">' + esc(j.skill || "—") + '</td>' +
       '<td class="num">' + fmtAgo(j.age) + '</td>' +
       '<td class="num">' + fmtAgo(j.run || null) + '</td>' +

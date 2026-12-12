@@ -791,11 +791,11 @@ class DirectEnqueueTest(unittest.TestCase):
         2026-10-08 实录：用户要 10 张漫画，模型填 skill="sd"，回落 silver，
         回执写「当前渠道：silver」。过一遍命令词映射。
         """
+        # 米山舞 / 宝可梦 的目录已不在（前者 2026-12-10 封存），点名会落默认档，
+        # 不再能映射入队；这里只留还在卖的两条验「命令词 → id」这层映射。
         for word, cid in (("sd", "image_gen_v1"), ("qwen", "qwen_image_v1"),
                           ("nai", "nai"),
-                          ("krea2米山舞", "krea2-yoneyama"),
                           ("krea2真人cos", "krea2-coscandid"),
-                          ("krea2宝可梦", "krea2-pokemon"),
                           ("krea2奶油", "krea2-creamy")):
             with self.subTest(word=word):
                 out, _, m_gen = self._decide(
@@ -2407,11 +2407,13 @@ class NamedChannelBeatsComicTest(unittest.TestCase):
              mock.patch.object(gc, "_generate_comic",
                                return_value=RECEIPT) as m_comic:
             out = direct_gen._revise(self.TEXT, ["data:image/jpeg;base64,A"],
-                                     [], channel="krea2-guizhencao")
+                                     [], channel="krea2-coscandid")
         self.assertEqual(out, "")                        # 回执已直发 → 闭嘴
         m_comic.assert_not_called()
         self.assertEqual(m_desc.call_count, 2)
-        self.assertEqual(m_gen.call_args.kwargs["skill"], "krea2-guizhencao")
+        # 2026-12-10：鬼针草已封存（挪进 `skills/_off/`），点名会落默认档，
+        # 这里改用还在卖的 coscandid 验「点名渠道不许被漫画覆盖」这条规则。
+        self.assertEqual(m_gen.call_args.kwargs["skill"], "krea2-coscandid")
 
 
 class NamedChannelBeatsModelGuessTest(unittest.TestCase):

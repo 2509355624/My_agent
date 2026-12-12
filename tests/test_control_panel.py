@@ -11,9 +11,10 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from app.features.control import launch as launch_module
+from app.features.control import manager as manager_module
 from app.features.control import panel as panel_module
 from app.features.control.panel import create_app
 from app.features.control.specs import default_specs, status_color, status_label
@@ -367,6 +368,72 @@ class PanelRestartHelperTest(unittest.TestCase):
                 server.close()
             except OSError:
                 pass
+
+
+class ComfyZombieTest(unittest.TestCase):
+    """控制台不能只看「PID 在不在」：半死的 ComfyUI 会永远挡住启动。
+
+    2026-12-10 现场：8188 的 listen socket 被打成 `[WinError 64]` 之后，进程
+    和 8GB 显存还焊着，但端口没人监听。面板一直显示「启动中 · PID 10472」，
+    用户点两次启动都 200、进程一动没动（PID 没变，`started_at` 却被刷新，
+    于是永远显示「1 分钟」）。
+    """
+
+    def setUp(self):
+        specs = default_specs()
+        self.spec = next(s for s in specs if s.id == "comfyui")
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        self.mgr = manager_module.ServiceManager(specs=[self.spec], root=root)
+
+    def _launch(self, existing, port_open, age):
+        """跑一次 `_launch`，把真起进程那步全换成探针。"""
+        killed, spawned = [], []
+        fake_proc = Mock()
+        fake_proc.pid = 999
+        fake_proc.poll.return_value = None
+
+        def _spawn(spec):
+            spawned.append(spec.id)
+            return fake_proc, {}
+
+        with patch.object(self.mgr, "_existing_comfy_pids",
+                          return_value=existing), \
+             patch.object(self.mgr, "_port_open", return_value=port_open), \
+             patch.object(self.mgr, "_oldest_age", return_value=age), \
+             patch.object(self.mgr, "_kill_pid",
+                          side_effect=lambda pid, tree=True: killed.append(pid)), \
+             patch.object(self.mgr, "_wait_existing",
+                          return_value=("starting", "等旧进程")), \
+             patch.object(self.mgr, "_wait_ready",
+                          return_value=("running", "在跑")), \
+             patch.object(self.mgr, "_spawn", side_effect=_spawn):
+            self.mgr._launch(self.spec, "启动失败")
+        return killed, spawned
+
+    def test_zombie_is_cleared_then_a_real_process_starts(self):
+        killed, spawned = self._launch([10472, 23708], port_open=False, age=500)
+        self.assertEqual(killed, [10472, 23708])
+        self.assertEqual(spawned, ["comfyui"])
+        self.assertEqual(self.mgr._states["comfyui"].status, "running")
+
+    def test_young_process_is_left_alone(self):
+        """还在正常启动窗口里（<90 秒）的进程不许动——它可能正加载权重。"""
+        killed, spawned = self._launch([10472], port_open=False, age=20)
+        self.assertEqual(killed, [])
+        self.assertEqual(spawned, [])
+        self.assertEqual(self.mgr._states["comfyui"].status, "starting")
+
+    def test_port_open_means_it_is_simply_already_running(self):
+        killed, spawned = self._launch([10472], port_open=True, age=500)
+        self.assertEqual(killed, [])
+        self.assertEqual(spawned, [])
+
+    def test_unknown_age_is_treated_as_still_starting(self):
+        """问不到进程年龄（psutil 缺/权限不足）就别硬杀。"""
+        killed, spawned = self._launch([10472], port_open=False, age=None)
+        self.assertEqual(killed, [])
+        self.assertEqual(spawned, [])
 
 
 if __name__ == "__main__":

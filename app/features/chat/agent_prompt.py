@@ -108,7 +108,8 @@ _BRIEF_PARAM_EXTRA = {
              "点名「anima鬼针草」/「anima肉感」=anima-guizhencao / anima-flesh"
              "（裸「肉感」是画风词，不算点名）、"
              "点名 qwen/通义=qwen_image_v1（2026-11-18 起 qwen-hd / qwen30 / "
-             "qwen真人 已下架，旧说法也落这一条）、"
+             "qwen真人 已下架，旧说法也落这一条；**qwen baked 真人 LoRA，只给"
+             "真人/实拍/写实和改画面文字用，别拿它改二次元图的衣服/配色**）、"
              "点名 nai=nai、点名 nffa=nffa。",
     # 开头的「垫图 / 图生图」由 `_brief_param_desc` 从真描述的第一句带过来，
     # 这里别再写一遍（写了两遍就成「垫图 / 图生图 垫图/图生图」）。
@@ -256,6 +257,14 @@ _TOOL_HINTS = [
      "prompt 写清「哪里、原来的文字是什么、改成什么、保持原来的字体 / 字号 / "
      "颜色 / 位置不变」，一次只改一处，末尾补 "
      "`keep everything else exactly the same`。**慢：一张 1~2 分钟**。"
+     "**画风红线（2026-12-11 站主拍板）**：qwen 渠道 baked 了真人 LoRA"
+     "`asianMix 1.0`，天生把二次元/插画往真人照片拉。所以："
+     "① 用户**没说**「真人 / 实拍 / 照片感 / 写实」时，prompt 必须写死 "
+     "`keep the original anime illustration style exactly, do not convert to "
+     "photorealistic, no photo`；"
+     "② 只是换衣服 / 改配色 / 改姿势 / 改表情，而原图是动漫或插画 —— "
+     "**别切 qwen**，沿用原动漫渠道重画（画风天然一致，也不会被真人 LoRA 拉走）；"
+     "③ 只有「改画面里的文字」或用户明确点名 qwen / 真人 / 写实时才走 qwen。"
      "他说「修复 / 修清楚 / 去糊 / qwen 修复」→ `skill=qwen-restore` + `source_image=1`，"
      "prompt 可留空。**没说要改这张图时，点名极光 / silver 只是换出图渠道，不垫图。**"
      "**能垫图的渠道只有 qwen 两个 + `krea2-jiguang`**（2026-12-05 三度收紧）："
@@ -286,26 +295,17 @@ _TOOL_HINTS = [
      "（`anima_clear` / `hd_fast_*` / `hd_2_*` 都已取消，别再传），"
      "也不要把渠道名当技术名词说给对方听"),
     (("generate_image",),
-     "- 2026-11-30 新上的画风渠道（对方说中文名时，按右边 id 传 `skill`）："
-     "**糖果 `sty-candy` / 棉花糖 `sty-marshmallow` / 果冻 `sty-jelly` / 焦糖 `sty-caramel` / "
-     "鬼针草 `sty-guizhencao` / 纸感 `sty-paper` / 紫罗兰 `sty-violet`** —— 七条 "
-     "Anima 单 LoRA 画风（薄涂 / 光泽 / 低饱和各不同），分辨率步数以渠道模板为准；"
+     "- 画风渠道（对方说中文名时，按右边 id 传 `skill`）。"
+     "**2026-12-10 大清洗：只剩下面四条，其余 32 条已归档到 `skills/_off/`，"
+     "别再点名、也别照旧清单报**："
+     "**纸感 `sty-paper` / 焦糖 `sty-caramel` / 低眉 `sty-bowhead` / 蜜柑 `sty-mandarin`** —— "
+     "同一套 Anima 双底模骨架（一段 aestheticV11 / Harem16，二段 RealSkin 或 AnimeReality），"
+     "分辨率步数以渠道模板为准。四条的分工：纸感 = 纸面质感薄涂；"
+     "焦糖 = 暖调层次分明、脸不容易崩（用户夸过的观感，优先推）；"
+     "低眉 = 低角度眉眼机位；蜜柑 = 暖橙调干净平涂、**近七成用量都在它**，默认先推这条。"
      "**暖调 `moss-warm`**（光润皮肤 + 光影 sky02 + painterly 三槽：软高光不油、布料有明暗层次、"
      "暖窗光溢到皮肤和白布料上，适合安静室内、白棉布衣服、侧窗光一类题材）；"
      "`anima-guangrun` = 「anima光润」。"
-     "- 2026-12-01 第二批画风渠道（同一套 Anima 双底模骨架，一段 aestheticV11 / Harem16，"
-     "二段 RealSkin 或 AnimeReality；对方说中文名时按右边 id 传 `skill`）："
-     "**蜜桃 `sty-peach` / 琥珀 `sty-amber` / 蜂糖 `sty-honey` / 蜜柑 `sty-mandarin` / "
-     "椰奶 `sty-coconut` / 桂花 `sty-osmanthus` / 藕粉 `sty-lotus` / 麦芽 `sty-malt` / "
-     "姜糖 `sty-ginger` / 栗子 `sty-chestnut` / 红枣 `sty-jujube` / 豆沙 `sty-bean` / "
-     "奶油 `sty-cream`** —— 暖色调、层次分明、脸不容易崩；用户夸过的观感优先推这批。"
-     "- 2026-12-01 下午第三批（机位/光向路线，同属 aestheticV11 一段 + RealSkin 二段）："
-     "**晨光 `sty-noon` / 俯望 `sty-overlook` / 轮廓光 `sty-rimlight` / 窗光 `sty-windowglow` / "
-     "仰拍 `sty-upward` / 特写 `sty-closeup` / 侧光 `sty-sidelight` / 半身 `sty-halfbody` / "
-     "窗台 `sty-sillseat` / 人偶 `sty-doll` / 玻璃 `sty-glass` / 低眉 `sty-bowhead` / "
-     "夕晖 `sty-sunflare` / 樱粉 `sty-blossom` / 雨巷 `sty-rainway` / 街头 `sty-street`** —— "
-     "这一批差异主要在机位与光向（尤其「雨巷」是冷蓝调、「夕晖」是强逆光），"
-     "用户要「冷调/氛围感/逆光」时优先点名这几条。"
      "`moss-sweep` 是内部 20 槽扫描台，**别当画风推荐给对方**。"),
     (("write_file",),
      "- 想创建新 Skill？用 write_file 写入 skill.md / workflow.json"),
@@ -366,7 +366,8 @@ def _build_skill_list(agent_id=None, brief=False):
     if brief:
         # 中文展示名一起给（2026-12-01）：渠道 id 是 ASCII，用户在 QQ 里说的是
         # 「糖果」「紫罗兰」「暖调」这种中文名，只列 id 的话 9B 得自己猜对应关系，
-        # 实测会退化成「找不到渠道」。写成 `sty-candy（糖果）` 两个名字都在。
+        # 实测会退化成「找不到渠道」。写成 `sty-mandarin（蜜柑）` 两个名字都在。
+        # （2026-12-10：sty 家族只留蜜柑/焦糖/低眉/纸感四条，此处举例随之换掉）
         names = []
         for s in skill_list:
             d = load_skill(s)

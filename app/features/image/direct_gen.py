@@ -488,6 +488,23 @@ _FIXED_CHAN_MAP = {"sd": "image_gen_v1",
                    # 劫持成渠道名。要裸词的话用户得自己说「krea2闪亮」。
                    "krea2闪亮": "krea2-shanliang",
                    "krea2-shanliang": "krea2-shanliang",
+                   # 2026-12-12 用户新建的五 LoRA 叠层渠道（目录 `skills/k2-dongman/`，
+                   # 界面名「krea2-动漫」）。**id 故意不带 `krea2-` 前缀**：那个前缀
+                   # 被 `Krea2ChannelTest` 和 QQ 工具描述锁成恰好 N 条，再加一条
+                   # 老测试当场红，所以目录/id 叫 k2-dongman，展示名仍是 krea2-动漫。
+                   #
+                   # ⚠️ 三条写法都要登记，而且必须**排在裸 `krea2` 兜底之前**
+                   #    （`_FIXED_CHAN_RE` 侧同理）：群里说「krea2 动漫」如果不认
+                   #    长名，裸 `krea2` 会把它吃成 `krea2-general`，剩下的「动漫」
+                   #    还会被当正文塞进提示词（2026-12-12 群 233 实录：
+                   #    原话「krea2 动漫」→ 实跑 krea2-general，模型自己填的
+                   #    `krea2-anime2real` 又被「原话点名压过模型」那条规则压掉）。
+                   # `krea2动漫` 与 `krea2-动漫` 是**同一个渠道的两种写法**，
+                   # 后者是界面名原样（`_fixed_chan` 只去空白、不删连字符）。
+                   "krea2动漫": "k2-dongman",
+                   "krea2-动漫": "k2-dongman",
+                   "k2dongman": "k2-dongman",
+                   "k2-dongman": "k2-dongman",
                    "qwen": "qwen_image_v1",
                    "qwen角色设定表": "qwen-charsheet",
                    "qwen修复": "qwen-restore",
@@ -548,6 +565,19 @@ _FIXED_CHAN_MAP = {"sd": "image_gen_v1",
                    # 不登记的话 `_STYLE_RE` 会把 `2s` 啃掉，正文里剩个 `-2s`。
                    "anima2s": "anima-2s",
                    "anima-2s": "anima-2s",
+                   # 2026-12-10 用户新建：anima-line 只换**一段底模**（1.3B →
+                   # realskin 2.9B）+ 一段 cfg 1 → 3，其余（6 条 LoRA、
+                   # silvermoonmix 二段、1.2× latent、2x 像素放大）一字不动；
+                   # 默认画布 1024×1536。用户原话「就叫做 anima-2n 吧」。
+                   # 点名词「anima 2n」= `anima2n`（`_fixed_chan` 去空格小写），
+                   # id 本身 `anima-2n` 也登记——理由同上面那批连字符 id：
+                   # 不登记的话 `_TIER_RE` 的裸 `anima` 会把它吃成 hd_3_clear。
+                   "anima2n": "anima-2n",
+                   "anima-2n": "anima-2n",
+                   # 手滑多打一个 b：「animab2n」/「anima b 2n」去空格小写后都是
+                   # 这一个键。正则认得出（见下面 `_FIXED_CHAN_RE`），但 `_fixed_chan`
+                   # 兜底是**原样当渠道名返回**，map 缺条目就会拿一串乱码去出图。
+                   "animab2n": "anima-2n",
                    # 2026-11-28 用户新增三条「二」渠道（`anima-clear-2` /
                    # `anima-soft-2` / `anima-gloss-2`）：把各自原渠道里用到
                    # Realskin **1.3B** 的那一段换成 2.9B
@@ -633,8 +663,9 @@ _FIXED_CHAN_MAP = {"sd": "image_gen_v1",
                    #
                    #   `moss` / `moss4` / `moss8` / `moss50` / `moss25`
                    #   （含「步」「v」后缀）→ 全部落 `skills/moss-qunyou/`
-                   #        1024×1536 竖屏 / maliker @0.4 / **25 步** / VAEDecodeTiled，
-                   #        热态约 74 秒。步数账见 `app/moss_api.py` 顶部注释。
+                   #        896×1344 竖屏 / **20 步** / VAEDecodeTiled，热态约 60 秒
+                   #        （12-10 晚从 1024×1536 降档避 OOM，账见 jobs.py 里
+                   #        `moss-qunyou` 那条的时间线）。
                    #
                    # ⚠️ 渠道**名字**保留 `moss-qunyou` 不改：漫画台 `/moss`、
                    #    历史任务 `spec.json`、`moss_api.LEGACY_SKILLS` 全按它找图，
@@ -679,6 +710,12 @@ _FIXED_CHAN_RE = re.compile(
     # ⚠️ 必须排在裸 `anima` 档位词前面（本正则本来就先于 `_TIER_RE` 尝试，
     #    排在组内哪个位置不影响，但别把它挪到 `_TIER_RE` 之后）。
     r"|anima\s*2s|anima-2s"
+    # 2026-12-10 新增 `anima 2n`（anima-line 只换一段底模成 2.9B + 一段 cfg 3，
+    # 见 `skills/anima-2n/`）。写法和 `anima 2s` 同款，但分隔放宽：
+    # `[\s\-_]*` 吃掉空格 / 连字符 / 下划线，`b?` 兜用户手滑多打的那个 b。
+    # 起因（2026-12-10 14:44 真事）：群里打「animab2n」，旧正则认不出 →
+    # 模型自己的 `anima-2s` 生效，白跑一张。
+    r"|anima[\s\-_]*b?[\s\-_]*2n"
     # 2026-11-28 新增三条「二」渠道（`anima-clear-2` / `anima-soft-2` /
     # `anima-gloss-2`）：各自原渠道里用到 Realskin 1.3B 的那一段换成
     # Realskin 2.9B，参数一字不动。点名词是**中文「二」、不带杠**（用户原话
@@ -743,6 +780,16 @@ _FIXED_CHAN_RE = re.compile(
     # 的教训）。裸「闪亮」**故意不登记**：它是常用形容词，全句可认会误伤提示词。
     r"|krea2\s*闪亮"
     r"|krea2-shanliang"
+    # 2026-12-12 五 LoRA 叠层渠道（`skills/k2-dongman/`，界面名「krea2-动漫」）。
+    # ⚠️ **必须排在裸 `krea2(?![0-9A-Za-z_-])` 前面**：裸词的尾部前瞻只挡
+    #    ASCII，中文「动」挡不住，「krea2 动漫」会被吃成 `krea2`（→ general），
+    #    剩下「动漫」还会当正文塞进提示词。这正是 2026-12-12 群 233 那次
+    #    「明明点了 krea2 动漫却跑 general」的直接原因。
+    # ⚠️ 位置也在 `krea2\s*动漫真人`（anime2real）**之后**：正则同起点左优先，
+    #    挪到前面会把「krea2动漫真人」吃成动漫渠道、把「真人」留在正文里。
+    # ⚠️ id 原名 `k2-dongman` 同样写进来：新建渠道时模块级 `_CHANNELS` 白名单
+    #    要等重启才认得到，写进正则就不再依赖它（`anima-clear-2` 的既有教训）。
+    r"|krea2\s*动漫|krea2-动漫|k2[\s\-_]*dongman"
     r"|qwen\s*角色设定表"
     r"|qwen\s*修复"
     # 2026-11-18：qwen30 / qwen真人 / qwen-hd 已下架，但旧说法还要**吃掉**
@@ -1119,7 +1166,7 @@ def _parse_channel(text):
                                 留在正文里，由 AI 判是不是渠道）
     - 「亚洲真人 高抬腿」     → krea2-asianmix / 高抬腿（krea2 裸后缀，全句可认）
     - 「krea2 一只猫」        → krea2-general / 一只猫（裸 krea2 兜底）
-    - 「写实 一只猫」         → krea2-real / 一只猫（通用词**只认开头**）
+    - 「奶油 一只猫」         → krea2-creamy / 一只猫（通用词**只认开头**）
     - 「写实点的猫」          → (None, 原文)  ← 通用词后不跟分隔符时是描述
     - 「krea2-coscandid：…」  → krea2-coscandid / …（id 原名，见 `_SKILL_ID_RE`）
     - 没有任何渠道词         → (None, 原文)
@@ -1392,7 +1439,7 @@ GUIDE_TEXT = (
     "　nffa　　插画感\n"
     "　cunny　超分重渠道 · 单张 2~4 分钟\n"
     "　miao　　皮肤质感滑嫩 · 2x 出 3072×4608\n"
-    "　moss　　MOSS-Image · 图里写中英文最准 · **25 步 1024×1536 约 74 秒**\n"
+    "　moss　　MOSS-Image · 图里写中英文最准 · **20 步 896×1344 约 60 秒**\n"
     "　　　　　（只挂 nai5 一个 LoRA，触发词自动加，不用写 @//neoanime/；\n"
     "　　　　　8/50 步档与横版都已下架，说「moss横屏」也落这一条）\n"
     "　moss光影 同骨架的多 LoRA 光影组合（光影 + nai5 + 米山舞 + 光润皮肤）\n"
@@ -2456,7 +2503,13 @@ _MASTER_TEMPLATE = (
     "| anima写实 | `anima-real` | 点名，真人质感 |\n"
     "| anima鬼针草 | `anima-guizhencao` | 点名，鬼针草画风 |\n"
     "| anima肉感 | `anima-flesh` | 点名，皮肤质感和体量感最重 |\n"
-    "| krea2 | 米山舞=krea2-yoneyama、亚洲真人=krea2-asianmix、动漫真人=krea2-anime2real、真人cos=krea2-coscandid、奶油=krea2-creamy、通用=krea2-general、鬼针草=krea2-guizhencao、极光=krea2-jiguang、写实=krea2-real、闪亮=krea2-shanliang、柔光=krea2-softlight、现实=krea2-xianshi | 点名 krea2+风格词才填 |\n"
+    # 2026-12-10 封存米山舞 / 柔光 / 写实 / 鬼针草四条（挪进 `skills/_off/`），
+    # 表里只列还在卖的 8 条；旧点名词仍在 `_FIXED_CHAN_MAP` 里兜底，落默认档。
+    "| krea2 | 亚洲真人=krea2-asianmix、动漫真人=krea2-anime2real、真人cos=krea2-coscandid、奶油=krea2-creamy、通用=krea2-general、极光=krea2-jiguang、闪亮=krea2-shanliang、现实=krea2-xianshi | 点名 krea2+风格词才填 |\n"
+    # 2026-12-12：五 LoRA 叠层渠道（界面名「krea2-动漫」）。⚠️ 和上面那行的
+    # 「动漫真人」（krea2-anime2real，动漫转写实）**只差两个字**，群里说
+    # 「krea2 动漫」指的是这条五 LoRA 叠层版，不是转真人那条。
+    "| krea2动漫（krea2-动漫） | `k2-dongman` | 点名「krea2 动漫」就填它，五条 Krea2 LoRA 叠一层、832×1216 |\n"
     "\n"
     "最后四条是 anima 的独立配方，不参与画风档那套。有两个字形要分清："
     "「anima肉感」连写是渠道 `anima-flesh`；想说画风肉一点，用「anima curvy」"
@@ -2464,9 +2517,13 @@ _MASTER_TEMPLATE = (
     "\n"
     "两点容易混：银发、silver hair 是发色，属于画面内容；画面要出中文时走 moss。\n"
     # 2026-12-04：sty 风格渠道族（36 条）此前完全没写进这张表，模型翻不到
-    # id 就只能落默认档。36 条全列要 430+ 字、预算只剩 175（见 `_style_channels`
-    # 那段注释），所以这里只留一句族说明，点名时由 `_style_channel_hint` 精确补。
-    "另有 `sty-*` 风格渠道族（焦糖 / 糖果…），点名时照抄 id。\n"
+    # id 就只能落默认档。2026-12-10 只留 4 条 sty（蜜柑/焦糖/低眉/纸感），
+    # 其余 32 条已归档到 `skills/_off/`；全列也不到 100 字，但仍留一句族说明，
+    # 点名时由 `_style_channel_hint` 精确补。
+    # 同日上架 sty-qinggan（青柑）= 蜜柑打底 + clear 收口；
+    # sty-orange-soda（橘子汽水）= 蜜柑打底 + clear 皮肤 + gloss 光（带 @kibro 二段）。
+    # 三条并存，「蜜柑」不再等于唯一一条。
+    "另有 `sty-*` 风格渠道族（蜜柑 / 青柑 / 橘子汽水 / 焦糖 / 低眉 / 纸感），点名时照抄 id。\n"
     # 2026-11-18：Qwen / Krea2 写法常驻固定块，吃前缀缓存；不是按当轮渠道
     # 临时拼的，所以它必须放在所有动态槽之前。
     + _CHANNEL_RULES +
@@ -2625,31 +2682,28 @@ _REVISE_TEMPLATE = (
     "图生图 1248 面积档 / denoise 1.0，直出 1024×1536 不放大；"
     "qwen-hd / qwen30 / qwen真人 已下架，旧说法一律落到这里）；"
     "image_gen_v1 = 说「sd」；\n"
-    "  krea2-yoneyama / krea2-rella / krea2-asianmix / krea2-anime2real / "
-    "krea2-coscandid / krea2-pokemon / krea2-softlight / krea2-creamy / "
-    "krea2-real / krea2-general / krea2-mingyin / krea2-guizhencao / "
-    "krea2-minggui / krea2-jiguang / krea2-jiguang-1x / "
-    # 2026-12-05 补：现实（11-28 新建时漏登记）与闪亮（同日新建）。
-    "krea2-xianshi / krea2-shanliang"
-    " = krea2 系 17 条，用户原话点「krea2米山舞 / krea2日系 / krea2亚洲真人 / "
-    "krea2动漫真人 / krea2真人cos / krea2宝可梦 / krea2柔光 / krea2奶油 / "
-    "krea2写实 / krea2通用 / krea2铭音 / krea2鬼针草 / krea2铭鬼 / "
-    "krea2极光 / krea2极光单次 / krea2现实 / krea2闪亮」时对应填；\n"
-    "  ⚠️ 两条极光：`krea2-jiguang` 是完整版（两段采样 + 2x 超分，3328×4864，"
-    "慢）；`krea2-jiguang-1x` 是单次采样版（1024×1536，不放大，快）。"
-    "用户说「极光单次」时才填后者，只说「极光」仍填前者；\n"
+    "  krea2-asianmix / krea2-anime2real / krea2-coscandid / krea2-creamy / "
+    "krea2-general / krea2-jiguang / krea2-xianshi / krea2-shanliang"
+    " = krea2 系 8 条，用户原话点「krea2亚洲真人 / krea2动漫真人 / krea2真人cos / "
+    "krea2奶油 / krea2通用 / krea2极光 / krea2现实 / krea2闪亮」时对应填；\n"
+    # 2026-12-10 封存米山舞 / 柔光 / 写实 / 鬼针草四条，旧说法仍认但一律落默认档；
+    # 同日核对：rella / pokemon / mingyin / minggui / jiguang-1x 的目录早就不在了，
+    # 上面这份清单也一并收敛，免得模型照旧清单填一个不存在的 id。
+    "  ⚠️ 2026-12-10 封存米山舞 / 柔光 / 写实 / 鬼针草（已挪进 `skills/_off/`），"
+    "极光单次版（`krea2-jiguang-1x`）也早下架：这些旧说法照样认、"
+    "但都落默认档，**别再当渠道填**；说「极光单次」同样落 `krea2-jiguang`；\n"
     "  qwen-charsheet = 说「qwen 角色设定表」（**7 分区** character design sheet 工作流，\n"
     "  qwen-image-2.1 上，2304×1536 / 16 步，不放大；右下细节格不画文字）。\n"
     "  qwen-restore = 说「qwen修复」（**引用图修复**工作流，qwen-image-2.1 + 修复 LoRA，\n"
     "  1536 面积档 / 25 步，不放大；引用图轮由代码专路直接入队，不用你填 skill）。\n"
     "  ⚠️ 通用「krea2」已下架，原话只说了 krea2 没带风格词时**别填 krea2 系**"
-    "（那 17 个名字都不是他说的），skill 别填。\n"
+    "（那 8 个名字都不是他说的），skill 别填。\n"
     "  nffa / cunny / miao = 原话点名才填；\n"
-    "  moss = 原话点名「moss」才填（MOSS-Image 5B，**25 步** / 1024×1536 / "
-    "约 74 秒，画面出字最准，纯文生图；8 步 / 50 步两档已下架，"
+    "  moss = 原话点名「moss」才填（MOSS-Image 5B，**20 步** / 896×1344 / "
+    "约 60 秒，画面出字最准，纯文生图；8 步 / 50 步两档已下架，"
     "说「moss8 / moss50」也一律落这一条）；\n"
     "  moss-light = 原话点名「moss光影」才填（同 moss 骨架，多 LoRA 光影组合"
-    "——光影+nai5+米山舞+光润皮肤，竖版 25 步；老说法 moss光影1/2/3 也归这条）；\n"
+    "——光影+nai5+米山舞+光润皮肤，竖版 20 步；老说法 moss光影1/2/3 也归这条）；\n"
     "  jank = 原话明说「jank」才填（用户自定义渠道）。\n"
     "  「银发 / silver hair」是画发色、不是点名渠道，别因为它就改填 silver。\n"
     "【图生图：默认不垫图】\n"

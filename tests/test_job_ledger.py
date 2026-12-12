@@ -391,6 +391,16 @@ class EnqueueRecordsQueuedTest(_TempLedger):
                                     skill="silver", quiet=True)
         self.assertNotIn(job.tag, job_ledger.load())
 
+    def test_web_job_is_not_recorded(self):
+        """网页端托管单由 routes 的 `_JOBS` 台账自己存档/重建：队列层既不记
+        轻量账本，也不落整套重跑档——否则跑完任务号换成 GP 号，收尾按新号
+        删不到旧档，重启会被当成没跑完重画一张。"""
+        with mock.patch("app.features.image.queue_store.save") as m_save:
+            job, _ = image_jobs.enqueue("private", "42", {"1": {}},
+                                        skill="silver", web_job="GP-1")
+        self.assertNotIn(job.tag, job_ledger.load())
+        m_save.assert_not_called()
+
     def test_finish_of_a_never_submitted_job_clears_it(self):
         """排队中被取消/失败（压根没提交）也要划账，否则下次启动会误报。"""
         job, _ = image_jobs.enqueue("private", "42", {"1": {}}, skill="silver")

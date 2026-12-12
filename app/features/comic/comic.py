@@ -961,7 +961,7 @@ def _out_dir_for(task):
 
 def _submit(workflow, skill, prompt, seed, task=None, out_dir=None, abort=None,
             with_entry=False, priority=False, wait=True, task_tag=None,
-            on_pid=None, batch="comic"):
+            on_pid=None, batch="comic", web_job=""):
     """排进全局串行队列并等出图，返回 ComfyUI 那边的输出图（相对路径）。
 
     target=None 是「网页侧」路径：worker 出图后只把 history entry 挂到 job 上，
@@ -1002,7 +1002,8 @@ def _submit(workflow, skill, prompt, seed, task=None, out_dir=None, abort=None,
                                      prompt=prompt, seed=seed, landscape=False,
                                      batch=batch, priority=priority,
                                      out_dir=_out_dir_for(task) if out_dir is None
-                                     else out_dir)
+                                     else out_dir,
+                                     web_job=web_job)
     if reason:
         raise RuntimeError(reason)
     if abort is not None:
@@ -1798,8 +1799,23 @@ def run(script_path, only=None, silver_only=False, redo=False,
         clear_abort(task.dir)
 
 
+def _say(text):
+    """往控制台打一行，编不出来的字符降级成 `?`，**绝不抛**。
+
+    2026-12-09：报告的失败标记原本用 `✗`（U+2717），而网页进程的 stdout 在
+    Windows 上是 GBK——`print(line)` 直接抛 UnicodeEncodeError，从
+    `routes.py` 的后台线程冒出去，把已经画好的整个漫画任务标成「后台任务
+    失败」（当天 21:03:42 实测，4 张图全在）。报告是给人看的附属品，它自己
+    出错不能反过来判任务死刑，所以这里兜一层。
+    """
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        print(text.encode("ascii", "replace").decode("ascii"))
+
+
 def _report(task):
-    print("\n—— %s 进度 ——" % task.task_id)
+    _say("\n—— %s 进度 ——" % task.task_id)
     for p in task.panels:
         line = "  格 %s  %s" % (p.no, _STATE_LABEL.get(p.state, p.state))
         if p.seed is not None:
@@ -1812,8 +1828,9 @@ def _report(task):
         elif p.state == "rendered":
             line += "  → %s" % task._rel(task.raw_path(p))
         if p.error:
-            line += "  ✗ %s" % p.error
-        print(line)
+            # 失败标记用中文不用 `✗`：GBK 控制台编不出那个符号（见 _say）
+            line += "  [失败] %s" % p.error
+        _say(line)
 
 
 def main(argv=None):

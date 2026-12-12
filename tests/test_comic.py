@@ -11,6 +11,7 @@
 """
 
 import inspect
+import io
 import os
 import re
 import requests
@@ -1516,6 +1517,65 @@ class SubmitBatchOwnerTest(unittest.TestCase):
         from app.features.comic import portrait
         src = inspect.getsource(portrait._render_one)
         self.assertIn('batch="portrait"', src)
+
+
+class ReportEncodingTest(unittest.TestCase):
+    """进度报告不能把任务判死（2026-12-09 实测）。
+
+    当天 21:03:42 四张图全画好、成品都落盘了，后台线程却报「后台任务失败」：
+    `_report` 的失败标记用 `✗`（U+2717），网页进程的 stdout 在 Windows 上是
+    GBK，`print` 抛 UnicodeEncodeError 一路冒到 routes._worker。钉住两件事：
+      1. GBK 的 stdout 下 `_report` 照常打完，不抛；
+      2. 更极端的纯 ASCII 控制台下 `_say` 也只降级字符，不抛。
+    """
+
+    def _gbk_stdout(self):
+        buf = io.BytesIO()
+        wrap = io.TextIOWrapper(buf, encoding="gbk", errors="strict",
+                                newline="")
+        self.addCleanup(wrap.detach)
+        return buf, wrap
+
+    def _task(self, state="pending", error="生成超时 (220s)"):
+        panel = mock.Mock(no="04", state=state, seed=887694181,
+                          label="", error=error)
+        panel.labels.return_value = []
+        task = mock.Mock(task_id="C20261209-x", panels=[panel])
+        task._rel.side_effect = lambda p: p
+        return task
+
+    def test_report_survives_gbk_stdout(self):
+        buf, wrap = self._gbk_stdout()
+        with mock.patch("sys.stdout", wrap):
+            comic._report(self._task())      # 旧代码这里抛 UnicodeEncodeError
+        wrap.flush()
+        out = buf.getvalue().decode("gbk")
+        self.assertIn("进度", out)
+        self.assertIn("[失败]", out)
+        self.assertIn("生成超时", out)
+
+    def test_report_without_error_still_prints_panel_bits(self):
+        buf, wrap = self._gbk_stdout()
+        with mock.patch("sys.stdout", wrap):
+            comic._report(self._task(error=None))
+        wrap.flush()
+        out = buf.getvalue().decode("gbk")
+        self.assertIn("格 04", out)
+        self.assertIn("887694181", out)
+
+    def test_say_degrades_under_ascii_only_stdout(self):
+        """连中文都编不出的极端控制台：降级成 `?`，绝不抛。"""
+        buf = io.BytesIO()
+        wrap = io.TextIOWrapper(buf, encoding="ascii", errors="strict",
+                                newline="")
+        self.addCleanup(wrap.detach)
+        with mock.patch("sys.stdout", wrap):
+            comic._say("  ✗ 生成超时")       # 旧写法一样会抛
+        wrap.flush()
+        raw = buf.getvalue()
+        self.assertTrue(raw)
+        self.assertTrue(all(b < 128 for b in raw))   # 全是 ASCII，没漏出字节
+        self.assertIn(b"?", raw)
 
 
 if __name__ == "__main__":
