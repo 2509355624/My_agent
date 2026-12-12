@@ -1611,7 +1611,7 @@ tool = {
                   "另两处用途：要写实照片感、或提示词是一整段自然语言时也用它。"
                   "prompt 写完整主谓宾的句子，不写标签堆、不写负面词、不传 lora；只出单张，要多变体分多次调用。\n"
                   "- `qwen-restore`：只在明说修复（修复 / 修清楚 / 去糊 / qwen 修复）时传，必须配 `source_image=1`，prompt 可留空。\n"
-                  "- moss 系：`moss-qunyou` / `moss-light` / `moss-warm`。说 moss 就传 `moss-qunyou`。\n"
+                  "- moss 系：`moss-qunyou` / `moss-light`。说 moss 就传 `moss-qunyou`。\n"
                   "- krea2 系 8 条：`krea2亚洲真人` / `krea2动漫真人` / "
                   "`krea2真人cos` / `krea2奶油` / `krea2通用` / `krea2极光` / "
                   "`krea2现实` / `krea2闪亮`。"
