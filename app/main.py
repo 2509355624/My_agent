@@ -1502,6 +1502,27 @@ def run():
     except Exception:                                # noqa: BLE001
         logging.getLogger("main").exception("RAG 预热失败")
 
+    # 角色库向量模型预热（2026-12-12）：重启后第一张图不再等它。
+    # 站主报「跑图台提交了、生图队列里看不见」——py-spy 抓到那张卡在
+    # `generate_image_build → char_loras.apply → lora_lib._emb → LocalEmbeddings`，
+    # 冷启动约 60 秒（import torch + 装模型），网络不通时还要多撞几分钟重试，
+    # 任务就一直停在跑图台自己的「submit」阶段、压根没进队列。开机就抱上，
+    # 这段等待落在启动期，不进任何一张图的拼装时间。异步，不阻塞启动。
+    def _warm_lora_emb():
+        try:
+            from app.features.image import lora_lib
+            t0 = time.monotonic()
+            lora_lib._emb()
+            logging.getLogger("main").info(
+                "角色库向量模型预热完成（%.0f 秒）", time.monotonic() - t0)
+        except Exception as e:                       # noqa: BLE001
+            logging.getLogger("main").warning(
+                "角色库向量模型预热没成（不影响出图，第一张退成关键词召回）：%s",
+                e)
+
+    threading.Thread(target=_warm_lora_emb, daemon=True,
+                     name="lora-emb-warm").start()
+
     host = "0.0.0.0"  # 监听所有网卡，允许手机/iPad 局域网访问
     # 公网直连由 `_public_source_guard` 拦（source IP 不是私网就 403），
     # 所以这里保持 0.0.0.0 仍然安全。

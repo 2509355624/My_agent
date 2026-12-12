@@ -43,6 +43,12 @@ MIN_SCORE = 0.35          # 余弦下限，低于它的候选直接不送判定
 
 _LOCK = threading.Lock()
 _EMB = None
+_EMB_LOCK = threading.Lock()
+_EMB_FAIL_AT = 0.0        # 上次加载失败/超时的时刻（0 = 没失败过）
+EMB_LOAD_TIMEOUT = 180    # 加载最多等这么久；超先退化，别把整张图钉住
+                          # （2026-12-12 实测：冷进程装 bge-small-zh 要 60 秒上下，
+                          #   90 秒会在正常机器上误判超时，放到 180 留余量）
+EMB_RETRY_SECONDS = 600   # 失败后多久再试一次；这期间直接走关键词召回
 _KEYS = []                # 与 _MAT 行对应的 key
 _MAT = None               # numpy 数组 (N, D)
 _STAMP = ""
@@ -74,10 +80,46 @@ def _doc(c):
 
 
 def _emb():
-    global _EMB
-    if _EMB is None:
-        from app.features.rag.local_embeddings import LocalEmbeddings
-        _EMB = LocalEmbeddings(model_name=PERSONA_RAG_MODEL, device="cpu")
+    """拿向量模型（懒加载，2026-12-12 加锁 + 超时）。
+
+    1. **加锁**：同一时刻只许一条线程去加载。从前没锁，跑图台同时提两张就各
+       加载一遍（各撞一次网络，时间翻倍、内存也翻倍）。
+    2. **超时**：本机缓存认到了就一两秒；真碰上要联网的机器，
+       sentence-transformers 会一个文件一个文件重试好几分钟。那种情况宁可
+       这次不做语义召回（`search` 退成关键词加权），也不能把拼工作流钉住
+       —— 站主报的就是「任务卡着，生图队列里还看不见」。
+    3. **冷却**：失败后 10 分钟内不再试，免得每张图都白等一次。
+    """
+    global _EMB, _EMB_FAIL_AT
+    if _EMB is not None:
+        return _EMB
+    if _EMB_FAIL_AT and time.time() - _EMB_FAIL_AT < EMB_RETRY_SECONDS:
+        raise RuntimeError("向量模型上次没加载起来，先走关键词召回")
+    with _EMB_LOCK:
+        if _EMB is not None:                        # 等锁期间别人已经装好了
+            return _EMB
+        box = {}
+
+        def _load():
+            try:
+                from app.features.rag.local_embeddings import LocalEmbeddings
+                box["model"] = LocalEmbeddings(model_name=PERSONA_RAG_MODEL,
+                                               device="cpu")
+            except Exception as e:                  # noqa: BLE001
+                box["error"] = e
+
+        th = threading.Thread(target=_load, name="lora-emb-load", daemon=True)
+        th.start()
+        th.join(EMB_LOAD_TIMEOUT)
+        if "model" not in box:
+            _EMB_FAIL_AT = time.time()
+            reason = ("超时 %d 秒还没加载完（多半在联网拉模型）" % EMB_LOAD_TIMEOUT
+                      if "error" not in box
+                      else "加载报错：%s" % box["error"])
+            log.warning("角色库向量模型不可用：%s；这次只走关键词召回，"
+                        "%d 秒后再试", reason, EMB_RETRY_SECONDS)
+            raise RuntimeError(reason)
+        _EMB = box["model"]
         log.info("角色库向量模型就绪：%s", PERSONA_RAG_MODEL)
     return _EMB
 
@@ -157,8 +199,12 @@ def search(text, k=TOP_K):
         return []
     try:
         q = np.asarray(_emb().embed_query(t), dtype="float32")
-    except Exception:                                  # noqa: BLE001
-        log.warning("查询向量算失败", exc_info=True)
+    except Exception as e:                              # noqa: BLE001
+        # 「模型没就绪」是退化不是故障：只记一行，别每张图都甩一整个栈
+        if isinstance(e, RuntimeError):
+            log.warning("查询向量算失败（向量模型没就绪）：%s", e)
+        else:
+            log.warning("查询向量算失败", exc_info=True)
         return []
     q = q / (np.linalg.norm(q) + 1e-9)
     m = mat / (np.linalg.norm(mat, axis=1, keepdims=True) + 1e-9)
