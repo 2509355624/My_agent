@@ -115,6 +115,17 @@
   .flash { animation: f 1s; }
   @keyframes f { from { background: rgba(124,92,255,.18); } to { background: transparent; } }
 
+  /* 终止按钮（2026-12-12）：只在「还在队列里」的行上出现，点一次就够。 */
+  .kill {
+    padding: 2px 9px; border-radius: 6px; cursor: pointer;
+    background: rgba(248,113,113,.12); color: var(--error);
+    border: 1px solid rgba(248,113,113,.35);
+    font-size: 11px; font-family: inherit; white-space: nowrap;
+  }
+  .kill:hover { background: rgba(248,113,113,.22); }
+  .kill:disabled { opacity: .5; cursor: default; }
+  .op { white-space: nowrap; }
+
 /* ============================================================
    2026-11-17 状态页收口：总览 / 对话排队 / 生图队列 三个页内分区
    ============================================================ */
@@ -252,14 +263,14 @@ h1 { font-size: 20px; }
     <div class="hint">两条进程内队列已按全局票号合并成一条，号位即全局先后。「采样中」=已提交到 ComfyUI；「等锁」=worker 已取到、正等独占锁；「排队」=还在本地队列里。「已等」从入队算起（含排队和等锁），「已跑」从 ComfyUI 收下这张、开始采样算起。「等锁」还没开始画，所以「已跑」是「—」。</div>
     <table>
       <thead>
-        <tr><th>来源</th><th>目标</th><th>渠道</th><th>已等</th><th>已跑</th><th>号位</th><th>状态</th><th>提示词</th></tr>
+        <tr><th>来源</th><th>目标</th><th>渠道</th><th>已等</th><th>已跑</th><th>号位</th><th>状态</th><th>提示词</th><th>操作</th></tr>
       </thead>
       <tbody id="tbodyLocalJobs"></tbody>
     </table>
     <h2 style="margin-top:16px">云端通道（NAI，不抢本地卡）</h2>
     <table>
       <thead>
-        <tr><th>来源</th><th>目标</th><th>渠道</th><th>已等</th><th>已跑</th><th>提示词</th></tr>
+        <tr><th>来源</th><th>目标</th><th>渠道</th><th>已等</th><th>已跑</th><th>提示词</th><th>操作</th></tr>
       </thead>
       <tbody id="tbodyNaiJobs"></tbody>
     </table>
@@ -360,6 +371,22 @@ function collectLocal(snap, src) {
   return out;
 }
 
+function killCell(tag, side, who) {
+  // 一行一个「终止」。tag 为空（老格式快照）就不给按钮，免得点了没反应。
+  var td = document.createElement("td");
+  td.className = "op";
+  if (!tag) { td.textContent = "—"; return td; }
+  var btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "kill";
+  btn.textContent = "终止";
+  btn.setAttribute("data-tag", tag);
+  btn.setAttribute("data-side", side);
+  btn.setAttribute("data-who", who || "");
+  td.appendChild(btn);
+  return td;
+}
+
 function renderLocalQueue(d) {
   var tbody = document.getElementById("tbodyLocalJobs");
   tbody.innerHTML = "";
@@ -372,7 +399,7 @@ function renderLocalQueue(d) {
     return (a.j.age || 0) - (b.j.age || 0);
   });
   if (!rows.length) {
-    tbody.innerHTML = '<tr><td colspan="8" class="empty">本地卡队列空闲</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="9" class="empty">本地卡队列空闲</td></tr>';
     return;
   }
   rows.forEach(function (pair, idx) {
@@ -398,6 +425,7 @@ function renderLocalQueue(d) {
       '<td class="num"><span class="seat">' + (idx + 1) + ' 号位</span></td>' +
       '<td class="st">' + stateTag + '</td>' +
       '<td class="preview">' + (j.prompt ? esc(j.prompt) : "—") + '</td>';
+    tr.appendChild(killCell(j.tag || "", pair.src === "QQ" ? "qq" : "web", who));
     tbody.appendChild(tr);
   });
 }
@@ -413,7 +441,7 @@ function renderNaiQueue(d) {
     (snap.queued || []).forEach(function (j) { rows.push({ j: j, running: false, src: src }); });
   });
   if (!rows.length) {
-    tbody.innerHTML = '<tr><td colspan="6" class="empty">云端通道空闲</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="7" class="empty">云端通道空闲</td></tr>';
     return;
   }
   rows.forEach(function (pair) {
@@ -430,6 +458,7 @@ function renderNaiQueue(d) {
       '<td class="num">' + fmtAgo(j.age) + '</td>' +
       '<td class="num">' + fmtAgo(j.run || null) + '</td>' +
       '<td class="preview">' + (j.prompt ? esc(j.prompt) : "—") + '</td>';
+    tr.appendChild(killCell(j.tag || "", pair.src === "QQ" ? "qq" : "web", who));
     tbody.appendChild(tr);
   });
 }
@@ -496,6 +525,28 @@ async function refresh() {
 
 refresh();
 setInterval(refresh, 2000);
+
+// 终止一张（2026-12-12）：按钮带任务编号 + 哪一半进程。
+// 网页侧在 5174 本进程里直接掐；QQ 侧落一条指令给 qq_bot，一秒内生效。
+document.addEventListener("click", function (e) {
+  var btn = e.target && e.target.closest ? e.target.closest("button.kill") : null;
+  if (!btn) return;
+  var tag = btn.getAttribute("data-tag") || "";
+  if (!tag) return;
+  var who = btn.getAttribute("data-who") || "";
+  if (!window.confirm("终止这张？\n" + (who ? who + "\n" : "") + tag +
+                      "\n\n正在采样的会被当场掐掉，已经跑掉的时间就浪费了。")) return;
+  btn.disabled = true;
+  btn.textContent = "处理中…";
+  fetch("/api/status/cancel", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ tag: tag, side: btn.getAttribute("data-side") || "web" })
+  }).then(function (r) { return r.json(); }).then(function (d) {
+    if (!d || !d.ok) { alert((d && d.error) || "没停成"); return; }
+    if (d.mode === "relay") alert(d.message || "已转给 QQ 进程");
+  }).catch(function () { alert("请求失败（主站没响应？）"); });
+});
 </script>
 
 <script>

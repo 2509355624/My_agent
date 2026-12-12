@@ -22,10 +22,11 @@ qq_bot.py 是**独立进程**，跟 Flask（app/main.py）不共享内存。Sess
 import json
 import logging
 import os
+import re
 import threading
 import time
 
-from app.config import BASE_DIR
+from app.config import BASE_DIR, state_path
 
 log = logging.getLogger("qq_status")
 
@@ -193,6 +194,12 @@ def _write_loop(bot, path, interval):
             write_snapshot(bot, path)
         except Exception as exc:     # 守护线程不能因为一次异常就静默死掉
             log.warning("状态快照循环异常：%s", exc)
+        # 顺带看有没有别人托过来的中断指令（2026-12-12）：状态页在 5174 里，
+        # QQ 侧的队列在本进程里，它只能落文件；这里每秒扫一次代价可忽略。
+        try:
+            accept_cancel_requests()
+        except Exception as exc:
+            log.warning("执行中断指令时异常：%s", exc)
         time.sleep(interval)
 
 
@@ -222,3 +229,89 @@ def read(path=STATE_PATH, stale=STALE_SECONDS):
     except (OSError, ValueError):
         return None, True
     return data, (time.time() - mtime > stale)
+
+
+# ─── 跨进程中断指令（2026-12-12）───────────────────────────────
+#
+# 状态页跑在 5174 里，而 QQ 那半条队列在 qq_bot 进程里——Flask 够不到它
+# 内存里的 Job。这里放一个指令目录当信箱：
+#
+#   5174 写入 `state/queue_cmd/cancel-<编号>-<毫秒>.json`
+#   qq_bot 每秒写快照时顺手扫一遍 → 执行 → 删文件
+#
+# 为什么不让 5174 直接 HTTP 调 qq_bot：bot 没有对外接口（它是被动收消息的），
+# 为「中断一张图」开个端口不值得。文件这条路的代价只是最多晚一秒生效。
+#
+# 为什么两边不各写一套取消逻辑：`image_jobs.cancel_tag` 已经把「摘队列 /
+# 退名额 / 摘票 / 定向 /interrupt」全做完了，两个进程跑的是同一个模块，
+# 直接复用，行为天然一致。
+
+CMD_DIR_NAME = "queue_cmd"
+# 编号同时是文件名的一部分：只放行这些字符，挡掉路径穿越与空格。
+_CMD_TAG_RE = re.compile(r"^[A-Za-z0-9._#:\-]{1,120}$")
+
+
+def cancel_cmd_dir():
+    """指令信箱目录。跟 `queue_store` 一样从 `state_path` 反推，测试自动隔离。"""
+    return os.path.join(os.path.dirname(state_path("_")), CMD_DIR_NAME)
+
+
+def request_cancel(tag, reason="用户在状态页终止了这张"):
+    """**写**一条中断指令给别人（5174 侧用）。返回是否落盘成功。"""
+    tag = str(tag or "").strip()
+    if not _CMD_TAG_RE.match(tag):
+        return False
+    try:
+        d = cancel_cmd_dir()
+        os.makedirs(d, exist_ok=True)
+        rec = {"tag": tag, "reason": reason, "ts": time.time()}
+        name = "cancel-%s-%d.json" % (tag, int(rec["ts"] * 1000))
+        path = os.path.join(d, name)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(rec, f, ensure_ascii=False)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        log.warning("写中断指令失败：%s", tag, exc_info=True)
+        return False
+
+
+def accept_cancel_requests():
+    """**执行**信箱里的中断指令（qq_bot 侧用，每秒一次）。返回执行了几条。
+
+    读完就删：重复执行只会把一张早就画完的单再标记一次，没意义还多一行
+    日志。半截 JSON 的文件也删，免得卡在信箱里天天报错。
+    """
+    d = cancel_cmd_dir()
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return 0
+    done = 0
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(d, name)
+        tag, reason = "", "用户终止了这张"
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                rec = json.load(f)
+            tag = str(rec.get("tag") or "")
+            reason = rec.get("reason") or reason
+        except (OSError, ValueError):
+            pass
+        hit = False
+        if tag:
+            try:
+                from app.features.image import jobs as image_jobs
+                hit = image_jobs.cancel_tag(tag, reason)
+            except Exception:
+                log.warning("执行中断指令失败：%s", tag, exc_info=True)
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        done += 1
+        log.info("执行跨进程中断：%s（队列命中=%s）", tag or name, hit)
+    return done

@@ -1056,6 +1056,57 @@ def _decorate_session_names(items):
     return ok
 
 
+@app.route("/api/status/cancel", methods=["POST"])
+def status_cancel():
+    """状态页「终止这一张」（2026-12-12）。
+
+    两半队列不在一个进程里，所以分两条路：
+
+      · 网页侧（跑图台 / 漫画台 / moss 台 / 工作台）：就在本进程，直接调
+        `image_jobs.cancel_tag` —— 排队的摘掉并退名额，正在采样的置 stopped
+        后由 worker 走**定向** /interrupt（只掐这一张，不劈 QQ 那张）。
+      · QQ 侧：本进程够不到 qq_bot 内存里的 Job，只能往 `state/queue_cmd/`
+        落一条指令，让它每秒写快照时自己执行（见 qq/status.py）。
+
+    `hit=false` 不算失败：多半是刚画完、队列里已经没有它了。
+    """
+    data = request.get_json(silent=True) or {}
+    tag = str(data.get("tag") or "").strip()
+    side = str(data.get("side") or "web").strip().lower()
+    if not tag:
+        return jsonify({"ok": False, "error": "没给任务编号"}), 400
+    # 编号会变成指令目录里的文件名：只放行编号本来的字符（字母数字与 ._#:-），
+    # 挡掉 `../` 这类想跳出目录的写法，也顺手挡掉空格引号。
+    if len(tag) > 120 or not re.match(r"^[A-Za-z0-9._#:\-]+$", tag):
+        return jsonify({"ok": False, "error": "任务编号不合法"}), 400
+    reason = "用户在状态页终止了这张"
+
+    if side == "qq":
+        from app.features.qq import status as qq_status
+        if not qq_status.request_cancel(tag, reason):
+            return jsonify({"ok": False, "error": "中断指令没写进去"}), 500
+        log.info("状态页终止（转 QQ 进程）：%s", tag)
+        return jsonify({"ok": True, "mode": "relay", "tag": tag,
+                        "message": "已转给 QQ 进程，一秒内生效"})
+
+    from app.features.image import jobs as image_jobs
+    try:
+        hit = image_jobs.cancel_tag(tag, reason)
+    except Exception as exc:                      # noqa: BLE001
+        log.warning("状态页终止 %s 失败", tag, exc_info=True)
+        return jsonify({"ok": False, "error": repr(exc)[:120]}), 500
+    # 被摘掉的单不会再走到 `_finish`，排队存档要在这里清掉：
+    # 留着它，下次重启就会被当成没跑完的单再画一遍（幂等，多清一次不算错）。
+    try:
+        from app.features.image import queue_store
+        queue_store.drop(tag)
+    except Exception:                             # noqa: BLE001
+        log.warning("清 %s 的排队存档失败", tag, exc_info=True)
+    log.info("状态页终止：%s（队列命中=%s）", tag, hit)
+    return jsonify({"ok": True, "mode": "local", "tag": tag, "hit": hit,
+                    "message": "已终止" if hit else "队列里已经没有这张了（可能刚跑完）"})
+
+
 @app.route("/api/agent/<agent_id>/sessions")
 def get_agent_sessions(agent_id):
     """列出该 agent 的所有会话线（主会话 + 每个群 / 私聊各一条）。"""

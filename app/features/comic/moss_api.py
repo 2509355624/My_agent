@@ -1053,8 +1053,18 @@ def _draw(page, prompt, base_wf, seed, out_dir, title, letter_info="",
 
     # tag 用「任务页号」而不是随机编号（2026-11-23）：页面上要单页终止、
     # 要显示这一页到底在排队还是在画，得有一个能对上号的字段。
+    #
+    # ⚠️ 2026-12-12 修「已完成的页被当成没跑完重画」：以前这里是裸入队，
+    # 于是这一页在队列层落了一份 `queue_store` 存档，而 moss 台又不走网页端
+    # 那套任务台账（没有 web_job 号），启动恢复就把它当成本进程欠的账重新
+    # 排一遍——可结果只有 moss 那一页的线程在等，进程一死没人认领，纯烧卡。
+    # 现在照跑图台的做法带上 `web_job` 标记：`_store_queued` / `_ledger_queued`
+    # 见到它就跳过（存档与重启恢复权归调用方自己），moss 台一直是用自己的
+    # state.json 记账的，不需要队列层再记一份。
+    base_name = os.path.basename(out_dir)
     job, why = image_jobs.enqueue(None, None, wf, skill=SKILL, prompt=ledger,
-                                  seed=seed, out_dir=out_dir)
+                                  seed=seed, out_dir=out_dir,
+                                  web_job="moss:%s#%s" % (base_name, n))
     if job is None:
         return None, why or "队列没接"
     # 让 `cancel_tag` 认得这一页（2026-11-23 单页终止）。用「任务名#页号」：

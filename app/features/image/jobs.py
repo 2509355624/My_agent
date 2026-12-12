@@ -901,6 +901,13 @@ class Job:
         # **在入队这一刻定下来**：worker 发图要用它，之后写账本也要用它，两处
         # 必须是同一个值。传 tag 只给测试固定编号用。
         self.tag = tag or image_log.new_tag()
+        # 存档真名（2026-12-12）：`tag` 会在入队之后被调用方**改名**——moss 台
+        # 把它改成「任务名#页号」好让单页终止认得（见 moss_api._draw）。而
+        # `queue_store` 的文件是用**入队那一刻**的 tag 命名的。收尾若拿改名后的
+        # tag 去删，删的是个不存在的文件，真档原地留下——下次重启就被当成
+        # 没跑完的单再画一遍（2026-12-12 群聊「情书撒了一地」被重跑 3 次即此）。
+        # 所以入队时把原始编号单独存一份，删档一律认它（见 `_ledger_done`）。
+        self.store_tag = self.tag
         # NAI 图生图的入队时快照：{"image": 纯base64, "strength": 重绘强度}。
         # 必须快照——worker 线程读不到 qq_api 线程本地的「本轮引用图」。
         self.nai_i2i = nai_i2i
@@ -1251,10 +1258,34 @@ def cancel_tag(tag, reason="用户中断了这张"):
         hit_job.cancel.set()
     else:
         hit_job.error = Cancelled(reason)
+        _release_queued_slot(hit_job)
         hit_job.done.set()
     log.info("中断单个任务：%s（%s %s）", tag, "正在跑" if running else "排队中",
              hit_job.skill or "?")
     return True
+
+
+def _release_queued_slot(job):
+    """排队中就被摘掉的任务：把「在途名额 / 全局票 / 两份账本」还清。
+
+    被摘掉的这张**永远不会走到 `_finish`**（worker 根本没取到它），而那三样
+    都是入队时加上的：不还清的话，跨进程待跑计数只增不减（别人永远看到
+    「前面还有 N 张」）、全局票占着号位、排队存档留在盘上——最后一条正是
+    「重启后把取消过的单又画一遍」的来源。口径与 `_finish` 完全一致。
+    """
+    try:
+        chan = _channel_of_job(job)
+        if chan.local and not getattr(job, "_pending_counted", False):
+            job._pending_counted = True
+            comfy_gate.release_pending(
+                1, getattr(job, "_pending_src", "") or _src_bucket())
+        if getattr(job, "ticket", ""):
+            comfy_gate.drop_ticket(job.ticket)
+            job.ticket = ""
+        _ledger_done(job)
+    except Exception:
+        log.warning("摘掉排队任务后清账失败：%s", getattr(job, "tag", ""),
+                    exc_info=True)
 
 
 def cancel_batch(batch="comic", reason="用户中断了整批渲染"):
@@ -3187,8 +3218,11 @@ def _ledger_done(job):
 
     `_finish` 是所有终态的**唯一出口**，所以排队存档也在这里删：留着它，
     下次重启会把一张早就出过的图再画一遍。
+
+    删档认 `store_tag`（入队那一刻的真名），不是 `tag`：调用方可能把 tag 改名
+    （moss 台改成「任务名#页号」），拿改后的名字删，文件根本不存在。
     """
-    tag = getattr(job, "tag", "")
+    tag = getattr(job, "store_tag", "") or getattr(job, "tag", "")
     if not tag:
         return
     try:
@@ -3199,6 +3233,10 @@ def _ledger_done(job):
     try:
         from app.features.image import queue_store
         queue_store.drop(tag)
+        # 改过名的也清一遍（幂等）：万一是老版本留下的、按新名存过档。
+        now_tag = getattr(job, "tag", "")
+        if now_tag and now_tag != tag:
+            queue_store.drop(now_tag)
     except Exception:
         log.warning("排队存档清理失败（重启后可能重画一张）", exc_info=True)
 
