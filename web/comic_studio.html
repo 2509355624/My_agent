@@ -262,9 +262,10 @@
       </label>
       <span class="spacer" style="flex:1"></span>
       <label id="povModeWrap" style="font-size:12px;white-space:nowrap;color:var(--text-dim)"
-             title="三档可选：POV 第一人称 V3（默认）＝镜头就是观众的眼睛，画面里每格只有一位女主，但可以写多女主名册——这一格看妹妹、下一格看闺蜜，靠翻页换人、旁白转场，画外第三方只活在旁白里。POV 多角色＝同样第一人称，但允许两位女主同框（左右站位锁死，男性仍只出手）——实测仅限两位，三人会糊。自由视角：机位由编剧按剧情自己挑，可以双人同框。第三人称：镜头站在旁边看两个人，双人同框是常态、禁止一切 POV 标签。POV 第一人称原版已置灰不可选，只作留档对照（排查 V3 改坏什么时用）">
+             title="可选档位：POV 第一人称 V3（默认）＝镜头就是观众的眼睛，画面里每格只有一位女主，但可以写多女主名册——这一格看妹妹、下一格看闺蜜，靠翻页换人、旁白转场，画外第三方只活在旁白里。krea2 自然语言档＝机位规则照 V3 抄一份，但每格「画面」改成整段英文自然语言（krea2 吃完整句子），只配合 krea2-动漫 渠道用；这一档的标签判据全停，且不查标签库。POV 多角色＝同样第一人称，但允许两位女主同框（左右站位锁死，男性仍只出手）——实测仅限两位，三人会糊。自由视角：机位由编剧按剧情自己挑，可以双人同框。第三人称：镜头站在旁边看两个人，双人同框是常态、禁止一切 POV 标签。POV 第一人称原版已置灰不可选，只作留档对照（排查 V3 改坏什么时用）">
         <select id="povMode" style="width:auto" onchange="rememberPovMode()">
           <option value="pov_v3">POV 第一人称 V3（默认 · 多女主翻页换人）</option>
+          <option value="pov_v3_k2">krea2 自然语言档（画面写成整段英文句子）</option>
           <option value="pov" disabled>POV 第一人称（原版 · 留档对照，不可选）</option>
           <option value="pov_multi">POV 多角色（两位女主同框 · 仅限两位）</option>
           <option value="free">自由视角（自选机位）</option>
@@ -671,7 +672,7 @@ function restoreSafeMode() {
 // 静默停在旧档，看起来像这次没生效。换键 = 一次性回到新默认。
 const LS_POV_MODE = 'comic_pov_mode_v3';
 
-const POV_MODES = ['pov', 'pov_v3', 'pov_multi', 'free', 'third'];
+const POV_MODES = ['pov', 'pov_v3', 'pov_v3_k2', 'pov_multi', 'free', 'third'];
 const DEFAULT_POV_MODE = 'pov_v3';
 const LS_SILVER_MODE = 'comic_silver_mode';
 
@@ -696,6 +697,7 @@ function rememberPovMode() {
   const HINT = {
     pov: 'POV 第一人称原版（留档对照，界面已不可选）：镜头＝观众的眼睛，画面里只有女主',
     pov_v3: 'POV 第一人称 V3：镜头＝观众的眼睛，每格只有一位女主；可写多女主名册，这一格看妹妹、下一格看闺蜜，靠翻页换人、旁白转场',
+    pov_v3_k2: 'krea2 自然语言档：机位规则照 V3，但每格「画面」写成整段英文句子（krea2 吃句子不吃标签）；画风卡 / 角色卡 / 场景卡 / 机位句要逐字复用，只有动作和光影能变。这一档只画 krea2 画风，出图请选 krea2-动漫 渠道',
     pov_multi: 'POV 多角色：还是第一人称，但画面里可以有两位女主，左右站位锁死（仅限两位）',
     free: '自由视角：编剧自己挑机位，可以画双人同框',
     third: '第三人称：镜头站在旁边看，双人同框是常态、不写 POV 标签'
@@ -2752,8 +2754,12 @@ function syncModeInputs() {
   document.getElementById('panels').max = p ? 12 : 30;
   document.getElementById('btnScript').textContent = p ? '生成写真' : '生成剧本';
   // 「跳过查库」只对 POV 编剧路线有意义；silver 自由路线固定一次 API。
+  // krea2 档（pov_v3_k2）也藏起来：后端写死不查库（查的是 booru 标签，
+  // 而这一档写英文句子，查到的词一个也用不上），露着只会让人以为能勾。
   const silver = !p && ['free', 'third'].indexOf(povMode()) >= 0;
-  document.getElementById('skipSearchWrap').style.display = (p || silver) ? 'none' : '';
+  const k2 = !p && povMode() === 'pov_v3_k2';
+  document.getElementById('skipSearchWrap').style.display =
+    (p || silver || k2) ? 'none' : '';
   document.getElementById('silverModeWrap').style.display = silver ? '' : 'none';
   document.getElementById('povModeWrap').style.display = p ? 'none' : '';
   document.getElementById('btnRefix').style.display = silver ? 'none' : '';

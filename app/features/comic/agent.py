@@ -1623,6 +1623,13 @@ def _story_spec_text(pov_mode="pov"):
         # 放宽的是哪一条、没放宽的是哪几条）。全部 POV 章节原样有效。
         return (text.rstrip() + "\n\n" + _SPEC_POV_V2 + "\n\n"
                 + _SPEC_POV_SWITCH + "\n")
+    if pov_mode in _K2_MODES:
+        # krea2 档：POV 那几章通篇是 `pov` / `pov hands` / `1other` 这类标签指令，
+        # 和「整段英文句子」的写法直接对撞，所以按非 POV 口径先裁掉（裁法复用
+        # free / third 那条老路，不新写一份），再追自己的一致性章。内容版块
+        # （场景 / 服饰颜色 / 灯光氛围 / 跨格状态）原样保留——那些与写法无关。
+        text, _ = _strip_pov_sections(text)
+        return text.rstrip() + "\n\n" + _K2_SPEC_CHAPTER + "\n"
     if pov_mode != "pov":
         text, _ = _strip_pov_sections(text)
         # 2026-12-01：多角色档在裁掉单人章节后，补一段专门讲双人编排的规范，
@@ -3157,6 +3164,145 @@ __SPEAKER_RULES__
 """
 
 
+# ─── krea2 自然语言档（2026-12-12）──────────────────────────
+#
+# 站主要一条「专门跑 krea2 画风」的编剧档：机位规则照 V3 抄一份（**原 V3 一个字
+# 不动**，它仍是默认档、仍按标签写），只把「画面:」的写法换成 krea2 吃的那套
+# ——整段英文自然语言句子。
+#
+# 为什么要成档而不是加个开关：krea2 的编码器是 Qwen3-VL 4B，吃完整句子；
+# Anima 那套「标签为主、不许完整句子」的硬规则与它直接对撞。两条写法只能二选一，
+# 混在一份提示词里，模型会写成四不像（半标签半句子的串，两边都不吃）。
+#
+# 三处必须同时换，缺一处就会退回标签写法：
+#   ① system 提示词的【画面字段的硬规则】整块；
+#   ② 【Anima 提示词规范】整块（含 __SPEC__ 标签库全文）；
+#   ③ 输出格式样例里的 `画面: <英文标签串>` 与「不许中文标签」那两条。
+_K2_MODES = frozenset(("pov_v3_k2",))
+
+_K2_VIEW_DECL = """- **「视角:」行在这一档只决定机位高度与俯仰**，不写任何标签（写法见文末
+  【krea2 自然语言通道】）：写男性（哥哥 / 爸爸 / 黄毛……）→ 机位略高于她、
+  轻微俯视；写女性（姐姐 / 妹妹 / 学姐……）→ 平视或略低。整话统一，一格都
+  不许改——方向一错，压迫感和亲密度整个反过来。
+- **「主角:」行 = 画面里唯一入画的那个人**：她的发色 / 发型 / 发饰 / 瞳色 /
+  服装全部从这一行来，写成一段，全话逐字复用（见「角色卡」）。
+- 需求里没写这两行（旧格式一句话）：从剧情推断视角方和主角，推断结果在
+  第一格动笔前定死，整话不许再改。"""
+
+# k2 档的机位规则段：V3 那份（规则 14–30S）通篇是 `pov` / `1girl, solo` /
+# `2girls` 这类标签指令，整块塞进自然语言档会把模型拽回标签写法。这里把
+# **同一条口径**改写成句子版，一条不少（每格一人 / 镜头是观众的眼睛 / 第三方
+# 只走旁白 / 换人靠翻页 / 一格一件事 / 服饰逐件写 / 餐桌戏 / 状态账本）。
+_K2_RULES_SECTION = """【krea2 机位硬规则（句划版·规则 14–30S 的同一口径）开始】
+K1. **画面里永远只有她一个人。** 旁白里出现的第二个人、路过的、举牌的、
+    「另外那个姑娘」——谁都不许进画面，他们只写进 `标签:` 旁白。
+K2. **镜头就是观众的眼睛。** 机位句写 `the camera is at the viewer's eye
+    level, straight-on, seeing her from the front`；不许写任何 `pov` 类标签。
+K3. **「我」只有手能入画。** 要写手就写 `two hands come into the frame from
+    the bottom edge`；**不许**给「我」写身体、衣服、腿或鞋——写了就会补出一个
+    完整的人。
+K4. **一格一人、换人换格。** 同一格绝不并排两位女主；要切到另一个人，就在
+    旁白第一句交代「镜头转向了谁」。
+K5. **一格一件事。** 动作句只写一个主动作；「我」的动作是**因**，画面只画她
+    的**果**（我后退半步 → 她往前逼一步），从不把「我」的动作写成她的动作。
+K6. **服饰逐件写全（形制 + 颜色）。** 不许只写总称（`sailor uniform` 这种）——
+    总称会让模型自己决定款式。换装必须有一格动作格（正在脱 / 正在穿），下一格
+    才写新状态。
+K7. **餐桌戏句式版：** 写 `the frame stops at her waist and a table fills the
+    bottom half of the image`，**一个腿部词都不写**（`legs` / `knees` /
+    `thighs` / `sitting on a chair` 一律不出现——越想管住腿越会露腿）。
+K8. **状态账本照旧。** 道具移动、脱衣、被抱起，都先有一格动作格，下一格才写
+    新状态。
+【krea2 机位硬规则结束】"""
+
+_K2_INTRO = """你是条漫分镜编剧，同时是 krea2 画风提示词工程师。
+
+你写的每一格 `画面:` 会**直接**喂给 krea2 生图渠道（k2-dongman）——它是**唯一的
+生图提示词**（`标签:` / `气泡:` 只是最后画到图上的文字，生图那一步看不到它们）。
+krea2 的文本编码器是 Qwen3-VL 4B，**吃完整的英文句子**、不吃 booru 标签串：这一话
+`画面:` 就是一段英文自然语言描述。镜头在哪、谁在做什么、光从哪边来，写错一处，
+画面就整段跑偏。"""
+
+_K2_SCREEN_RULES = """【画面字段的格式（krea2 通道版）】（违反任何一条，这一格会被代码打回重写）
+1. `画面:` = **一整段英文自然语言**：不许写成逗号堆叠的标签串，不许写下划线标签，
+   不许写 `(tag:1.2)` 权重。句子按固定五段顺序推进（细则见文末
+   【krea2 自然语言通道】一节）：
+   画风卡 → 角色卡 → 场景卡 → 机位 / 视角句 → 动作句 + 光影句。
+2. **四张卡逐字复用**：第 02 格起的画风卡 / 角色卡 / 场景卡 / 机位句，直接把第
+   01 格那四段复制过来，一个字都不改；只有动作句和光影句可以变。
+3. **禁止用 `same` / `unchanged` / `as before` 代替描述**——krea2 没有跨格记忆，
+   写「same desk」它会自己补成另一个房间（2026-12-12 实测：三页跑出卧室 / 教室 /
+   夜景三个地点）。场景卡每一格都要写全。
+4. 每格画面里**只画一位女主**；要表达「我在看」就把机位写成「镜头在观众眼睛的
+   位置」。不许给「我」写身体或衣服——写了它就会把一个人画进来。
+5. 一格一件事：动作句只写一个主动作，剧情靠换格推进，不靠一句里塞三个动作。
+6. 不写负面提示词（krea2 全系不吃负面词）；要排除的东西写成正向短句，例如画风卡
+   末尾的 `no text, no watermark, no speech bubble`。"""
+
+_K2_SPEC_INTRO = """【krea2 提示词说明（本话适用）】
+krea2 走自然语言，本话**不需要**查 booru 标签、也不需要「标签为主」的写法：
+`画面:` 就是一段英文描述。原来那份 Anima 标签规范（固定部分 / 七要素 / 标签顺序）
+**本话不执行**——但它的**内容要求**仍然有效（服饰颜色写全、光源方向写清、跨格
+状态不许打架、一格一地点），见下一节《连续剧情提示词生成规范》。"""
+
+_K2_SPEC_CHAPTER = """## 十一·K  krea2 自然语言档（跨格一致性）
+
+> 2026-12-12 新增。krea2 吃整句英文，但它**没有跨格记忆**——同一话的每一格都是
+> 独立生成，模型之间不共享任何状态。三页实拍：第 2、3 页只写了 `same desk`，
+> 跑出来是教室和夜景。一致性只能靠「把不变量逐字写回去」，不能靠模型记性。
+
+### 1. 四张卡（同一话内逐字复用）
+- **画风卡**：媒介 / 上色法 / 质感 / 禁止文字。全话一字不改。
+- **角色卡**：发色发型（含发饰数量与位置）、瞳色、面部锚点（腮红 / 雀斑）、
+  服装三件套各自带颜色（上衣 / 领子与领巾 / 裙子）。全话一字不改。
+- **场景卡**：地点 + 时间 + **空间锚点**（从画面左到右各有什么、她身后是什么、
+  窗在哪一侧）。全话一字不改。
+- **机位卡**：镜头在哪、多高、什么焦段、裁到哪个部位。全话一字不改。
+- 只有「动作句」和「光影句」是变量；光影只能在这个场景卡的光源框架内变化。
+
+### 2. 场景卡写全——这是最容易翻车的一处
+- 不写「同一个房间」，写「哪张桌子、桌上从左到右有哪几件东西、她身后是什么」。
+- 光源写方向 + 色温 + 谁打的（`warm desk lamp from the left edge` /
+  `cool screen glow from below center`），每格重复一遍。
+- 换场必须**整段重写场景卡**，并在旁白里交代换场；一格一地点。
+
+### 3. 分格与文字
+- krea2 不出分格线、不写字。每格只画一张单一画幅，格线与气泡留给后期拼版。
+- 画面里一律不写台词；台词只进 `气泡:`。
+
+### 4. 交稿前的六项验收
+发饰数量与位置、领巾 / 领结的结法、上衣长短、裙长、桌面物件顺序、光源方向——
+六项逐格对齐；对不上就改这一格的动作句 / 光影句，**不许动卡**。
+
+### 5. 和 V3 的关系
+机位规则（每格一人、画外第三方只走旁白、反应向、服饰锚、逐格换人）**全部继承
+V3**，一个字没放宽；这一档只换了 `画面:` 的**写法**，不换内容口径。"""
+
+_K2_FORMAT_SECTION = """【krea2 自然语言通道（2026-12-12 起，这一话必须遵守）】
+
+这一话的 `画面:` 直接喂给 krea2。上面那些「标签为主」的条款**这一话全部作废**，
+按下面这套写：
+
+1. **五段式**，一段一句（句间用句号），顺序固定：
+   ① 画风卡：媒介 / 上色法（cel shading + soft airbrush）/ 质感（glossy skin、
+      crisp hair highlights）/ 禁止文字；
+   ② 角色卡：发色发型（含发饰数量与位置）+ 瞳色 + 面部锚点 + 服装三件套
+      逐件带颜色；
+   ③ 场景卡：地点 + 时间 + 空间锚点（从画面左到右有什么、她身后是什么、
+      窗在哪一侧）+ 环境基调；
+   ④ 机位 / 视角句：镜头在哪、多高、焦段、裁到哪（POV 就写「镜头在观众眼睛的
+      位置」，不写 `pov` 标签）；
+   ⑤ 动作句 + 光影句：这一格唯一的主动作，加上光源方向 / 色温 / 谁打的。
+2. **四张卡逐字复用**（第 02 格起复制第 01 格那四段，一字不改）。
+3. **不许用 `same` / `unchanged` 代替描述**——krea2 没有跨格记忆。
+4. 不写 booru 标签、不写下划线、不写权重、不写 `1girl` 这类计数标签；
+   用句子说清「画面里只有她一个人」。
+5. 不写负面提示词；要排除的写成正向短句。
+6. 一格一地点、一格一件事；分格线与气泡不归你管（后期拼版加）。
+7. 交稿前六项自检：发饰、领巾结法、上衣长短、裙长、桌面物件顺序、光源方向——
+   六项逐格对齐，对不上就改动作句 / 光影句，不许改卡。"""
+
+
 # 视角三档的文案表（2026-10-22 加第三档）。
 #
 # 一档 = 一整套「跟机位有关」的文案，共 8 组。**为什么要成表而不是各处 if**：
@@ -3190,11 +3336,61 @@ _MODE_BUNDLE = {
                _COUNT_RULES_POV_SWITCH, _HANDS_POV_SWITCH,
                _NARR_LABEL_POV_SWITCH, _SPEAKER_RULES_POV_SWITCH,
                _NARR_PERSON_POV_SWITCH, _SPEAKER_BRIEF_POV_SWITCH),
+    # 2026-12-12 第六档：krea2 自然语言档。机位规则八段**整组复用 V3**（元组
+    # 直接引用同一批常量，不是复制文本——V3 改一处这里自动同步），只额外把
+    # `画面:` 的写法换成整段英文句子（见 `_K2_*` 与 `_system_prompt` 里的替换）。
+    # ⚠️ 别为了「省事」把它并进 V3 的条件判断里：V3 是默认档，任何改动都会
+    # 立刻影响站主每天在跑的稿子。
+    "pov_v3_k2": (_POV_SWITCH_RULES_SECTION, _VIEW_DECL_POV_SWITCH,
+                  _COUNT_RULES_POV_SWITCH, _HANDS_POV_SWITCH,
+                  _NARR_LABEL_POV_SWITCH, _SPEAKER_RULES_POV_SWITCH,
+                  _NARR_PERSON_POV_SWITCH, _SPEAKER_BRIEF_POV_SWITCH),
 }
 
 _MODE_KEYS = ("__POV_RULES__", "__VIEW_DECL__", "__COUNT_RULES__",
               "__HANDS_RULES__", "__NARR_LABEL_EX__", "__SPEAKER_RULES__",
               "__NARR_PERSON__", "__SPEAKER_BRIEF__")
+
+# krea2 档要切掉的四块标签条款。锚点全是模板里只出现一次的大标题字面量——
+# `tests/test_comic_k2_mode.py` 逐个断言它们还能切到，模板一改就会红（比
+# 「切不到就静默保留标签写法」安全得多）。
+_K2_BLOCK_INTRO = re.compile(
+    r"你是条漫分镜编剧，同时是 Anima 提示词工程师。.*?多手、甚至凭空多出一个人。",
+    re.S)
+_K2_BLOCK_SCREEN = re.compile(
+    r"【画面字段的硬规则】.*?(?=【Anima 提示词规范（全文，必须遵守）】)", re.S)
+_K2_BLOCK_SPEC = re.compile(
+    r"【Anima 提示词规范（全文，必须遵守）】.*?"
+    r"(?=【《连续剧情提示词生成规范》（全文，内容规则必须遵守）】)", re.S)
+_K2_BLOCK_NOTE = re.compile(
+    r"它的示例是\*\*自然语言\*\*写法.*?「三·补 A」「三·补 B」两节。", re.S)
+
+# 被切掉的第 4 块的替身：k2 这一话**正是**整句写法，所以原来「只取规则、
+# 不取整句写法」那句必须反过来说，否则模型会自己把句子拆回标签。
+_K2_SPEC_NOTE = """它的示例就是**自然语言**写法（`a girl wearing a black lace bra`），
+本话**正是**这种写法：`画面:` 直接写 `a girl wearing ...` 这样的完整英文句子，
+**不要**再转成逗号分隔的标签。它「三·补 A 状态阶梯」「三·补 B 空间锚点」两节
+在本话照样有效（状态变化与相对位置必须写出来）。"""
+
+
+def _k2_rewrite_template(text):
+    """把 Anima 标签版 system 改写成 krea2 自然语言版（只对 `pov_v3_k2` 生效）。
+
+    为什么切块改写而不是另立一份 `_SYSTEM_TMPL_K2`：`_SYSTEM_TMPL` 是全站唯一
+    出处（工具段、账本段、故事线要求、格数与输出契约都在里面）。复制一份出来，
+    下次改任何一条规则都要改两处，迟早早漂移。这里只换**与写法有关**的四块，
+    其余原样继承。
+    """
+    text = _K2_BLOCK_INTRO.sub(lambda m: _K2_INTRO, text, count=1)
+    text = _K2_BLOCK_SCREEN.sub(lambda m: _K2_SCREEN_RULES + "\n\n", text, count=1)
+    text = _K2_BLOCK_SPEC.sub(lambda m: _K2_SPEC_INTRO + "\n\n", text, count=1)
+    text = _K2_BLOCK_NOTE.sub(lambda m: _K2_SPEC_NOTE, text, count=1)
+    text = text.replace("画面: <英文标签串>", "画面: <英文自然语言段落>")
+    text = text.replace(
+        "2. `画面:` 全是英文标签，**绝对不许出现中文**。",
+        "2. `画面:` 是一整段英文自然语言（**绝对不许出现中文**），至少写到"
+        "「角色 + 场景 + 动作」这三句，短了会被打回。")
+    return text
 
 
 def _system_prompt(panels, no_search=False, pov_mode="pov", safe_mode=False):
@@ -3219,7 +3415,18 @@ def _system_prompt(panels, no_search=False, pov_mode="pov", safe_mode=False):
     text = _SYSTEM_TMPL
     text = text.replace("__TOOLS__",
                         _NO_SEARCH_SECTION if no_search else _TOOLS_SECTION)
+    # krea2 档在套模式段**之前**改写模板：它切掉的那两块里有 `__HANDS_RULES__`
+    # / `__COUNT_RULES__` 占位符，先切后填不会留下半个占位符。
+    if pov_mode in _K2_MODES:
+        text = _k2_rewrite_template(text)
     bundle = _MODE_BUNDLE.get(pov_mode) or _MODE_BUNDLE["pov"]
+    if pov_mode in _K2_MODES:
+        # 只换前两段：机位规则段与「视角/主角」声明段在 k2 档必须是句子版，
+        # V3 那两段通篇 `pov` / `1girl, solo` 标签，塞进去会把模型拽回标签写法。
+        # 后六段（旁白示例 / 说话人 / 旁白人称 / 括注）只管剧本格式，原样继承。
+        # 注：`__POV_RULES__` 那段已被 `_k2_rewrite_template` 整块切掉，所以这里
+        # 的 RULES 值只是占位（不会落地）；真正的句子版规则在下面末尾追加。
+        bundle = (_K2_RULES_SECTION, _K2_VIEW_DECL) + tuple(_MODE_BUNDLE["pov_v3"][2:])
     for key, val in zip(_MODE_KEYS, bundle):
         text = text.replace(key, val)
     text = text.replace("__SPEC__", _spec_text() or "（规范文件读取失败，按上面的硬规则执行）")
@@ -3231,6 +3438,10 @@ def _system_prompt(panels, no_search=False, pov_mode="pov", safe_mode=False):
     text = text.replace("__MAX_LABELS__", str(comic_writer.MAX_LABELS))
     text = text.replace("__PANELS__", str(panels))
     text = text.replace("__PACING__", comic_writer._pacing(panels))
+    if pov_mode in _K2_MODES:
+        # 五段式写法细则 + 句子版机位规则放在**末尾**：它们要压过前面所有
+        # 「标签为主」的残句，放在最后模型更容易照办（安全段仍在后面，优先级更高）。
+        text = text + "\n\n" + _K2_RULES_SECTION + "\n\n" + _K2_FORMAT_SECTION
     if safe_mode:
         text = text + "\n\n" + _SAFE_MODE_SECTION
     return text
@@ -3496,6 +3707,33 @@ def run_rounds(messages, provider=None, model=None, max_rounds=MAX_ROUNDS,
 
 # ─── 校验 ───────────────────────────────────────────────
 
+_K2_MIN_PERIODS = 2      # 至少三句（两个句号）才像「整段句子」
+_K2_MIN_CHARS = 80       # 标签串一般 30~60 字符，80 是安全的下界
+
+
+def _k2_check_nl(text):
+    """krea2 档唯一的内容判据：`画面:` 必须真的是整段英文句子，不是标签串。
+
+    为什么不复用那堆标签判据：它们全部以「标签」为语法单位（`solo` 冲突、
+    `1other`、衣物没写颜色、发色缺失），一串自然语言句子进去会满屏误报——
+    模型为了讨好判据只能把句子拆回标签，正好把这一档写废。所以 k2 只判
+    结构性事实（句号数量 + 长度），其余交给提示词里的人话规则（六项自检）。
+    """
+    _, got = comic.parse_script_text(text)
+    bad = []
+    for p in got:
+        s = (p.get("scene") or "").strip()
+        if s.count(".") < _K2_MIN_PERIODS or len(s) < _K2_MIN_CHARS:
+            bad.append(p["no"])
+    if bad:
+        return False, (
+            "这些格的 `画面:` 看着还是标签串或太短（%s）：krea2 档要求**整段英文"
+            "自然语言**——画风卡 + 角色卡 + 场景卡 + 机位句 + 动作/光影句，至少"
+            "三句。把这一格改写成完整句子（`a girl with ... sits at ... , the "
+            "camera is ...`），不要逗号堆标签。" % "、".join(bad[:8]))
+    return True, ""
+
+
 def check(text, panels, brief="", pov_mode="pov"):
     """按契约 + 标签库校验剧本，返回 (是否合格, 问题描述)。
 
@@ -3522,6 +3760,10 @@ def check(text, panels, brief="", pov_mode="pov"):
     ok, why = comic_writer._validate(text, panels)
     if not ok:
         return False, why
+    if pov_mode in _K2_MODES:
+        # krea2 档走自然语言，下面那几十条标签判据一条都不适用（详见
+        # `_k2_check_nl` 的说明）。这里**立刻返回**，别让它们误伤。
+        return _k2_check_nl(text)
 
     problems = []
     # ── POV 六条判据：自由视角模式下整组停用（2026-10-22 用户拍板）──
@@ -3821,6 +4063,12 @@ def write_script(brief, panels=3, character="", provider=None, model=None,
     """
     if not (brief or "").strip():
         raise ValueError("设定不能为空")
+
+    # krea2 档写死不查库（2026-12-12）：查库搜的是 booru 标签，这一话写的是英文
+    # 句子，查到的词一个也用不上，只会白烧十几轮额度。前端也把那个勾选藏了，
+    # 这里再挡一道手搓请求。
+    if pov_mode in _K2_MODES:
+        no_search = True
 
     # provider 留空 = 用「当前全局生效的那家」（管理页可热更新的默认 provider）。
     # **不能真的把 None 传下去**——llm.call_llm 在 provider 为空时压根不看全局
@@ -4246,12 +4494,24 @@ def _fix_system_prompt(pov_mode="pov", safe_mode=False):
                 "同样必须遵守；这一话**仍是第一人称**，画面里**每格只有一位"
                 "女主**——格与格之间才换人。**不要因为旁白提到另一位就把她画进"
                 "这一格**，也不要把 `人物:` 行改掉或删掉；画外第三方只活在旁白里）：\n\n")
+    elif pov_mode in _K2_MODES:
+        # krea2 档（2026-12-12）：机位口径同 V3，但规则段换成句子版（V3 那份
+        # 通篇 `pov` / `1girl, solo` 标签，补正员照着它改会把画面改回标签串）。
+        # 五段式细则附在末尾，head 只留「不许标签化」这一条最要紧的提醒。
+        rules = _K2_RULES_SECTION
+        base = _FIX_SYSTEM.replace(_FIX_POV_AUDIT, _FIX_POV_SWITCH_AUDIT)
+        head = ("\n\n以下是 POV 第一人称机位规则 + krea2 自然语言写法（与编剧同一份，"
+                "补正时同样必须遵守；这一话仍是第一人称、每格只有一位女主；"
+                "**`画面:` 必须是整段英文句子，绝对不许改成逗号标签串**；"
+                "画风卡 / 角色卡 / 场景卡 / 机位句逐字复用，只能改动作句与光影句）：\n\n")
     else:
         rules = _pov_rules_text()
         base = _FIX_SYSTEM
         head = ("\n\n以下是第一人称 POV 视角硬规则（与编剧同一份，补正时同样"
                 "必须遵守；改画面词时逐条对照）：\n\n")
     out = base + "\n\n以下是必须遵守的分镜规范全文：\n\n" + spec + head + rules
+    if pov_mode in _K2_MODES:
+        out = out + "\n\n" + _K2_FORMAT_SECTION
     if safe_mode:
         out = out + "\n\n" + _SAFE_MODE_SECTION
     return out
@@ -4648,11 +4908,21 @@ def _chat_system_prompt(pov_mode="pov", safe_mode=False):
                 "作者要的「切到另一个人」是**靠翻页换人**实现的——不要为了切换"
                 "把两位写进同一格，也不要删掉 `人物:` 行；画外第三方只写进 "
                 "`标签` 旁白）：\n\n")
+    elif pov_mode in _K2_MODES:
+        # krea2 档（2026-12-12）：改稿时最容易的错是「顺手把它标签化」，所以
+        # head 第一句就钉死写法，五段式细则附在末尾（与补正员同一份）。
+        rules = _K2_RULES_SECTION
+        head = ("\n\n以下是 POV 第一人称机位规则 + krea2 自然语言写法（与编剧同一份，"
+                "改剧本时同样必须遵守；这一话仍是第一人称、每格只有一位女主；"
+                "**`画面:` 是整段英文句子，作者没要求就不要把它改成标签串**；"
+                "画风卡 / 角色卡 / 场景卡 / 机位句逐字复用，只能改动作句与光影句）：\n\n")
     else:
         rules = _pov_rules_text()
         head = ("\n\n以下是第一人称 POV 视角硬规则（与编剧同一份，改剧本时同样"
                 "必须遵守）：\n\n")
     out = _CHAT_SYSTEM + "\n\n以下是必须遵守的分镜规范全文：\n\n" + spec + head + rules
+    if pov_mode in _K2_MODES:
+        out = out + "\n\n" + _K2_FORMAT_SECTION
     if safe_mode:
         out = out + "\n\n" + _SAFE_MODE_SECTION
     return out
