@@ -84,7 +84,12 @@ DENOISE_RANGE = (0.0, 1.0)
 STRENGTH_RANGE = (0.0, 2.0)
 SIZE_RANGE = (256, 4096)          # 宽高都限这个范围；且必须是 8 的倍数
 UPSCALE_RANGE = (0.25, 4.0)       # latent 放大倍率（第二段采样前那一级）
-MAX_SLOTS = 12                    # 槽位上限（界面给 6 个，留余量给粘贴/API）
+# 槽位上限：跟 Toggle 节点的槽数走（2026-12-13）。
+# 原来写死 12（「界面给 6 个，留余量」），moss 的 MOSSLoRAToggle 扩到 33 槽后，
+# 漫画台前端把 33 槽全提交上来，这里一刀切到前 12 槽 —— 用户勾的 13~33 号槽
+# 被**静默丢掉**，表现就是「选好的 LoRA 组合存不住」。链式渠道（anima 6 槽）
+# 本来就用不到这么多，上限放宽不影响它们。
+MAX_SLOTS = lora_slots.SLOT_MAX
 
 
 # ─── 工作流结构识别 ─────────────────────────────────────
@@ -238,15 +243,27 @@ def _sampler_params(wf, nid, with_denoise=False):
 # ─── 默认值（从 skill 模板读现状）─────────────────────────
 
 def _upscale_params(wf):
-    """当前两级放大的配置 = 参数卡「放大」小节的默认值。"""
+    """当前两级放大的配置 = 参数卡「放大」小节的默认值。
+
+    模板里**一条放大节点都没有**时返回 `{}`（2026-12-13）：moss 三个渠道
+    （896×1344 直出）就没有放大，老写法照样返回 `final_model: ""`，normalize
+    把它当 base、看到空模型名就报「最终放大模型不能为空」，导致这个渠道
+    存任何渲染参数都 400——用户勾好的 LoRA 组合根本存不进去。
+
+    只有模板里**真的读到**最终放大节点（`UpscaleModelLoader` /
+    `ImageUpscaleWithModel`）时才吐 `final_model` / `final_skip` 两个键；
+    读不到就不写，normalize 按「这个渠道没有这一级」跳过校验。
+    """
     up = _upscale_nodes(wf)
+    if not (up["latent"] or up["loader"] or up["final"] or _batch_upscale(wf)):
+        return {}
     latent_inp = _inputs(wf.get(up["latent"][0])) if up["latent"] else {}
     loader_inp = _inputs(wf.get(up["loader"])) if up["loader"] else {}
-    return {
-        "scale_by": _f(latent_inp.get("scale_by"), 1.2),
-        "final_model": str(loader_inp.get("model_name") or ""),
-        "final_skip": False,     # 默认走完整链（模板里两级放大都在）
-    }
+    out = {"scale_by": _f(latent_inp.get("scale_by"), 1.2)}
+    if up["loader"] or up["final"]:
+        out["final_model"] = str(loader_inp.get("model_name") or "")
+        out["final_skip"] = False     # 默认走完整链（模板里两级放大都在）
+    return out
 
 
 def _batch_hires_params(wf):
@@ -513,6 +530,34 @@ def _friend_fix(task_dir, opts):
     return opts
 
 
+def _fill_slot_names(opts, skill):
+    """toggle 渠道的槽名字兜底（2026-12-13）。
+
+    2026-12-13 之前漫画台提交 toggle 槽只发 `slot/on/strength`，存进
+    `render_*.json` 的槽没有名字；读回来参数卡就变成「只有复选框、没有名字」。
+    这里按槽号从**模板当前槽表**补名字——apply 本来也只认槽号，名字纯粹是给人看的。
+    """
+    loras = (opts or {}).get("loras") or []
+    if not any(isinstance(x, dict) and x.get("slot") is not None for x in loras):
+        return opts
+    wf = (load_skill(skill) or {}).get("workflow") or {}
+    if not lora_slots.has_toggle(wf):
+        return opts
+    by_slot = {s.get("slot"): str(s.get("name") or "")
+               for s in lora_slots.read_slots(wf)}
+    for x in loras:
+        if not isinstance(x, dict) or x.get("slot") is None:
+            continue
+        if not str(x.get("name") or "").strip():
+            x["name"] = by_slot.get(x["slot"], "")
+    return opts
+
+
+def _finalize(opts, task_dir, skill):
+    """`load()` 的统一收尾：补槽名 → 群友任务强制跳过最终放大。"""
+    return _friend_fix(task_dir, _fill_slot_names(opts, skill))
+
+
 def load(task_dir, skill=DEFAULT_SKILL):
     """读参数：**任务 render.json > 全局默认 > 模板当前值**。
 
@@ -530,25 +575,25 @@ def load(task_dir, skill=DEFAULT_SKILL):
     """
     base = load_defaults(skill) or defaults(skill)
     if not task_dir:
-        return base
+        return _fill_slot_names(base, skill)
     fp = path_of(task_dir, skill)
     if not os.path.isfile(fp):
-        return _friend_fix(task_dir, base)
+        return _finalize(base, task_dir, skill)
     try:
         with open(fp, "r", encoding="utf-8") as f:
             saved = json.load(f)
     except (OSError, ValueError) as e:
         log.warning("render.json 读不出来（%s），按全局默认 / 模板值渲染", e)
-        return _friend_fix(task_dir, base)
+        return _finalize(base, task_dir, skill)
     if not isinstance(saved, dict):
         log.warning("render.json 不是对象，按全局默认 / 模板值渲染")
-        return _friend_fix(task_dir, base)
+        return _finalize(base, task_dir, skill)
     opts, errors, _w = normalize(saved, base=base)
     if errors:
         # 存的时候就校验过，这里还报错只可能是文件被手改坏——不阻塞出图，
         # 但要把话说在日志里，免得用户以为存进去了。
         log.warning("render.json 有越界值（%s），已钳位", "；".join(errors))
-    return _friend_fix(task_dir, opts)
+    return _finalize(opts, task_dir, skill)
 
 
 def save(task_dir, opts, skill=DEFAULT_SKILL):
@@ -617,11 +662,26 @@ def normalize(raw, base=None, resources=None):
         errors.append("loras 必须是列表")
         raw_loras = []
     loras = []
+    # 按槽号对齐 base 里的名字（2026-12-13）：漫画台提交 toggle 槽只用槽号
+    # 定位模板，名字可以不带；一旦带空名字存进 render.json，下次读回参数卡上
+    # 就只剩复选框、没有名字。这里先用 base 同槽的名字兜一层。
+    base_slot_names = {}
+    for b in (base.get("loras") or []):
+        if isinstance(b, dict) and b.get("slot") is not None:
+            try:
+                base_slot_names[int(b["slot"])] = str(b.get("name") or "").strip()
+            except (TypeError, ValueError):
+                pass
     for i, item in enumerate(raw_loras[:MAX_SLOTS]):
         if not isinstance(item, dict):
             errors.append("第 %d 个 LoRA 槽格式不对" % (i + 1))
             continue
         name = str(item.get("name") or "").strip()
+        if not name and item.get("slot") is not None:
+            try:
+                name = base_slot_names.get(int(item["slot"]), "")
+            except (TypeError, ValueError):
+                name = ""
         if name and lora_list and name not in lora_list:
             errors.append("ComfyUI 里没有 LoRA「%s」" % name)
             continue
@@ -697,12 +757,21 @@ def normalize(raw, base=None, resources=None):
                             % (sy, UPSCALE_RANGE[0], UPSCALE_RANGE[1], csy))
         fm = str(ru.get("final_model", bu.get("final_model", "")) or "").strip()
         skip = bool(ru.get("final_skip", bu.get("final_skip", False)))
-        if not skip:
-            if not fm:
-                errors.append("最终放大模型不能为空（或勾选「跳过最终放大」）")
-            elif upscales and fm not in upscales:
+        up = {"scale_by": csy}
+        # 「最终放大」这一级只在本渠道**真的有**它时才存在：模板读到了
+        # UpscaleModelLoader / ImageUpscaleWithModel，或者前端提交了这几个键。
+        # 2026-12-13：老写法无条件写 final_model，而旧模板根本读不到模型名
+        # （或压根没有最终放大节点，如 moss 三本直出模板）→ 出现空模型名，
+        # normalize 一律报「最终放大模型不能为空」，这些渠道存任何渲染参数都
+        # 400，钩好的 LoRA 组合存不进去。
+        has_final = any(k in bu or k in ru for k in ("final_model", "final_skip"))
+        if has_final:
+            # 空名字 = 沿用模板自己的模型，不报错；只拦「给了名字但 ComfyUI
+            # 里没有」这种事实错误。
+            if fm and upscales and fm not in upscales:
                 errors.append("ComfyUI 里没有放大模型「%s」" % fm)
-        up = {"scale_by": csy, "final_model": fm, "final_skip": skip}
+            up["final_model"] = fm
+            up["final_skip"] = skip
 
     opts = {
         "loras": loras,
@@ -1034,14 +1103,21 @@ def apply(workflow, opts):
 
 
 def _up_desc(up, no_latent=False):
+    up = up or {}
+    if not up:
+        return "模板默认"          # 渠道没有放大节点 / 从没存过放大参数
     if up.get("final_skip"):
         # final_skip 时 latent 那级是否生效就看二次采样开没开
         if no_latent:
             return "原尺寸（二次采样已关 + 跳过最终放大）"
         return "×%s（跳过最终放大）" % up.get("scale_by")
+    fm = str(up.get("final_model") or "").strip()
     if no_latent:
-        return "跳过 latent（二次采样已关）+ %s" % up.get("final_model")
-    return "×%s + %s" % (up.get("scale_by"), up.get("final_model"))
+        return "跳过 latent（二次采样已关）" + ((" + " + fm) if fm else "")
+    if not fm:
+        # 模板读不到放大模型名（或这一级本来就没有）——别在日志里写 "×1.2 + "
+        return "×%s" % up.get("scale_by")
+    return "×%s + %s" % (up.get("scale_by"), fm)
 
 
 def describe(opts):
@@ -1053,7 +1129,9 @@ def describe(opts):
               % (hi.get("steps"), hi.get("cfg"), hi.get("sampler_name"),
                  hi.get("scheduler"), hi.get("denoise")))
     return ("LoRA %d 槽 / base %s步 cfg%s %s+%s / %s / %sx%s / %s"
-            % (len([s for s in (o.get("loras") or []) if s.get("name")]),
+            % (len([s for s in (o.get("loras") or []) if s.get("name")])
+               # toggle 渠道（moss）提交的资料只带槽号不带名字，按「开着几槽」算
+               or len([s for s in (o.get("loras") or []) if s.get("on")]),
                b.get("steps"), b.get("cfg"), b.get("sampler_name"),
                b.get("scheduler"), second, o.get("width"), o.get("height"),
                _up_desc(o.get("upscale") or {}, bool(hi.get("skip")))))

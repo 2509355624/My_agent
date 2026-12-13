@@ -1597,7 +1597,7 @@ tool = {
                   "英文短语如 `on the left side of the red wooden desk`；完整写法见"
                   "系统提示的生图方法段）。\n\n"
                   "动漫档 `hd_3_*` 只有这 4 个：`hd_3_clear` / `hd_3_soft` / `hd_3_gloss` / `hd_3_curvy`，末尾带 2x 放大。\n"
-                  "独立动漫渠道：`anima-line` / `anima-2s` / `anima-real` / `anima-guizhencao` / `anima-flesh`。\n"
+                  "独立动漫渠道：`anima-line` / `anima-2s` / `anima-2n` / `anima-real` / `anima-guizhencao` / `anima-flesh` / `anima-guangrun` / `anima-ae` / `anima-mh` / `anima-q`。\n"
                   "第二代：`anima-clear-2` / `anima-soft-2` / `anima-gloss-2`。"
                   "这里的二是第二代不是二档，裸 clear / soft / gloss 仍走 `hd_3_*`。\n"
                   "`rs29` 是 2.9B 底模的高清三档版。裸肉感是画风词（`hd_3_curvy`），不算点名。\n"

@@ -131,13 +131,13 @@ def _ticket_path(priority=False):
     后面两段（pid、随机串）只用来区分「同一纳秒」和排查时认出是谁，不参与
     排序（时间戳位数固定，排在前面）。
 
-    优先票（2026-11-11 漫画台「独占通道」）：文件名加 `!` 前缀——ASCII 里
-    `!`(0x21) 小于任何数字（0x30 起），`sorted()` 一比它就排到所有普通票
-    前面；多张优先票之间仍按各自时间戳 FIFO。机制没动（还是同一张排序
-    表），只是站主自己的票带了插队标记，群友的票完全是老样子。
+    `priority` 参数保留只为兼容老调用方，**不再影响排序**（2026-12-13 用户
+    拍板）：漫画台「独占通道」的本意是一次性把 5 格推上队列、让它们连排，
+    不是插到队首。原先的 `!` 前缀确实能让它们排最前，代价是 5 张还在本地
+    排队、没人认领时会把队首焊死 14 分钟（见 `_beat_tickets` 那段）。现在
+    一律普通票，按全局号 gseq 正常 FIFO。
     """
-    head = "!" if priority else ""
-    return os.path.join(queue_dir(), head + "%020d-%08d-%s.ticket"
+    return os.path.join(queue_dir(), "%020d-%08d-%s.ticket"
                         % (time.time_ns(), os.getpid(), uuid.uuid4().hex[:8]))
 
 
@@ -192,6 +192,34 @@ def _drop_ticket(fp):
 def drop_ticket(fp):
     """公开摘票接口（2026-12-05）：任务终结 / 取消时由 jobs 调。幂等。"""
     _drop_ticket(fp)
+
+
+# ─── 正在闸门前等的票（2026-12-13）──────────────────────────────
+#
+# 票改成「入队即登记」之后，任务在本地队列里排着、worker 还没接手，这段
+# 空档没人刷票的 mtime，会被 90 秒僵尸扫描清掉。原先的补法是让进程心跳把
+# 本进程**所有**票一起摸一遍（`_beat_tickets`）——副作用是「票在队首、却没
+# 人去 mkdir」的情况永远清不掉：2026-12-13 实测漫画台 5 格一次性入队后占住
+# 队首 14 分钟，后面 11 张全卡在等锁。
+#
+# 现在只保活**真正在 hold() 里等**的票：没被认领的票停止心跳，90 秒后自动
+# 作废，队首自然让位。登记/摘除都在 hold() 的生命周期里做，set 只存 basename。
+_wait_lock = threading.Lock()
+_waiting = set()
+
+
+def _mark_waiting(ticket):
+    if not ticket:
+        return
+    with _wait_lock:
+        _waiting.add(os.path.basename(ticket))
+
+
+def _unmark_waiting(ticket):
+    if not ticket:
+        return
+    with _wait_lock:
+        _waiting.discard(os.path.basename(ticket))
 
 
 # ─── 全局单调号源（2026-12-05 方案 A）─────────────────────────
@@ -302,15 +330,15 @@ def ticket_ahead(gseq):
 def register_ticket(gseq, priority=False):
     """入队即占全局位，返回票路径；失败返回 ""（调用方退回纯抢占）。
 
-    文件名前缀是定长 20 位全局号，字典序即号序。优先票仍带 `!` 前缀，
-    排到所有普通票前面——漫画台独占通道的插队例外保留。
+    文件名第一段是定长 20 位全局号，字典序即号序。`priority` 只为兼容老
+    调用方保留，**不再加 `!` 前缀、不插队**（2026-12-13 用户拍板，理由见
+    `_ticket_path`）。
     """
     gseq = int(gseq or 0)
-    head = "!" if priority else ""
     for _ in range(2):
         fp = os.path.join(queue_dir(),
-                          "%s%020d-%08d-%s.ticket"
-                          % (head, gseq, os.getpid(), uuid.uuid4().hex[:8]))
+                          "%020d-%08d-%s.ticket"
+                          % (gseq, os.getpid(), uuid.uuid4().hex[:8]))
         try:
             os.makedirs(queue_dir(), exist_ok=True)
             with open(fp, "x", encoding="utf-8"):
@@ -564,6 +592,9 @@ def hold(label="", timeout=DEFAULT_WAIT, priority=False, ticket=""):
                 ticket_tried = True
                 if not ticket:
                     ticket = make_ticket(priority)
+                # 票一旦开始被 hold 轮询，才算「有人在认领」——进程心跳只保活
+                # 这些（见 `_beat_tickets`）；入队后没人接的票会自然过期。
+                _mark_waiting(ticket)
             if ticket:
                 _touch(ticket)              # 排队中也要刷，别被当僵尸
                 now = time.time()
@@ -610,10 +641,13 @@ def hold(label="", timeout=DEFAULT_WAIT, priority=False, ticket=""):
                 log.info("取得 ComfyUI 独占（%s，排队等了 %.1f 秒）",
                          label or "未命名任务", waited)
             gate = Gate(token, label, ticket=ticket)
+            # 票交给 Gate：此后由 Gate 的心跳刷，进程心跳不必再管它。
+            _unmark_waiting(ticket)
             ticket = ""                     # 票交给 Gate 了，finally 别再删
             gate._beat.start()
             return gate
     finally:
+        _unmark_waiting(ticket)
         _drop_ticket(ticket)
 
 
@@ -795,20 +829,26 @@ def _live_pending_files():
 
 
 def _beat_tickets():
-    """刷本进程占着的排队票心跳（2026-12-05 方案 A）。
+    """刷**正在闸门前等**的票心跳（2026-12-05 方案 A，2026-12-13 收窄）。
 
-    票改成入队即登记后，任务还在本地队列排队、worker 还没接手的这段空档，
-    没人刷票的 mtime，超过 TICKET_STALE 会被当成僵尸票清掉。这里跟 pending
-    计数同一个后台线程，每轮把本进程 pid 段的票摸一遍。持锁 / 排队等待中的票
-    本来就有各自的心跳在刷，这里重复摸一遍无害。
+    只刷 `_waiting` 里那几张（`hold()` 已接手、正在轮询的）。原先按 pid 段
+    无差别刷本进程所有票，等于给「票在队首、却没人去 mkdir」的情况强行续命，
+    90 秒僵尸扫描永远清不掉——2026-12-13 就这样把整条队焊死 14 分钟。
+
+    没人认领的票现在会正常过期：`hold()` 的 `_my_turn` 对「票已经不在了」
+    一律算轮到我，所以票没了只是丢一个排队位置，不会卡住出图。
     """
     mine = "%08d" % os.getpid()
+    with _wait_lock:
+        live = set(_waiting)
+    if not live:
+        return
     try:
         names = os.listdir(queue_dir())
     except OSError:
         return
     for name in names:
-        if not name.endswith(".ticket"):
+        if not name.endswith(".ticket") or name not in live:
             continue
         body = name[1:] if name.startswith("!") else name
         parts = body.split("-")

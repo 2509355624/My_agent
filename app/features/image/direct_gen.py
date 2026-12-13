@@ -574,6 +574,21 @@ _FIXED_CHAN_MAP = {"sd": "image_gen_v1",
                    # 不登记的话 `_TIER_RE` 的裸 `anima` 会把它吃成 hd_3_clear。
                    "anima2n": "anima-2n",
                    "anima-2n": "anima-2n",
+                   # 2026-12-11 站主拍板从底模对比里留下的两条成品线：
+                   # ae = aestheticV11 暗调底模（暗部重、光暗层次分明，治「画面太亮」）；
+                   # mh = miaomiao Realskin anima13（线条干净、背景完整、暖调不过曝）。
+                   # ⚠️ id 原名 + 去分隔写法都登记：不登记的话裸 `anima` 会被 `_TIER_RE`
+                   #    当三档吃掉、落 `hd_3_clear`（同上面 2s/2n 那批的教训）。
+                   "anima-ae": "anima-ae", "animaae": "anima-ae",
+                   "anima-mh": "anima-mh", "animamh": "anima-mh",
+                   # 2026-11-30 光润：anima-line 骨架一字不动，一段 detailer 换成 qaq 1.4，
+                   # 皮肤更光润。点名词「anima光润」/「光润」。
+                   "anima-guangrun": "anima-guangrun", "animaguangrun": "anima-guangrun",
+                   "anima光润": "anima-guangrun", "光润": "anima-guangrun",
+                   # Q 版渠道：粗黑描边 + 平涂 + 大头小身（chibi），贴纸 / 表情包 /
+                   # 反应镜头。整条只有一条 LoRA。点名词「q版 / Q版 / anima q版」。
+                   "anima-q": "anima-q", "animaq": "anima-q",
+                   "q版": "anima-q", "animaq版": "anima-q",
                    # 手滑多打一个 b：「animab2n」/「anima b 2n」去空格小写后都是
                    # 这一个键。正则认得出（见下面 `_FIXED_CHAN_RE`），但 `_fixed_chan`
                    # 兜底是**原样当渠道名返回**，map 缺条目就会拿一串乱码去出图。
@@ -716,6 +731,16 @@ _FIXED_CHAN_RE = re.compile(
     # 起因（2026-12-10 14:44 真事）：群里打「animab2n」，旧正则认不出 →
     # 模型自己的 `anima-2s` 生效，白跑一张。
     r"|anima[\s\-_]*b?[\s\-_]*2n"
+    # 2026-12-11 两条成品线（ae = aestheticV11 暗调 / mh = Realskin anima13），
+    # 与 2s/2n 同款：id 原名 + 去分隔写法都进正则，别让裸 `anima` 把它吃成三档。
+    r"|anima[\s\-_]*ae|anima-ae"
+    r"|anima[\s\-_]*mh|anima-mh"
+    # 光润（anima-line 换 detailer → qaq 1.4）；Q 版（chibi 大头小身）。
+    # 中文专名全句可认：「光润」「q版」不在画风表里，不会误伤日常描述。
+    r"|anima[\s\-_]*guangrun|anima-guangrun|anima\s*光润|光润"
+    # `anima q版` 长写法排在裸 `anima q` 前面：同起点左优先，先吃「q版」整串，
+    # 别把「版」字留在正文里。
+    r"|anima\s*q版|anima[\s\-_]*q|anima-q|q版"
     # 2026-11-28 新增三条「二」渠道（`anima-clear-2` / `anima-soft-2` /
     # `anima-gloss-2`）：各自原渠道里用到 Realskin 1.3B 的那一段换成
     # Realskin 2.9B，参数一字不动。点名词是**中文「二」、不带杠**（用户原话
@@ -1527,7 +1552,7 @@ MORE_CHAN_TEXT = (
     "\n"
     "【其他】moss ｜ moss光影 ｜ silver-hd（3x 超清，慢）\n"
     "　　　　qwen角色设定表 ｜ qwen修复 ｜ 半厚涂 ｜ sf ｜ anima多图\n"
-    "　　　　anima线条 ｜ anima 2s ｜ anima写实 ｜ anima鬼针草 ｜ anima肉感 ｜ jank\n"
+    "　　　　anima线条 ｜ anima 2s ｜ anima 2n ｜ anima写实 ｜ anima鬼针草 ｜ anima肉感 ｜ anima光润 ｜ anima ae ｜ anima mh ｜ Q版 ｜ jank\n"
     "　　　　sd ｜ nffa ｜ cunny ｜ nai\n"
     "\n"
     "【随心配】随心配 白毛少女　（底模随机选 2 + 画风 LoRA 随机选 5，抽卡出图，\n"
@@ -2503,6 +2528,11 @@ _MASTER_TEMPLATE = (
     "| anima写实 | `anima-real` | 点名，真人质感 |\n"
     "| anima鬼针草 | `anima-guizhencao` | 点名，鬼针草画风 |\n"
     "| anima肉感 | `anima-flesh` | 点名，皮肤质感和体量感最重 |\n"
+    "| anima 2n | `anima-2n` | 点名，anima-line 只换一段底模成 2.9B realskin |\n"
+    "| anima ae | `anima-ae` | 点名，aestheticV11 暗调底模，暗部重、光暗层次分明，治画面太亮 |\n"
+    "| anima mh | `anima-mh` | 点名，Realskin anima13 成品线，线条干净、背景完整、暖调不过曝 |\n"
+    "| anima光润 | `anima-guangrun` | 点名，anima-line 骨架，detailer 换 qaq 1.4，皮肤更光润 |\n"
+    "| Q版 | `anima-q` | 点名，chibi 大头小身，粗黑描边平涂，贴纸/表情包/反应镜头 |\n"
     # 2026-12-10 封存米山舞 / 柔光 / 写实 / 鬼针草四条（挪进 `skills/_off/`），
     # 表里只列还在卖的 8 条；旧点名词仍在 `_FIXED_CHAN_MAP` 里兜底，落默认档。
     "| krea2 | 亚洲真人=krea2-asianmix、动漫真人=krea2-anime2real、真人cos=krea2-coscandid、奶油=krea2-creamy、通用=krea2-general、极光=krea2-jiguang、闪亮=krea2-shanliang、现实=krea2-xianshi | 点名 krea2+风格词才填 |\n"
@@ -2662,9 +2692,11 @@ _REVISE_TEMPLATE = (
     "带连字符的整串是一个渠道名（`anima-line` 就是 anima-line，不是「anima 三档"
     "加个 line 后缀」，**绝不能换算成 hd_3_clear**）；`-` 后面的字漏掉就换错渠道了。"
     "这条优先于下面每一条。\n"
-    "  anima-line / anima-2s / anima-real / anima-guizhencao / anima-flesh = "
-    "说「anima线条 / anima 2s / anima写实 / anima鬼针草 / anima肉感」"
-    "（五条独立配方，不在画风体系里；原话写了 anima-line 这类整串就填它，"
+    "  anima-line / anima-2s / anima-2n / anima-real / anima-guizhencao / anima-flesh / "
+    "anima-ae / anima-mh / anima-guangrun / anima-q = "
+    "说「anima线条 / anima 2s / anima 2n / anima写实 / anima鬼针草 / anima肉感 / "
+    "anima ae / anima mh / anima光润 / Q版」"
+    "（独立配方，不在画风体系里；原话写了 anima-line 这类整串就填它，"
     "**别往三档上靠**）；\n"
     "  anima（= 三档）= hd_3_<画风>（**只对应裸 `anima` 或「三档 / 二档 / 默认档」"
     "这类档位词**，带连字符的 anima-xxx 不归这条；"

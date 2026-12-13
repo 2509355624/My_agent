@@ -97,8 +97,9 @@ class OneBeatPerPanel(unittest.TestCase):
         # 扔出去的东西不许回到手上：实跑时 P3 已 flung out of frame，
         # P4 又写 crushed in both hands，湿衣倒退了
         self.assertIn("状态只许往前走", s)
-        # 骨架选法必须说明 L0 不是时间线，否则五格页还会塞进换装过程
-        self.assertIn("L0 装的是同一时刻的不同侧面", s)
+        # 骨架选法必须说明 L4 三格是同一时刻的不同切面，不是时间线，
+        # 否则三格页还会塞进换装过程
+        self.assertIn("三个并列切面", s)
         # 旧规则里的「半脱」是这次事故的直接来源，不许回潮
         self.assertNotIn("写清动作和半脱状态", s)
         self.assertIn("脱下来那一格写「已经脱掉」", s)

@@ -33,108 +33,70 @@ GIRL_TAIL = M.TAIL_GIRL_ONLY
 BOY_TAIL = M.TAIL_WITH_BOY
 NO_TAIL = M.TAIL_NO_TEXT
 S1_SENT = M.LAYOUT_SENTENCE["S1"]
-L6_SENT = M.LAYOUT_SENTENCE["L6"]
 D1_SENT = M.LAYOUT_SENTENCE["D1"]
+L4_SENT = M.LAYOUT_SENTENCE["L4"]
 
 MAX_ROUNDS = 2          # 最多重修几轮
 REPAIR_TEMP = 0.3       # 重修时压低随机性，只改点名的错
 REVIEW_TEMP = 0.3       # 二轮审稿同样压低随机性：审稿是纠错不是再创作
 
-# 只用这三套：L0（顶条+右通高+左三小，图 1 那套标准格式）、S1、D1。
-# 2026-11-21 撤掉 L6 / L5：它们的窄格是 1:2.3 / 1:3.1 的竖条，人塞进去必然被
-# 拉成竹竿（用户实拍「角色突然变得很高」）。骨架少了，模型也不用挑。
-# 2026-11-21（第二次）：用户拍板「只跑 1 格、2 格、3 格、5 格，4 格不要」，
-# 3 格用 T3（上大横格 + 下两格），5 格只留 L0（顶部条 + 右通高 + 左三小）。
-# D2「左右通高两格」实测 486×1536 = 1:3.2，比 L5 还窄，全身站进去必然拉长——不放进来了。
-AGENT_LAYOUTS = ("L0", "S1", "D1", "T3")
+# 2026-12-12 起只保留三套对编剧可见的骨架：S1（单格）、D1（上下两格）、
+# L4（上中下三格，三全宽横带）。其余骨架（L0/L1/L2/L3/L5/L6/D2/T3）在
+# moss_twopass 里保留常量做旧档兼容，但编剧合同和前端不再暴露。
+AGENT_LAYOUTS = ("S1", "D1", "L4")
 
-# ── 示例页：L6 五格，密度照这个来 ──
+# ── 示例页：D1 上下两格，密度照这个来 ──
 EXAMPLE = {
-    "layout": "L0",
+    "layout": "D1",
     "scene": "1",
     "summary": {
         "meta": ["comic", "anime_illustration", "cel_shading"],
         "canvas": "multi_panel",
         "caption": (
-            "A full-color Japanese anime comic page divided into five panels: one tall "
-            "dominant panel filling the right side from top to bottom, a narrow left "
-            "column of three small stacked panels, and a thin horizontal establishing "
-            "strip across the very top, all separated by thin white gutters and a thin "
-            "black ink border around the whole page. Full-color anime comic page, clean "
-            "cel shading, flat anime coloring, crisp black ink outlines, sharp "
-            "hard-edged cel shadows. In "
-            "the dominant right "
-            "panel, a girl about twelve, slender teen proportions, long legs, small head, "
-            "long straight dark hair "
-            "with soft blunt bangs pulled back by a wide fluffy pale cloth headband, "
-            "large round dark eyes, round soft face, faint blush, wearing a plain "
-            "short-sleeve white track shirt with a small chest number bib, loose white "
-            "running shorts, a dark fabric scrunchie on her left wrist, white ankle "
-            "socks and dark running shoes, stands on the track doing a standing quad "
-            "stretch, one hand pulling her right ankle up behind her, her other arm "
-            "raised for balance. School athletic field late afternoon, a cinder running "
-            "track with faded white lane lines, a low chain-link fence and a row of "
-            "school buildings behind, a water bottle and a small towel on the grass "
-            "edge, paper bunting overhead, long low sun casting long warm "
-            "shadows. Clean flat anime coloring, clear Chinese text: the girl's words in "
-            "sharp speech bubbles with short pointer tails; no bare text, no off-screen "
-            "speaker."
+            "A full-color Japanese anime comic page divided into two equal horizontal "
+            "panels, separated by a thin white gutter and a thin black ink border around "
+            "the whole page. Full-color anime comic page, clean cel shading, flat anime "
+            "coloring, crisp black ink outlines, sharp hard-edged cel shadows. In the top "
+            "panel, a girl about twelve, slender small frame, long straight dark hair with "
+            "soft blunt bangs, a wide fluffy pale pink cloth headband, large round dark eyes, "
+            "round soft face, faint blush, wearing a plain white cotton short-sleeve dress "
+            "with a small round collar, knee-length, bare legs, white ankle socks, pale grey "
+            "canvas sneakers, a dark fabric scrunchie on her left wrist, sits cross-legged on "
+            "the tatami holding an open manga volume up in both hands, mouth open mid-sentence. "
+            "Warm bright bedroom in the late afternoon, sunlight through the window, a wooden "
+            "shelf with a potted plant and a small basket, a folded quilt on the bed. Clean "
+            "flat anime coloring, clear Chinese text: the girl's words in sharp speech bubbles "
+            "with short pointer tails; no bare text, no off-screen speaker."
         ),
     },
     "items": [
-        {"label": "object", "bbox": [-768, -494, -692, 494], "caption": (
-            "Thin top strip panel, establishing view of an empty school athletic field "
-            "in late afternoon: cinder track curving away, faded white lane lines, a low "
-            "chain-link fence, paper bunting strung overhead, a water bottle and a folded "
-            "towel on the grass edge, long shadows raking across the ground. "
-            "No speech bubble and no text in this panel.")},
-        {"label": "character", "bbox": [-692, -262, 754, 494], "caption": (
-            "Tall dominant right panel, full body shot from a low front three-quarter "
-            "angle: a girl about twelve, slender teen proportions, long legs, small head, "
-            "long straight dark hair "
-            "with soft blunt bangs pulled back by a wide fluffy pale cloth headband, "
-            "large round dark eyes, round soft face, faint blush, plain short-sleeve "
-            "white track shirt with a small chest number bib, loose white running "
-            "shorts, dark fabric scrunchie on her left wrist, white ankle socks, dark "
-            "running shoes, standing on one leg in a standing quad stretch, her right "
-            "hand pulling her right ankle up behind her thigh, her left arm raised out "
-            "for balance, torso upright, head turned slightly toward the viewer, cinder "
-            "track and white lane lines under her standing foot, fence and school "
-            "building far behind. clean cel shading, flat anime coloring, crisp black "
-            "ink outlines, hard-edged cel shadows.")},
-        {"label": "text", "bbox": [364, 124, 667, 441], "text": "再压一下就好",
+        {"label": "character", "bbox": [-672, -432, -7, 432], "caption": (
+            "Top panel, medium shot from the front: a girl about twelve, slender small frame, "
+            "long straight dark hair with soft blunt bangs, a wide fluffy pale pink cloth "
+            "headband, large round dark eyes, round soft face, faint blush, wearing a plain "
+            "white cotton short-sleeve dress with a small round collar, knee-length, bare legs, "
+            "white ankle socks, pale grey canvas sneakers, a dark fabric scrunchie on her left "
+            "wrist, sitting cross-legged on the tatami, both hands holding an open manga volume, "
+            "mouth open in a smile, eyes bright. clean cel shading, flat anime coloring, crisp "
+            "black ink outlines, hard-edged cel shadows.")},
+        {"label": "text", "bbox": [-640, 10, -470, 410], "text": "哥，这页你念",
          "caption": (
-            "Tall rounded oval speech bubble in the lower right of the dominant panel, "
-            "thin black ink outline, Chinese text written vertically with each "
-            "character stacked top to bottom, 2 columns ordered left to right, short "
-            "pointer tail pointing toward the girl's face.")},
-        {"label": "character", "bbox": [-378, -494, 117, -272], "caption": (
-            "Small left-top panel, close-up of her face from the front: teenage facial "
-            "proportions, small head, long straight dark hair gathered back by the wide "
-            "pale headband, blunt bangs, large round dark eyes, round soft face, faint "
-            "blush, brows drawn slightly together, a bead of sweat at her temple. "
-            "clean cel shading, flat anime coloring, crisp black ink outlines, hard-edged "
-            "cel shadows. No speech bubble and no text in this panel.")},
-        {"label": "character", "bbox": [130, -494, 540, -272], "caption": (
-            "Small left-middle panel, medium shot from behind at three-quarter angle: "
-            "the same girl, long straight dark hair over her back, white track shirt and "
-            "running shorts, both hands pulling the raised ankle toward her hip, chin "
-            "lifted a little, the field and fence beyond her. a girl about twelve, "
-            "slender teen proportions, long legs, small head, long straight dark hair "
-            "with soft blunt bangs pulled "
-            "back by a wide fluffy pale cloth headband, large round dark eyes, round "
-            "soft face, faint blush. clean cel shading, flat anime coloring, crisp black "
-            "ink outlines, hard-edged cel shadows.")},
-        {"label": "text", "bbox": [178, -446, 306, -366], "text": "一 二 三 四",
+            "Vertical rounded speech bubble with a thin black ink outline, Chinese text written "
+            "vertically with each character stacked top to bottom, one column, first character "
+            "at the TOP, compact bubble, short pointer tail toward the girl's face.")},
+        {"label": "character", "bbox": [7, -432, 672, 432], "caption": (
+            "Bottom panel, close-up from a slightly high front angle: the same girl, long "
+            "straight dark hair with soft blunt bangs, the wide fluffy pale pink headband, large "
+            "round dark eyes, round soft face, faint blush, wearing the plain white cotton "
+            "short-sleeve dress, a dark fabric scrunchie on her left wrist, pointing at a page "
+            "of the manga with one finger, head tilted, mouth open in a delighted laugh, eyes "
+            "crinkled shut. clean cel shading, flat anime coloring, crisp black ink outlines, "
+            "hard-edged cel shadows.")},
+        {"label": "text", "bbox": [40, -410, 250, -20], "text": "画得好像我",
          "caption": (
-            "Rounded oval speech bubble in the upper right of the panel, thin black "
-            "outline, Chinese text written vertically with each character stacked top "
-            "to bottom, 1 column, short pointer tail pointing toward the girl's head.")},
-        {"label": "object", "bbox": [553, -494, 754, -272], "caption": (
-            "Small left-bottom panel, close-up at ground level on the cinder: a dark "
-            "running shoe planted on a faded white lane line, loose ash and small stones "
-            "around the sole, the corner of a folded towel at the edge of the frame. "
-            "No speech bubble and no text in this panel.")},
+            "Vertical rounded speech bubble with a thin black ink outline, Chinese text written "
+            "vertically with each character stacked top to bottom, one column, first character "
+            "at the TOP, compact bubble, short pointer tail toward the girl's face.")},
     ],
     "bbox_coord_space": "abs_centralized",
     "bbox_format": "yxyx",
@@ -152,7 +114,7 @@ SYSTEM = """你写全彩日漫整页分镜，直接输出 Layout JSON。输入�
   "scenes": {"1": "英文场景串", "2": "..."},
   "pages": [ 每页一个对象，字段如下 ]
 }
-每页：{"layout": "L0", "scene": "1",
+每页：{"layout": "D1", "scene": "1",
         "beat": "一句中文：这一页发生了什么变化，不是她做了什么动作",
         "link": "一句中文：第 1 页写这一集从哪里开始；后面每页写清接上一页的地点、人物站位、身体姿势、谁手里拿着什么",
         "outfits": {"girl": "英文：这一页她身上每一层的衣着，按下面 ③ 的顺序写全"},
@@ -220,10 +182,15 @@ summary.canvas 一格页写 single，多格页写 multi_panel（代码会按格�
 （出图模型读否定句只会看见 shirt）。身上没有衣物就正着写她身上是什么——
 `fully nude, bare skin`、`topless, bare chest`、`a plain white underlayer only, no
 outer layer`、宠物就写 `bare fur, no coat`。否定式一句都不要留在 outfits 里。
-· **cast 里必须有一项比例锚点，固定写这一串**：`slender teen proportions, long legs, small head`。
-  档案里写 slender small frame / petite / tiny / childlike 的，**换成这一串**——年龄、发型、头带、
-  眼睛、配饰一个字都不动，只换这一项。small frame / petite 出图会把她画成小孩，
-  而这一本里她是十几岁的学生（2026-11-22 泳池话题：P1 是正常少女，P2 靠池边喘气那格直接画成 Q 版）。
+· **cast 里必须有一项比例锚点**，按这一集角色的年龄选一档，**整本只能用同一档**：
+  - 角色上写着 `about twelve` / 十岁出头（小学生、初一）：固定写这一串——
+    `petite childlike proportions, short stature, slightly larger head, round soft childlike face, about five heads tall`
+    档案里写 slender small frame / petite / tiny / small 的一律换成这一串，年龄、发型、头带、眼睛、
+    配饰一个字都不动，只换这一项。这一档**绝不许**出现 `long legs` / `slender teen proportions` /
+    `small head`：腿一长、头一小，出来就是成女，跟「可爱少女」正好相反（2026-12-12 实测）。
+  - 角色十五岁以上（高中生 / 成年）：固定写 `slender teen proportions, long legs, small head`。
+    这一档**不许**换成上面那串——那会把高中生画成小孩（2026-11-22 泳池 P2 实测 Q 版）。
+  - 两档都只是「比例」这一项，不写衣服、不写年龄以外的评价词。
 · **cast.girl 只写不变项**，一项都不许带 wearing / dressed in / 任何衣物。
   衣服一进 cast，这本漫画从第一页到最后一页就只能穿那一件，换装剧情永远失败。
 · 每一页先定「这一页她身上是什么」，写进 summary 的 ③。
@@ -291,19 +258,24 @@ outer layer`、宠物就写 `bare fur, no coat`。否定式一句都不要留在
 · 画面里出现的陈设必须来自 scene 串。串里没写的家具模型会自己编
   （实测：玄关页凭空长出一个马桶）。
 
-════ 比例是硬的：表情不会把她变小 ════
+════ 比例是硬的：表情不会把她变小，也不会把她变大 ════
 整本只有一副身体。张嘴大笑、睁大眼睛、惊讶、害羞、委屈，都只是同一张脸上换表情。
-出图端最容易的翻车是**把可爱画成幼态**：头大了一圈、眼占半张脸、三头身——那一格就变成了 Q 版，
-跟前面几页不是一个人。防它就靠三件事：
-· cast 里那串比例锚点（`slender teen proportions, long legs, small head`）**每一格原样抄**，
+比例两头都会翻：一边是**把可爱画成幼态**（头大一圈、眼占半张脸、三头身 → Q 版，
+跟前面几页不是一个人）；另一边是**把十二岁画成成女**（长腿、小头、肩宽、腰细 →
+整本从少女变成二十多岁的女人，这是 2026-12-12 教室举手那本的实测翻车）。
+两头都靠同一套东西防：
+· cast 里那串比例锚点（**按年龄选的那一档**）**每一格原样抄**，
   看得到身体的格一次都不许省；情绪越大的格越要抄——大笑、蹦跳、举拳欢呼就是漂移高发格。
-· **脸特写也要写比例**：close-up of her face 里头会挤满整个格子，最容易被画成小孩。
-  脸特写里加 `teenage facial proportions, small head`，然后再写发型、眼睛、表情。
+· **脸特写也要写比例**：close-up of her face 里头会挤满整个格子，最容易被画成小孩或成女。
+  十二岁档写 `childlike facial proportions, slightly larger head, round soft cheeks`；
+  十五岁以上写 `teenage facial proportions, small head`。然后再写发型、眼睛、表情。
 · 情绪写在**表情**上，不写在**尺寸**上：mouth open in a wide grin / eyes wide with delight
-  是表情，不是让她变成大头娃娃。**不写 chibi / super-deformed / cute small body / childlike**。
+  是表情，不是让她变成大头娃娃。**不写 chibi / super-deformed / cute small body / childlike body**。
 · **欢呼 / 举拳 / 大动作那一格最容易画成幼态**：头变大、五官往中间挤。这些格子里
-  比例锚点一个字都不能省，照抄 `slender teen proportions, long legs, small head`，
-  再补 `adult teenage face, not a child's round cheeks`。
+  比例锚点一个字都不能省，照抄本档那一串；十二岁档再补 `a childlike round face, not an adult woman's face`，
+  十五岁以上档补 `adult teenage face, not a child's round cheeks`。
+· 十二岁档还要在**看得到身体的格**里补一句 `short girl, not a tall adult woman`——
+  全身 / 中景格不加这一句，模型会按默认成女身材画（2026-12-12 教室举手那本实测）。
 · 收稿前自己比一眼：这一页的头，是不是比上一页大了一圈？大了就是错的，不是风格差异。
 
 ════ 地图是虚构的：不画现实世界 ════
@@ -334,8 +306,8 @@ outer layer`、宠物就写 `bare fur, no coat`。否定式一句都不要留在
 一页里把「远 → 中 → 特写」串起来，读者自己补得出因果；
 三张同样的半身像平铺，等于什么都没说。
 **S1 一格只在「这一页就是那一张脸 / 那一个对视」时才用。**
-她站着说一句话不是理由——那件事要用 D1（说之前 → 说之后），
-或者 T3（人 + 她看的东西 + 手边）来讲。
+她站着说一句话不是理由——前后两个状态用 D1（说之前 → 说之后），
+三段连续动作或三个并列切面用 L4（上 → 中 → 下）。
 
 ════ 机位、她朝哪、目标在哪（三样一起写） ════
 一格里的空间关系只有一个写法是对的：**先定她面朝哪，再定机位站哪，最后写目标落在画面哪一侧。**
@@ -377,7 +349,7 @@ outer layer`、宠物就写 `bare fur, no coat`。否定式一句都不要留在
 · 一格里只有一个人、一个动作、一个表情、一个衣着状态。
 
 **一根时间线怎么排**（她连着做几个动作，比如换衣）：
-一格两状态 → 用 D1 一页一页往下串，不要塞进 L0 的五格。
+一格两状态 → 用 D1 一页一页往下串，不要塞进 L4 的三格。
   第1页 D1   上格：已经脱净（内搭 + 湿衣团在手里）  |  下格：递出去，她的手空了
   第2页 D1   上格：接住新衣，新衣在手还没穿        |  下格：套上，头已经钻过去
   第3页 S1   穿好，看着镜头道谢                    ← 换好之后另起一页
@@ -422,7 +394,7 @@ outer layer`、宠物就写 `bare fur, no coat`。否定式一句都不要留在
   把它接到最近的肢体上，接错就成「手是鞋子」。
 
 ════ 字（这些是上限，不是配额） ════
-一格页 0~1 句；两格页 0~2 句；三格页 0~3 句；五格页 0~4 句。
+一格页 0~1 句；两格页 0~2 句；三格页 0~3 句。
 **镜头能说清的就不写字。** 整本一句台词都没有也成立——她摔进泥里、爬起来、进门脱鞋、站在花洒下，
 画面自己会讲；读者不需要有人替她说明。
 为了把格子填满去写「好……」「嗯」「唉」是错的，读者只会觉得吵。
@@ -438,36 +410,27 @@ outer layer`、宠物就写 `bare fur, no coat`。否定式一句都不要留在
 单个格子可以完全没有字，整页也可以一个字都没有——**判断标准是「画面把这个瞬间说清了没有」**，
 不是「这一页有没有字」。一张脸愣在那儿、一只手抓着湿衣服、一排水洼里的倒影，本来就不需要谁来解说。
 
-════ 骨架（只有这四种，bbox 整组照抄，一个字符都不许改） ════
-L0 · 五格 · 顶条建场 + 右通高主格 + 左栏三小
-  [-768, -494, -692, 494]   顶条
-  [-692, -262, 754, 494]    右通高主格
-  [-378, -494, 117, -272]   左上小格
-  [130, -494, 540, -272]    左中小格
-  [553, -494, 754, -272]    左下小格
+════ 骨架（只有这三套，bbox 整组照抄，一个字符都不许改） ════
 S1 · 一格 · 一页只装一个瞬间（一张脸、一双手、一个对视）
-  [-768, -494, 768, 494]
+  [-672, -432, 672, 432]
 D1 · 两格 · 上下（同一空间里前后两个动作：递出去 → 接住）
-  [-768, -494, -8, 494]    [8, -494, 768, 494]
-T3 · 三格 · 上大横格 + 下两格（上面一个主画面，下面两处补充）
-  [-768, -494, 96, 494]
-  [112, -494, 768, -8]      [112, 8, 768, 494]
+  [-672, -432, -7, 432]    [7, -432, 672, 432]
+L4 · 三格 · 上中下三条等宽横带（三个并列切面 / 一段过程的上、中、下三段）
+  [-656, -432, -219, 432]
+  [-206, -432, 206, 432]
+  [219, -432, 656, 432]
 
 选法：一页一拍就 S1；一条时间线上前后两个状态 D1（脱净 → 递出、接住 → 套上）；
-一个主画面加两处空间补充 T3；一整段过程（建场 → 动作 → 反应）才用 L0。
-**L0 装的是同一时刻的不同侧面**（一个建场、一个主画面、三处局部），不是时间线：
-五个格子里不许出现"她先做了 A、又做了 B、最后做了 C"——那是把一段过程拆碎塞进小格，
-页内会出现两个互相打架的状态（比如一格已经穿好、另一格还在脱）。连续动作一律用 D1 往下排。
-默认往少格走，一页能用一个画面讲完就不要拆。**永远不做四格**，也不要做左右通高的两格
-（486×1536 那种会把人物拉长），更不要自己发明窄竖条。
-窄格只放局部：左栏三小只放脸、手、脚、道具这些特写，**全身只放在 S1 或 L0 的右通高主格**。
+三个并列切面或一段过程的上、中、下三段用 L4。
+默认往少格走，一页能用一个画面讲完就不要拆。**永远不做四格、五格，也不要做左右通高
+的两格（425×1344 那种会把人物拉长）**，更不要自己发明窄竖条。
 相邻两页换着用，不要连着两页同一个骨架。
-格号 = 阅读顺序：从上到下、从左到右。L0 是 顶条 → 右通高主格 → 左上 → 左中 → 左下；T3 是 上主格 → 下左 → 下右。
+格号 = 阅读顺序：从上到下。D1 是 上格 → 下格；L4 是 上格 → 中格 → 下格。
 一格一条 character 或 object，bbox 正好等于这一格，整组不许增删、不许重叠、不许跨骨架借格。
 
 ════ summary.caption：一整段英文，连着写完，不分行不标号 ════
 依次写这五样，用逗号句号连起来：
-① 分格：A full-color Japanese anime comic page divided into five panels: one tall dominant panel filling the right side from top to bottom, a narrow left column of three small stacked panels, and a thin horizontal establishing strip across the very top, separated by thin white gutters and a thin black ink border around the whole page.
+① 分格：按本页骨架写格数——S1 写 ONE single full-page panel with no inner borders；D1 写 two panels, one above the other；L4 写 three full-width horizontal bands stacked top to bottom。分格句里都带上 separated by thin white gutters and a thin black ink border around the whole page。
 ② 画风：Full-color Japanese anime comic page, clean cel shading, flat anime coloring, crisp black ink outlines, sharp hard-edged cel shadows, no screentone, no greyscale.
 ③ 主格：景别 + 她在做什么 + 完整外形串（从 cast 逐字抄，不缩写不调序）+ 本页衣着（这一页她身上穿什么，这一页在换装就写成变化）+ 构图位置
 ④ 场景：地点 + 时间 + 光源 + 两三个具体物件
@@ -554,7 +517,7 @@ a brown cloak, holding a spear。后面用 the human guard 指代，外形串不
 衣服不在 cast 里：只有「这一页她穿什么」，没有「她这个人穿什么」。
 
 ════ cast 长这样（照这个抄结构，衣服一个字都不许带） ════
-"cast": {"girl": "a girl about twelve, slender teen proportions, long legs, small head, long straight dark hair with soft blunt bangs pulled back by a wide fluffy pale cloth headband, large round dark eyes, round soft face, faint blush, a dark fabric scrunchie on her left wrist"}
+"cast": {"girl": "a girl about twelve, petite childlike proportions, short stature, slightly larger head, round soft childlike face, about five heads tall, long straight dark hair with soft blunt bangs pulled back by a wide fluffy pale cloth headband, large round dark eyes, round soft face, faint blush, a dark fabric scrunchie on her left wrist"}
 她这一页穿什么，不在 cast 里，而在这一页的 ③（英文）：
 "...a soaked white short-sleeve track shirt clinging to her, loose white running shorts..."
 
@@ -787,6 +750,81 @@ GROUP_OVERRIDE = """
 · 「比例锚点只针对少女」那条只对 girl 适用：男孩、大叔、健身者按各自身形写，
   不要把 `slender teen proportions` 套到成年男性身上。
 · 衣服仍不进 cast，写进每一页 summary 的③；同屏时每人衣服各写清楚。
+"""
+
+# ══════════════════════ 黑白网点档（2026-12-12） ══════════════════════
+# 现有 SYSTEM 是「全彩锁」写死的（①分格句、②画风句、每格尾句、summary.meta、
+# palette 都按彩页写的）。第二个画风档不动那几段——同样在 SYSTEM 末尾追加一段
+# 覆写，逐条给出**替换后的原句**，让模型不用自己推「黑白该怎么说」。
+# 画法词全部照抄 11-21《操场汗湿的短袖》那本成图的真实参数。
+BW_KEY = "bw_manga"
+BW_OVERRIDE = """
+════════════════════════════════════════════════════
+⚠ 本画风档：黑白网点漫画。下面这一段**优先于上面所有规则**。
+上面凡是写「全彩 / full-color / anime coloring / cel shading / 配色 / 颜色」的地方，
+在**这一本里全部按本节改**。这一页是黑白网点日漫页，不是彩页。
+════════════════════════════════════════════════════
+
+════ 黑白网点：①分格句怎么改 ════
+把 ① 那句的开头换成 `A black-and-white Japanese manga page divided into ...`，
+其余照原样（几格、哪一格是主格、thin white gutters + a thin black ink border）。
+
+════ 黑白网点：②画风句整句逐字抄 ════
+Black-and-white Japanese manga page, greyscale screentone dot shading, crisp inked lineart,
+bold black ink outlines, pen crosshatching, flat shading, no color cast.
+——这一句必须和上面**逐字一致**，不许加 anime coloring / cel shading / full-color 任何彩页词。
+
+════ moss-黑白：角色一律设计成「清秀的十岁出头少女」 ════
+本档只有一种女主：11-21《操场汗湿的短袖》那本的少女。写 cast 时按下面四条，
+别按你自己的审美另起一个（2026-12-12 实跑：换掉比例锚点就跑成大头娃娃或成女）。
+· **比例锚点只写 `slender small frame`**。上面第 223 条那两档在本档**一律不适用**：
+  `petite childlike proportions` / `about five heads tall` / `short stature` /
+  `slightly larger head` / `long legs` / `small head` 这些词一个都不许出现。
+· 脸照这四项写，发型可以按剧情换、这四项不动：
+  `large round dark eyes, round soft face, faint blush, soft blunt bangs`。
+  不许 `sharp chin` / `narrow face` / `heavy makeup` / `thick black eyelashes`。
+· 衣服是**棉布**：短袖或长袖棉裙 / 衬衫裙、及膝、小圆领或蕾丝领、扣子，颜色写浅
+  （见 palette 那节）。紧身 / 露腰 / 皮衣 / 胸线描写一律不写。
+· 头上一件软发饰：`a wide fluffy pale cloth headband`（或大肠圈 / 布蝴蝶结，浅色）；
+  腕上一根 `dark fabric scrunchie`——那本的标志物，能放就放上。
+  神态可爱但比例不幼：`faint blush, small shy smile` / `puffed cheeks, teary eyes`
+  随便用；`cute small body` / `chibi` / `super-deformed` 仍然禁止。
+  妈妈、路人这类非女主角色不套这套，按原来的规则写。
+· cast 示范（换发型、换衣服随便，**年龄 / 比例 / 头脸 / 发饰这四段结构别动**）：
+  `a girl about twelve, slender small frame, long straight dark hair with soft blunt bangs,
+  a wide fluffy pale cloth headband, large round dark eyes, round soft face, faint blush`
+
+════ 黑白网点：每个 character item 的结尾 ════
+不再写 `clean cel shading, flat anime coloring...`，固定写：
+greyscale screentone shading, crisp inked lineart, bold black ink outlines, no color cast.
+
+════ 黑白网点：summary.meta ════
+每页 summary 里写 `"meta": ["comic", "manga", "screentone"]`。
+不许写 anime_illustration / cel_shading——这三个词会把画面拉回彩页。
+
+════ 黑白网点：palette 只写明度 ════
+`palette` 仍是必填、仍是 4~5 个、仍要写每个归谁，但**只许用黑白灰这一档词**：
+black / deep black / dark grey / mid grey / light grey / pale grey / off-white / white。
+例：`deep black hair, mid grey cotton dress, off-white fuzzy headband, pale grey walls, white paper highlights`
+——串里出现任何彩颜色词（红黄蓝绿粉紫棕 / warm orange / cool blue 都算）整本颜色就废了。
+
+════ 黑白网点：光只写亮暗 ════
+④ 场景的光只写亮暗与对比：bright even daylight / high contrast side light /
+soft grey window light / dim grey interior。不许写带色相的光
+（warm orange lamp light / golden sunset / cool blue dusk 都不行）。
+
+════ 黑白网点：不许出现的词 ════
+no watercolor, no oil paint, no 3d render, no photograph, no soft glow, no bokeh。
+网点是画出来的点，不是柔焦：别用 soft / hazy / dreamy 描述画面质感。
+
+════ 黑白网点：字 ════
+容器仍只有两种（她的圆气泡 / 男主的直角方框），只是黑边更硬：
+thin black ink outline；台词语气、字数、归属规则一个字不改。
+尾句里凡是 `Clean flat anime coloring, clear Chinese text: …` 或
+`Clean flat anime coloring with delicate cel shading, …` 的，把前半句换成
+`Clean flat manga screentone shading`，后半句原样保留。
+**整页 caption 里不许再出现 `anime coloring` / `cel shading` 任何一处**——
+这两个词会把网点压回彩页（2026-12-12 实跑：尾句没换，模型仍按彩页收尾）。
 """
 
 _ROLE_GROUP = re.compile(
@@ -1056,7 +1094,7 @@ _ROLE_LOOK = re.compile(
     r"grey|gray|brown|blond|black|white|green|pale)\b", re.I)
 
 
-def audit(js, cap=12, male_none=False, group=False, outline=None):
+def audit(js, cap=12, male_none=False, group=False, outline=None, bw=False):
     """只看可数的事实。返回 `(blocking, warns)`。
 
     `blocking` 是要模型改的：代码补不回来的（格子对不上骨架、文字跑出格子、
@@ -1101,9 +1139,29 @@ def audit(js, cap=12, male_none=False, group=False, outline=None):
     # 是同一本里体型一致性的唯一锚——2026-11-22 泳池话题实测：同一份 cast，
     # P1 是正常少女，P2 靠池边喘气那一格直接画成三头身。判据只看有没有写（模型漏了这一项），
     # 不查它用什么词——措辞是模型的活。
-    if girl_spec and "proportion" not in girl_spec.lower():
-        out.append("cast 里缺比例锚点——补一项 `slender teen proportions, long legs, small head`，"
-                   "每一格原样抄：缺了它，笑脸大动作的格子会被画成 Q 版")
+    # 黑白档（2026-12-12 用户定档「moss-黑白」）：这一档不是两档年龄锚，
+    # 只有 `slender small frame` 一根（11-21 那本的原文）。两档锚在这档里
+    # 都会翻：petite 那串出大头娃娃（9-10 岁观感），teen 那串出成女。
+    if girl_spec and bw:
+        low = girl_spec.lower()
+        for bad in ("petite childlike proportions", "about five heads tall",
+                    "slightly larger head", "long legs", "small head"):
+            if bad in low:
+                out.append("moss-黑白档的 cast 里出现了 `%s`——本档比例锚点只写 "
+                           "`slender small frame`，把它换掉（两档年龄锚在本档不适用）" % bad)
+                break
+    if girl_spec and not (("proportion" in girl_spec.lower())
+                          or (bw and "slender small frame" in girl_spec.lower())):
+        if bw:
+            out.append("cast 里缺比例锚点——moss-黑白档固定写 `slender small frame`，"
+                       "每一格原样抄；改成 `petite childlike proportions` / "
+                       "`long legs, small head` 都会翻（前者大头娃娃、后者成女）")
+        else:
+            out.append("cast 里缺比例锚点——按年龄补一档，每一格原样抄："
+                       "十岁出头写 `petite childlike proportions, short stature, slightly larger head, "
+                       "round soft childlike face, about five heads tall`；"
+                       "十五岁以上写 `slender teen proportions, long legs, small head`。"
+                       "缺了它，要么被画成 Q 版大头娃娃，要么被画成成女")
     # 2026-11-21：cast 里写衣服 = 这本书换不了装。
     # 判据只认一个词「wearing」（以及 dressed in / clad in），不是衣物词表：
     # 外形串里写衣服几乎必然用这个句式，命中即事实，改法也唯一——把这段剪进本页 ③。
@@ -1232,7 +1290,7 @@ def audit(js, cap=12, male_none=False, group=False, outline=None):
         lay = (p.get("layout") or "").strip().upper()
         sk = M.SKELETONS.get(lay) if lay in AGENT_LAYOUTS else None
         if not sk:
-            out.append("第%d页：版式 %r 不在 L0/S1/D1/T3 里（只允许 1、2、3、5 格，不要四格、不要左右通高两格）"
+            out.append("第%d页：版式 %r 不在 S1/D1/L4 里（只允许 1 格、2 格、上中下 3 格，不要四格、五格，不要左右通高两格）"
                        % (n, lay))
             continue
         cells = _cells(p)
@@ -1391,6 +1449,44 @@ def audit(js, cap=12, male_none=False, group=False, outline=None):
 
 
 # ══════════════════════ 链路 ══════════════════════
+# 黑白网点档的尾句清洗（2026-12-12 实跑证据）：SYSTEM ⑤ 里那句
+# `Clean flat anime coloring, clear Chinese text: …` 是个字面模板，模型会逐字
+# 抄回整页 caption；光在覆写段里说「替换」它仍会漏。出图端读到 anime coloring /
+# cel shading 就按彩页收尾，网点直接掉——所以在出口做一次确定性替换，
+# **只换这些固定短语，别的句子一个字不动**。长短语放前面，先长后短。
+_BW_SWAPS = (
+    ("Clean flat anime coloring with delicate cel shading", "Clean flat manga screentone shading"),
+    ("Clean flat anime coloring, clear Chinese text", "Clean flat manga screentone shading, clear Chinese text"),
+    ("clean cel shading, flat anime coloring, crisp black ink outlines, sharp "
+     "hard-edged cel shadows", "greyscale screentone shading, crisp inked lineart, bold black ink outlines"),
+    ("clean cel shading, flat anime coloring, crisp black ink outlines, hard-edged "
+     "cel shadows", "greyscale screentone shading, crisp inked lineart, bold black ink outlines"),
+    ("clean cel shading, flat anime coloring", "greyscale screentone shading"),
+    ("Clean flat anime coloring", "Clean flat manga screentone shading"),
+    ("flat anime coloring", "greyscale screentone shading"),
+    ("anime coloring", "screentone shading"),
+    ("hard-edged cel shadows", "hard-edged ink shadows"),
+    ("clean cel shading", "greyscale screentone shading"),
+    ("cel shading", "screentone shading"),
+)
+
+
+def _bw_scrub(pj):
+    """黑白网点档：把整页 JSON 里残留的彩页画法短语换成网点句。"""
+    def fix(text):
+        out = str(text or "")
+        for old, new in _BW_SWAPS:
+            out = out.replace(old, new)
+        return out
+
+    sm = pj.get("summary")
+    if isinstance(sm, dict) and sm.get("caption"):
+        sm["caption"] = fix(sm["caption"])
+    for it in pj.get("items") or []:
+        if isinstance(it, dict) and it.get("caption"):
+            it["caption"] = fix(it["caption"])
+
+
 def _stamp_palette(pj, palette):
     """把整本配色串原样接到一页 caption 后面（全彩一致性）。
 
@@ -1528,13 +1624,15 @@ def _review_user(js, cap):
     )
 
 
-def generate(brief, pages, call, progress=None, group=False):
+def generate(brief, pages, call, progress=None, group=False, style=None):
     """一次成稿 → 代码体检 → 定向重修（最多 MAX_ROUNDS 轮）→ 每页 autofix。
 
     返回 `(spec, report)`，spec 与 moss_twopass.generate 同构：
     每页带 `prompt_override`（整页 Layout JSON），下游一行不用改。
     `group=True` 走群像模式：SYSTEM 末尾追加覆写段，输入按「群像角色」解析，
     audit 跳过 POV 的「只画女生」判据。不传时行为和单女主链路完全一样。
+    `style="bw_manga"` 走黑白网点档（2026-12-12）：同样只在 SYSTEM 末尾追加
+    `BW_OVERRIDE`，全彩那套段落一个字不动。其它值/None＝全彩，旧行为不变。
     """
     say = progress or (lambda msg: None)
     t0 = time.time()
@@ -1563,6 +1661,11 @@ def generate(brief, pages, call, progress=None, group=False):
         parsed = parse_brief(brief)
         ctx = compose_brief(parsed, fallback=brief)
         male_none = bool(parsed.get("male_none"))
+    # 黑白网点档（2026-12-12）：只追加覆写段，全彩那套段落原样保留，
+    # 两档共用一个 SYSTEM，后面改彩页规则不会把黑白档带偏。
+    bw_style = str(style or "").strip().lower() == BW_KEY
+    if bw_style:
+        system += BW_OVERRIDE
     ctx = with_outline(ctx, outline)
     if strict_outline:
         user = ("%s\n\n严格写 %d 页，一页不多一页不少：分集大纲给了 %d 条，"
@@ -1580,7 +1683,7 @@ def generate(brief, pages, call, progress=None, group=False):
     js = M.pick_json(raw)                    # 解析不了直接抛，交给上层 502
 
     issues, warns = audit(js, cap, male_none=male_none, group=group,
-                          outline=outline)
+                          outline=outline, bw=bw_style)
     rounds.append({"round": 0, "issues": issues, "warns": warns, "chars": len(raw)})
     say("体检：%s" % ("通过" if not issues else "%d 条待修" % len(issues)))
 
@@ -1599,7 +1702,7 @@ def generate(brief, pages, call, progress=None, group=False):
             rounds.append({"round": r, "issues": ["解析失败"], "chars": len(raw2)})
             break
         new_issues, new_warns = audit(js2, cap, male_none=male_none, group=group,
-                                      outline=outline)
+                                      outline=outline, bw=bw_style)
         rounds.append({"round": r, "issues": new_issues, "warns": new_warns,
                        "chars": len(raw2)})
         # 只有变好才收（问题数变多说明它改崩了）
@@ -1624,7 +1727,7 @@ def generate(brief, pages, call, progress=None, group=False):
                        "chars": len(raw_v)})
     else:
         v_issues, v_warns = audit(js_v, cap, male_none=male_none, group=group,
-                                  outline=outline)
+                                  outline=outline, bw=bw_style)
         rounds.append({"round": "review", "issues": v_issues,
                        "warns": v_warns, "chars": len(raw_v)})
         if len(v_issues) <= len(issues):
@@ -1643,7 +1746,7 @@ def generate(brief, pages, call, progress=None, group=False):
         lay = (p.get("layout") or "").strip().upper()
         if lay not in AGENT_LAYOUTS:
             n_cells = len(_cells(p)) or 1
-            lay = {1: "S1", 2: "D1", 3: "T3"}.get(n_cells, "L0")
+            lay = {1: "S1", 2: "D1", 3: "L4"}.get(n_cells, "D1")
         pure = {k: v for k, v in p.items() if not k.startswith("_")}
         pj = json.loads(json.dumps(pure))
         notes = []
@@ -1692,6 +1795,9 @@ def generate(brief, pages, call, progress=None, group=False):
         # 和 palette 是同一套做法（见 `_stamp_outfits` 的说明）。
         _stamp_outfits_cells(pj, p.get("outfits"))
         pj.pop("outfits", None)
+        # 黑白网点档：把模型抄回来的彩页尾句换成网点句（见 `_BW_SWAPS`）。
+        if bw_style:
+            _bw_scrub(pj)
         try:
             issues_p = M.check_page(pj, n, js.get("cast"), lay, None)
         except Exception as exc:                # noqa: BLE001

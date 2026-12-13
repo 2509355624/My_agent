@@ -267,7 +267,11 @@ def _comfy_state():
 # 2026-12-12 加 pov_v3_k2：krea2 自然语言档（机位规则照 V3，`画面:` 改整段
 # 英文句子）。它**只给 5174 主站漫画台用**——群友台没有这个选项，后端也把群友
 # 请求挡回默认档（见 `script` 里那道 qq 闸）。
-_POV_MODES = ("pov", "free", "third", "pov_multi", "pov_v3", "pov_v3_k2")
+# 2026-12-13 加 moss_nl：MOSS 自然语言档。**一页 = 一张图**，每页一整段英文
+# 提示词直送 moss 渠道（分格线 / 气泡 / 台词都画在图里），不补正、不加气泡。
+# 同样只给主站（群友页没有，qq 闸同口径）。
+_POV_MODES = ("pov", "free", "third", "pov_multi", "pov_v3", "pov_v3_k2",
+              "moss_nl")
 
 # 旧 id → 新 id。2026-12-08 合并前的两个档位名，历史 mode.json 里还留着；
 # 不映射的话补正 / 修订会拿错误的规则段去改旧稿。
@@ -406,6 +410,77 @@ def _task_dir(task_id):
     if qq and not comic_quota.can_read(path, qq):
         raise ValueError("任务不存在：%s" % name)
     return path
+
+
+# ─── 连载前情（2026-12-13 「接整条线」）──────────────────
+#
+# `prev.txt` 里记的是**父任务号**（不是前情文本），所以能顺着它一集一集往上走。
+# 原来只读直接上一集：第 4 集只看得见第 3 集的台词，第 1~2 集完全不在上下文里，
+# 连载到第三集人物关系就开始原地打转（2026-12-13 用户拍板检修）。
+PREV_CHAIN_LIMIT = 8000      # 整条线总字数；单集仍受 prev_story_text 的 4000 限制
+PREV_CHAIN_MAX_EPS = 8       # 最多往上追 8 集，再早的集对「这集怎么演」影响已很小
+
+
+def _prev_chain(prev_task):
+    """顺着 `prev.txt` 把这条连载线各集的前情收上来。
+
+    返回 `[(任务号, 标题, 前情文本)]`，**正序**（最早的在最前）。
+
+    两处取舍：
+      · 从最近一集**往前**收、按预算截断——越早的集越先被砍，
+        保证离得最近那集一定完整（砍上一集比砍更早的集危险得多）；
+      · 遇到环（手改过的 prev.txt）或目录/剧本读不到就停，不抛：
+        少几集前情也不该让整次编剧失败。
+    """
+    seen, picked = set(), []
+    cur = str(prev_task or "").strip()
+    while cur and cur not in seen and len(picked) < PREV_CHAIN_MAX_EPS:
+        seen.add(cur)
+        try:
+            d = _task_dir(cur)
+        except ValueError:
+            break
+        script = os.path.join(d, "script.md")
+        if not os.path.isfile(script):
+            break
+        text = comic_agent.prev_story_text(script)
+        if not text:
+            break
+        try:
+            meta, _ = comic.parse_script(script)
+            title = str((meta or {}).get("title") or "").strip()
+        except Exception:                   # noqa: BLE001 - 标题只是给编剧的锚
+            title = ""
+        picked.append((cur, title, text))
+        try:
+            with open(os.path.join(d, "prev.txt"), encoding="utf-8") as f:
+                cur = f.read().strip()
+        except OSError:
+            cur = ""
+    # 预算：`picked` 本身是「最近 → 最早」，所以从这里顺序取就是先保最近那集，
+    # 装不下的丢最早的；最后再翻回正序，交给编剧读。
+    used, keep = 0, []
+    for item in picked:
+        if keep and used + len(item[2]) > PREV_CHAIN_LIMIT:
+            break
+        keep.append(item)
+        used += len(item[2])
+    keep.reverse()
+    return keep
+
+
+def _prev_chain_text(prev_task):
+    """整条线的前情正文。只有一集时原样返回（不带集号头，与旧行为一致）。"""
+    keep = _prev_chain(prev_task)
+    if not keep:
+        return ""
+    if len(keep) == 1:
+        return keep[0][2]
+    blocks = []
+    for i, (_task, title, text) in enumerate(keep, 1):
+        head = "### 第 %d 集" % i + (("《%s》" % title) if title else "")
+        blocks.append(head + "\n" + text)
+    return "\n\n".join(blocks)
 
 
 def _load_task(path):
@@ -977,6 +1052,10 @@ def api_comic_script():
         # 请求——直接退回默认档，不报错（报错会让群友看到一个莫名其妙的失败）。
         comic.log.info("群友请求带了 krea2 档，退回默认档：%s", qq)
         pov_mode = _DEFAULT_POV_MODE
+    if qq and pov_mode == "moss_nl":
+        # moss 档同理（2026-12-13）：群友页没有这一档，手搓请求一律退回默认档。
+        comic.log.info("群友请求带了 moss 档，退回默认档：%s", qq)
+        pov_mode = _DEFAULT_POV_MODE
     # 安全模式（2026-12-07）：默认关。开了之后编剧 / 补正 / 修订三段提示词都
     # 追加规避擦边约束段（湿身 / 蹲跪姿 / 亲密接触 / 高风险场景）。字符串形态
     # 也认，避免 `bool("false") is True` 老坑。
@@ -989,7 +1068,8 @@ def api_comic_script():
         # 安全模式是站主自用的擦边规避开关，群友页面已藏掉控件；这里写死关，
         # 挡旧缓存页面 / 手搓请求把它打开（与 no_search 同一道群友闸）。
         safe_mode = False
-    # 连载（2026-10-18）：prev = 上一集的任务号，给了就把它的气泡+旁白当前情。
+    # 连载（2026-10-18，2026-12-13 改成接整条线）：prev = 上一集的任务号。
+    # 顺着各集 `prev.txt` 往上追，把这条链的前情一起给编剧；只有一集时行为不变。
     # 目录名过一遍 `_task_dir` 校验（它挡住 `..` 和绝对路径），指不到就当没给。
     prev = str(data.get("prev") or "").strip()
     # 沿用上一集服装（2026-11-07）：默认不带，前端勾了才取最后一格的画面行。
@@ -1002,7 +1082,7 @@ def api_comic_script():
         except ValueError:
             prev_path = ""
         if prev_path and os.path.isfile(prev_path):
-            prev_text = comic_agent.prev_story_text(prev_path)
+            prev_text = _prev_chain_text(prev)
             if carry_outfit:
                 prev_outfit_text = comic_agent.prev_outfit(prev_path)
         if not prev_text:
@@ -1060,7 +1140,14 @@ def api_comic_script():
             prev=prev_text, no_search=no_search, pov_mode=pov_mode,
             prev_outfit_text=prev_outfit_text, strict=strict_,
             safe_mode=safe_mode)
-        # POV 才保留现有内容补正链路。
+        # POV 才保留现有内容补正链路。moss 档不走补正（2026-12-13 用户拍板）：
+        # 它没有 `气泡:` / `标签:` 字段，补正员那套「逐格补标签、删腿部词」的
+        # 清单一条也用不上，跑一遍只会白烧一次额度、还可能把整页提示词改回标签串。
+        if pov_mode == "moss_nl":
+            return text_, {"text": text_, "issues": [], "diff": [],
+                           "adopted": False, "status": "skipped", "warnings": [],
+                           "audit": [], "skipped": True,
+                           "model": model_ or provider_ or ""}
         _progress("编剧交稿，开始补正")
         try:
             fix_ = comic_agent.fix_script(brief, text_, provider=provider_,
@@ -1258,11 +1345,11 @@ def api_comic_start():
         task.character_lora = key
         _save_task_character(path, key)
     _save_task_skill(path, scene_skill)
-    # 独占通道（2026-11-11）：把待跑底图格一次性推上队列，前 comic.EXCLUSIVE_MAX
-    # 张登记优先票压后所有已排队任务。站主靠开跑旁的勾选框显式选择；**群友在
+    # 独占通道（2026-11-11）：把待跑底图格一次性推上队列（绕过每会话在途
+    # 上限，按 gseq 正常排队，不插队）。站主靠开跑旁的勾选框显式选择；**群友在
     # anima-line 渠道自动走独占**（同日拍板）：群友页没有这个勾选框，参数卡全
-    # 局默认 + 优先票让一本底图一口气跑完；别的渠道照旧逐格（NAI 云端本来就
-    # 管不着独木桥顺序）。群友请求必带 qq（_qq() 注入），站主直连 qq 为空。
+    # 局默认 + 一次性推上去让一本底图一口气跑完；别的渠道照旧逐格（NAI 云端本来
+    # 就管不着在途上限）。群友请求必带 qq（_qq() 注入），站主直连 qq 为空。
     if qq:
         exclusive = scene_skill == "anima-line"
     else:
@@ -1505,6 +1592,9 @@ def api_comic_status():
                     "quota": comic_quota.snapshot(qq) if qq else None,
                     "delivery": comic_delivery.view(path) if qq else None,
                     "title": task.meta.get("title", ""),
+                    # 创作口径（2026-12-13）：刷新页面后前端要认回这一本用的是哪档
+                    # （moss 档要藏掉加气泡 / 补正相关按钮，见 comic_studio.html）。
+                    "pov_mode": _read_pov_mode(path),
                     "running": running.get("phase"),
                     "job_error": job_error,
                     "resume": resume,
@@ -1707,6 +1797,12 @@ def api_comic_fix():
         path = _task_dir(data.get("task"))
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 404
+    if _read_pov_mode(path) == "moss_nl":
+        # 补正员那套判据是给 `气泡:` / `标签:` 标签剧本写的，套到整页自然语言
+        # 提示词上只会把它改回标签串（2026-12-13）。要改直接改正文。
+        return jsonify({"ok": False,
+                        "error": "MOSS 自然语言档不走补正：这一档的提示词是整页"
+                                 "自然语言，改稿请直接改剧本正文"}), 400
     # 补正要再跑一次编剧模型。群友计费同 gen_script（2026-11-11）：中转站在线
     # 免费，挂了才在 _work 里查/扣代充次数走站主官方；provider/model 对群友忽略。
     provider = str(data.get("provider") or "").strip() or None
@@ -1831,8 +1927,11 @@ def _render_resources():
            "online": False}
     try:
         from app.tools.normal import comfy_workflow as cw
+        from app.features.image import lora_slots
         r = cw.resource_list()
-        out.update(loras=r.get("loras") or [],
+        # LoRA 清单按文件时间「旧 → 新」：新丢进 loras 目录的永远排在最后，
+        # 20 个槽的下拉里一眼能找到（用户 2026-12-13 要求，别按目录扫描序乱插）。
+        out.update(loras=lora_slots.sort_by_age(r.get("loras") or []),
                    samplers=r.get("samplers") or [],
                    schedulers=r.get("schedulers") or [],
                    upscales=r.get("upscales") or [],
@@ -2296,6 +2395,12 @@ def api_comic_chat_revise():
         path = _task_dir(data.get("task"))
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 404
+    if _read_pov_mode(path) == "moss_nl":
+        # moss 档的修订助手会把「一格一句话」的标签口径带进来，把整页提示词改散
+        # （2026-12-13）。这一档改稿直接改剧本正文。
+        return jsonify({"ok": False,
+                        "error": "MOSS 自然语言档不挂补正助手：改稿请直接改剧本"
+                                 "正文里那一页的 `画面:`"}), 400
     # 群友计费同 gen_script（2026-11-11）：中转站在线免费不限次；挂了才在
     # _work 里查/扣代充次数走站主官方。provider/model 对群友忽略（不给自带 key）。
     message = str(data.get("message") or "").strip()
@@ -2576,6 +2681,12 @@ def api_comic_bubble():
         task = _load_task(path)
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 404
+    if _read_pov_mode(path) == "moss_nl":
+        # moss 档一页一张图，气泡是生图时一起画进去的（2026-12-13）。再走一遍
+        # qwen 贴字，等于在已经带字的图上叠第二层气泡。
+        return jsonify({"ok": False,
+                        "error": "MOSS 自然语言档没有「加气泡」这一步：台词已经"
+                                 "画在整页图里了，要改就改剧本里那一页的提示词再重跑"}), 400
     split = bool(data.get("split"))
     no = str(data.get("no") or "").strip()
     override = str(data.get("prompt") or "").strip()

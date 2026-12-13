@@ -415,16 +415,9 @@
       <span style="font-size:12px;color:var(--accent)">已填大纲：<b id="outlineCount">0</b> 页；页数自动跟随大纲，不用改下面的「页数上限」</span>
     </div>
     <div class="row" style="margin-top:10px">
-      <select id="layout">
-        <option value="2x2" selected>四格 2×2</option>
-        <option value="3x2">六格 3×2（QQ 频道默认）</option>
-        <option value="3t">三格 · 上大下二小</option>
-        <option value="3h">三格 · 上中下</option>
-        <option value="2h">两格 · 上下</option>
-        <option value="single">整页一格</option>
-      </select>
-      <select id="style" title="目前只有一种画风；以后加画风在这里加 option">
-        <option value="daily" selected>日常明亮</option>
+      <select id="style" title="画风档：只改编剧写出来的画风串与 meta，不换渠道">
+        <option value="daily" selected>日常明亮（全彩赛璐璐）</option>
+        <option value="bw_manga">moss-黑白（网点 + 可爱少女）</option>
       </select>
       <label style="font-size:12px;color:var(--text-dim)">页数上限
         <input id="pages" type="number" value="4" min="1" max="12" style="width:62px"
@@ -544,17 +537,17 @@ function setExpert(on) {
   setStage(STAGE);
 }
 
-/* agent 链路的骨架名与旧链路不同（L0–L5 / S1 / D1 / D2）。这里两套都列，
-   否则 spec 里是 L0、下拉却只认 single/2h，选中状态全空、看起来像选错了。 */
+/* agent 链路编剧可见的版式只保留三套：S1 单格 / D1 上下两格 / L4 上中下三格。
+   旧骨架（L0–L6 / D2 / T3）和旧链路名（single/2h/3h/3t/2x2）只在 LAYOUT_N
+   里留格数给旧档解析，不进下拉。 */
 var LAYOUT_LABEL = {
-  S1: "S1 单格·满版（一页一拍）", D1: "D1 两格·上下", D2: "D2 两格·左右",
-  L0: "L0 五格·右主格（日常）", L1: "L1 五格·左主格", L2: "L2 四格·上主下三",
-  L3: "L3 六格·等权", L4: "L4 三横带", L5: "L5 三格·左主右二",
-  single: "单格", "2h": "两格·上下", "3h": "三格·上中下",
-  "3t": "三格·上大下二小", "2x2": "四格 2×2"
+  S1: "S1 单格·满版（一页一拍）",
+  D1: "D1 两格·上下",
+  L4: "L4 三横带·上中下"
 };
-var LAYOUT_N = { S1: 1, D1: 2, D2: 2, T3: 3, L0: 5, L1: 5, L2: 4, L3: 6, L4: 3, L5: 3, L6: 5,
-                 single: 1, "2h": 2, "3h": 3, "3t": 3, "2x2": 4 };
+var LAYOUT_N = { S1: 1, D1: 2, L4: 3,
+                 single: 1, "2h": 2, "3h": 3, "3t": 3, "2x2": 4,
+                 D2: 2, T3: 3, L0: 5, L1: 5, L2: 4, L3: 6, L5: 3, L6: 5 };
 
 function $(id) { return document.getElementById(id); }
 function esc(s) {
@@ -702,7 +695,7 @@ function buildBrief() {
   return lines.join("\n");
 }
 
-/* 群像开关：只切输入区。写剧本统一走 agent 链路，layout/style 两种模式都照传。 */
+/* 群像开关：只切输入区。写剧本统一走 agent 链路，style 两种模式都照传。 */
 function syncGroupMode() {
   var g = isGroup();
   $("soloRoles").style.display = g ? "none" : "";
@@ -732,7 +725,6 @@ async function doWrite() {
       payload.provider = $("prov").value;
       if ($("model") && $("model").value) payload.model = $("model").value;
     }
-    payload.layout = $("layout").value;
     payload.style = style;
     var r = await api("/api/moss/two_agent", payload);
     if (!r.ok) {
@@ -771,6 +763,9 @@ function loadPayload(p) {
   S.spec = {
     title: p.title || "",
     style: p.style || "",
+    // 画风档位（2026-12-12）：手改页保存时要一起带回去，否则「黑白网点」
+    // 那本保存一次就退回默认档，续集出来的画风会换掉。
+    style_key: p.style_key || "",
     cast: p.cast || {},
     pages: (p.pages || []).map(function (x) {
       return {
@@ -824,6 +819,9 @@ function renderSpec() {
   $("spec-task").title = S.task || "";
   $("spec-title").value = S.spec.title;
   $("spec-style").value = S.spec.style;
+  // 画风档回显（2026-12-12）：任务里存的是档位名（daily / bw_manga），
+  // 打开老任务（没有 style_key）就保持下拉原样，不拿整串去比对。
+  if (S.style_key && $("style")) $("style").value = S.style_key;
 
   var cl = $("cast-list");
   cl.innerHTML = "";
@@ -1558,6 +1556,8 @@ $("btn-continue").addEventListener("click", async function () {
   bar("编剧接着上一本往下写（几秒）…");
   try {
     var payload = { task: from, brief: plot, pages: parseInt($("cont-pages").value, 10) || 2 };
+    // 画风档跟着当前下拉走（2026-12-12）：续集默认沿用父本，下拉换了就按新的写
+    if ($("style") && $("style").value) payload.style = $("style").value;
     if ($("cont-group") && $("cont-group").checked) payload.group = true;
     if ($("prov") && $("prov").value) {
       payload.provider = $("prov").value;

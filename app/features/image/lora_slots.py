@@ -34,7 +34,9 @@ log = logging.getLogger("lora_slots")
 
 TOGGLE_CLASS = "MOSSLoRAToggle"
 DEFAULT_SKILL = "moss-qunyou"
-SLOT_MAX = 20
+# 2026-12-13：20 → 32，跟自定义节点 `moss-lora-toggle` 的 SLOTS 同步。用户要
+# 「moss 渠道把 LoRA 全平铺」，当前能挂 MOSS 的 LoRA 有 31 个，20 槽装不下。
+SLOT_MAX = 33
 STRENGTH_RANGE = (0.0, 2.0)
 
 # 模板里空槽写成 `"None"`（字符串），别当成真文件名
@@ -166,6 +168,49 @@ def apply_slots(wf, slots):
                 _clamp(_f(s["strength"], 1.0), *STRENGTH_RANGE), 4)
         n += 1
     return n
+
+
+# ─── 清单排序（2026-12-13）─────────────────────────────────
+#
+# 用户原话：「你记得按照顺序放到最底下哈，不然我会搞乱，新来的放到后面」。
+# ComfyUI 的 lora_name combo 是目录扫描顺序，新丢进去的文件会插在中段，
+# 一百多条里根本找不着。这里按**文件修改时间升序**（旧的新增）排一遍，
+# 新下载的永远在列表最后，顺序稳定、可预期。
+#
+# 磁盘上找不到的名字（云端/符号链接/换过机器）mtime 记 0 排最前——它们是
+# 「早就在的老东西」，不该挤掉新人的位置。
+
+def lora_mtimes():
+    """{相对 ComfyUI loras 根的路径: mtime}；扫不到就空字典。"""
+    try:
+        from app.features.image.char_loras import _loras_dirs
+        roots = _loras_dirs()
+    except Exception:                                   # 配置缺失不该拖垮接口
+        return {}
+    best = {}
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for dirpath, _dirs, files in os.walk(root):
+            for fn in files:
+                if not fn.lower().endswith(".safetensors"):
+                    continue
+                p = os.path.join(dirpath, fn)
+                rel = os.path.relpath(p, root)
+                try:
+                    mt = os.path.getmtime(p)
+                except OSError:
+                    continue
+                if mt > best.get(rel, 0):
+                    best[rel] = mt
+    return best
+
+
+def sort_by_age(names, mtimes=None):
+    """把 LoRA 名清单排成「旧 → 新」，新加的总在最后。"""
+    mt = lora_mtimes() if mtimes is None else mtimes
+    return sorted(names or [],
+                  key=lambda n: (mt.get(n, 0.0), str(n).lower()))
 
 
 # ─── nai5 触发词前缀（2026-10-28 晚）────────────────────────

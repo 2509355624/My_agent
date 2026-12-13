@@ -2247,7 +2247,9 @@ class AnimaLoraChannelTest(unittest.TestCase):
 
     ## 为什么是独立渠道，不是第 5、6 个画风
 
-    跟 `hd_3_*` 那一族**不是同一套配方**：一段堆 **6 条 LoRA**、二段换
+    跟 `hd_3_*` 那一族**不是同一套配方**：一段堆 **4 条 LoRA**（2026-12-13 用户
+    拍板删掉 `star cat-000022` 0.35 与 `reina_v1_epoch14` 0.8——两条角色 LoRA 把
+    体型往成熟丰满拉，纤细/幼态角色对不上）、二段换
     `silvermoonmix` turbo 底模（**裸接**）、euler 10 + 15 步 cfg 1、latent 只
     放大 1.2×，输出 2456×3686（那一族是 er_sde 20 步 cfg 5 / latent 1.5× /
     3072×4608）。所以名字用**连字符** `anima-line` 而不是 `anima_line`——后者会被
@@ -2278,7 +2280,8 @@ class AnimaLoraChannelTest(unittest.TestCase):
                 data = load_skill(name)
                 self.assertIsNotNone(data, name)
                 self.assertEqual(data["kind"], "生图", name)
-                self.assertEqual(len(data["workflow"]), 20, name)
+                # 20 = 删两条 LoRA 前的节点数；现在 18（2026-12-13 统一删两条）
+                self.assertEqual(len(data["workflow"]), 18, name)
 
     def test_qq_can_see_and_use_them(self):
         """白名单（`allows_skill`）与 `_allowed_skills()` 都得放行。
@@ -2295,15 +2298,20 @@ class AnimaLoraChannelTest(unittest.TestCase):
                 self.assertTrue(agents.allows_skill("qq", name), name)
                 self.assertIn(name, allowed)
 
-    def test_shape_is_the_six_lora_recipe(self):
-        """两段采样 + latent 1.2× + 6 条 LoRA + 裸接的 silvermoonmix 二段。"""
+    def test_shape_is_the_four_lora_recipe(self):
+        """两段采样 + latent 1.2× + 4 条 LoRA + 裸接的 silvermoonmix 二段。
+
+        2026-12-13 用户拍板删掉 `star cat-000022`（触发词 @starcat，训练集 87 张
+        有 73 张打了 breasts）和 `reina_v1_epoch14`（0.8，角色 LoRA）——实测这两条
+        把纤细/幼态角色顶成成熟体型。剩 4 条：双 detailer + MODARE 0.3 + cowani 0.8。
+        """
         for name in self.NAMES:
             with self.subTest(name=name):
                 wf = _load(name)
                 self.assertEqual(len(_all(wf, "KSampler")), 2, name)
                 self.assertEqual(wf[_upscale(wf)]["inputs"]["scale_by"], 1.2, name)
                 _, chain = _lora_chain(wf)
-                self.assertEqual(len(chain), 6, name)
+                self.assertEqual(len(chain), 4, name)
                 # 二段底模**裸接**：model 直接来自 UNETLoader，中间没有 LoRA
                 ref = wf[_stage2(wf)]["inputs"]["model"]
                 self.assertEqual(wf[ref[0]]["class_type"], "UNETLoader", name)
@@ -2387,7 +2395,8 @@ class Anima2sChannelTest(unittest.TestCase):
     渠道命名为 anima 2s……这个新渠道将取代 anima 线条，作为新的角色扮演生图的
     默认渠道」，触发词是「大大怪，anima 2s」。
 
-    跟 anima-line 的**骨架差别只有一张底模和采样参数**：6 条 LoRA 同序同强度、
+    跟 anima-line 的**骨架差别只有一张底模和采样参数**：4 条 LoRA 同序同强度（
+    2026-12-13 删掉 star cat / reina 后剩 4 条）、
     1.2× latent、2x 像素放大、negative 一个都没动。2026-11-09 二次调参后
     两段步数 15 / 10、两段采样器都是 `er_sde`；节点 4 只留 4 个画师 tag
     作固定前缀，质量词实测对 Anima 没影响，已移除。
@@ -2399,7 +2408,8 @@ class Anima2sChannelTest(unittest.TestCase):
         data = load_skill(self.NAME)
         self.assertIsNotNone(data, self.NAME)
         self.assertEqual(data["kind"], "生图", self.NAME)
-        self.assertEqual(len(data["workflow"]), 20, self.NAME)
+        # 20 → 18：2026-12-13 统一删掉 star cat / reina 两个 LoRA 节点
+        self.assertEqual(len(data["workflow"]), 18, self.NAME)
 
     def test_stage1_is_the_29b_base(self):
         """一段底模 = 2.9B（1.3B 换成它，这就是「29b 的模式」那一半）。"""
@@ -2429,18 +2439,20 @@ class Anima2sChannelTest(unittest.TestCase):
         self.assertEqual(wf[_stage2(wf)]["inputs"]["sampler_name"], "er_sde")
 
     def test_skeleton_is_unchanged_from_anima_line(self):
-        """6 条 LoRA（同序同强度）+ 1.2× latent + 2x 像素放大 + 同一串提示词。
+        """4 条 LoRA（同序同强度）+ 1.2× latent + 2x 像素放大 + 同一串提示词。
 
-        2026-11-22 起两边的**第 5 条**故意不同：用户拿 ComfyUI 里更早那份
-        `anima线条早期.json` 对比后认为它更好看，anima-line 改回 detailer 0.8
-        （双 detailer）；本渠道仍挂 `Anima_in_real` 0.8。除这一条外必须逐项同。
+        2026-11-22 起两边的**末条**（离采样器最近那条）故意不同：用户拿 ComfyUI
+        里更早那份 `anima线条早期.json` 对比后认为它更好看，anima-line 用 detailer
+        0.8（双 detailer）；本渠道仍挂 `Anima_in_real` 0.8。
+        2026-12-13 统一删掉 star cat / reina 后链只剩 4 条，该分叉点变成
+        **从采样器数的第 1 个**。除这一条外必须逐项同。
         """
         mine, theirs = _load(self.NAME), _load("anima-line")
         _, chain = _lora_chain(mine)
         _, ref_chain = _lora_chain(theirs)
         self.assertEqual(len(chain), len(ref_chain), self.NAME)
         for i, ((_, f1, s1), (_, f2, s2)) in enumerate(zip(chain, ref_chain)):
-            if i == 1:                       # 从采样器那端数第 2 个 = 第 5 条
+            if i == 0:                       # 从采样器那端数第 1 个 = 末条
                 self.assertEqual(s1, s2, "分叉只许换文件，强度仍要一致")
                 self.assertEqual(f1, "Anima_in_real_update_v2_epoch_20.safetensors")
                 self.assertEqual(f2, "anima_context_detailer_base10.safetensors")
@@ -2505,7 +2517,8 @@ class Anima2nChannelTest(unittest.TestCase):
     节点是有函数屏蔽的这个不用担心」。
 
     跟 `anima-2s` 是两回事（别混）：本渠道**只换一段底模 + 抬一段 cfg**，
-    6 条 LoRA（含双 detailer）、二段 euler 20 步、1.2× latent 全照 anima-line；
+    4 条 LoRA（含双 detailer，2026-12-13 删掉 star cat / reina 后剩 4 条）、
+    二段 euler 20 步、1.2× latent 全照 anima-line；
     anima-2s 那条是 15/10 步、双 er_sde、第 5 条换 Anima_in_real。
     """
 
@@ -2547,11 +2560,11 @@ class Anima2nChannelTest(unittest.TestCase):
         self.assertEqual(s2["denoise"], 0.25)
 
     def test_skeleton_is_identical_to_anima_line(self):
-        """6 条 LoRA 同序同强度（连第 5 条双 detailer 都一致）。"""
+        """4 条 LoRA 同序同强度（连双 detailer 都一致）。"""
         mine, theirs = _load(self.NAME), _load("anima-line")
         _, chain = _lora_chain(mine)
         _, ref_chain = _lora_chain(theirs)
-        self.assertEqual(len(chain), 6, self.NAME)
+        self.assertEqual(len(chain), 4, self.NAME)
         self.assertEqual(len(chain), len(ref_chain), self.NAME)
         for i, ((_, f1, s1), (_, f2, s2)) in enumerate(zip(chain, ref_chain)):
             self.assertEqual((f1, s1), (f2, s2), "第 %d 条 LoRA 应与 anima-line 同" % (i + 1))

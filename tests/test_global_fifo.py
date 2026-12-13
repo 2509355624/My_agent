@@ -65,20 +65,31 @@ class SeqSourceTest(unittest.TestCase):
         comfy_gate.drop_ticket(t1)
         self.assertEqual(comfy_gate.ticket_ahead(3), 1)
 
-    def test_priority_ticket_still_sorts_first(self):
+    def test_priority_no_longer_jumps_queue(self):
+        """2026-12-13：`!` 优先票下线——priority 参数还在，但不影响排序。"""
         comfy_gate.register_ticket(10)
         pri = comfy_gate.register_ticket(1, priority=True)
-        self.assertTrue(os.path.basename(pri).startswith("!"))
+        self.assertFalse(os.path.basename(pri).startswith("!"))
         names = comfy_gate._tickets()
-        self.assertTrue(names[0].startswith("!"))
+        self.assertEqual([comfy_gate._ticket_seq(n) for n in names], [1, 10],
+                         "顺序只认 gseq，priority 不再插队")
 
-    def test_beat_refreshes_own_idle_ticket(self):
-        """入队即登记的票在排队空档也要被心跳续命，不能被当僵尸清掉。"""
+    def test_beat_leaves_unclaimed_ticket_alone(self):
+        """没人认领的票不许续命：续命就等于队首永不过期，整队焊死。"""
         t = comfy_gate.register_ticket(7)
         old = time.time() - 100
         os.utime(t, (old, old))
         comfy_gate._beat_tickets()
-        self.assertGreater(time.time() - os.path.getmtime(t), -1)
+        self.assertAlmostEqual(os.path.getmtime(t), old, delta=1.0)
+
+    def test_beat_refreshes_ticket_in_hold(self):
+        """真正在 hold() 里等的票才该被进程心跳保活。"""
+        t = comfy_gate.register_ticket(8)
+        self.addCleanup(comfy_gate._unmark_waiting, t)
+        old = time.time() - 100
+        os.utime(t, (old, old))
+        comfy_gate._mark_waiting(t)
+        comfy_gate._beat_tickets()
         self.assertGreater(os.path.getmtime(t), old)
 
 

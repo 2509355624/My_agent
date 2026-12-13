@@ -40,7 +40,7 @@ def enabled():
 def _to_tl(cell):
     """`[y0, x0, y1, x1]`（中心原点 yxyx）→ Soda 左上原点 rect dict。
 
-    画布 1024×1536 与 `moss_comic._CANVAS_W/_H` 必须一致，偏移量写死在这。
+    偏移量按 `moss_comic._CANVAS_W/_H` 现算，画布换尺寸这里自动跟。
     """
     y0, x0, y1, x1 = cell
     return {"type": "rect",
@@ -49,7 +49,7 @@ def _to_tl(cell):
             "w": int(x1 - x0), "h": int(y1 - y0)}
 
 
-def _clamp_narr(bb, max_w=330, max_h=232):
+def _clamp_narr(bb, max_w=None, max_h=None):
     """旁白框收一收：左上角不动，右下角往里收。
 
     `bbox_caption` 是按**格宽比例**算的（0.49w × 0.21h），S1 满版时约 500×322px，
@@ -57,6 +57,12 @@ def _clamp_narr(bb, max_w=330, max_h=232):
     知道真实字数，按字数给框就够了：字多了 Soda 自己会缩字号、排多列。
     """
     y0, x0, y1, x1 = bb
+    # 默认上限按画布比例给（原 1024×1536 下的 330×232 = 0.32w × 0.15h），
+    # 12-12 画布统一到 896×1344 后跟着缩，不写死。
+    if max_w is None:
+        max_w = int(moss_comic._CANVAS_W * 0.32)
+    if max_h is None:
+        max_h = int(moss_comic._CANVAS_H * 0.15)
     return [y0, x0, y0 + min(y1 - y0, max_h), x0 + min(x1 - x0, max_w)]
 
 

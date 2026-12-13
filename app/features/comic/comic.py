@@ -420,7 +420,9 @@ _session.trust_env = False
 #
 # 字段名中英都认；画面/气泡各自可以续行（缩进或直接换行都行，遇到空行结束）。
 
-_PANEL_RE = re.compile(r"^\s*##\s+(\d{1,3})\s*$")
+# 页/格标题：`## 01`（老格式），也认 `## 第 1 页`（2026-12-13 加，moss 自然
+# 语言档的编剧按「页」写稿）。两种都归到同一个格号，下游一个字不用改。
+_PANEL_RE = re.compile(r"^\s*##\s*(?:第\s*)?(\d{1,3})\s*(?:页)?\s*$")
 # ⚠️ 交替是从左到右吃的，**带序号的写法必须排在裸名前面**：
 #   「气泡2」排在「气泡」前，否则 `气泡2: …` 被吃成 field=气泡、值剩「2: …」；
 #   「说话人2」排在「说话人」前，同一个坑；
@@ -1446,25 +1448,29 @@ def render_scene(task, p, scene_skill=SCENE_SKILL, opts=None, abort=None):
              task._rel(task.raw_path(p)), exec_s, wall_s)
 
 
-# 独占通道一次推的优先票上限（2026-11-11 用户拍板「最大限额 10 张」）。
-# 超过的待跑格照样提前入队，但登记普通票、排在自己那批优先票后面。
+# 一次推上队列的格子数上限（2026-11-11 用户拍板「最大限额 10 张」）。
+# 超过的待跑格在 `_collect` 收完前面的之后照样入队，只是不占用这一批名额。
 EXCLUSIVE_MAX = 10
 
 
 def _run_scene_exclusive(task, todo, scene_skill, scene_opts, ev):
     """独占通道的阶段一：把所有待跑格**一次性推上队列**，再按序收图。
 
-    与逐格跑（render_scene 循环）的差别只在排队顺序：前 EXCLUSIVE_MAX 张登记
-    **优先票**，压后所有已排队的普通票（QQ / 跑图台 / 群友），这一批连着跑完；
-    **正在跑的那张不打断**——打断等于废掉别人正在出的图，优先从下一张生效。
+    「独占」= 这一批格子连着排在一起，**不是插队**（2026-12-13 用户澄清）：
+    前 EXCLUSIVE_MAX 格带 `priority=True` 入队，作用只是**绕过每会话在途上限**
+    （不绕的话一次只能排 1~2 格），排队顺序仍按全局号 gseq 正常 FIFO——前面
+    有 3 张别人的图，这 5 格就排第 4、5、6、7、8。
+    以前这里还靠 `!` 前缀把票压到队首，实测会把整条队焊死（见
+    `comfy_gate._beat_tickets`），已下线。
+
     每格的处理（建工作流、落盘、记耗时、单格失败不拖垮整批）与 render_scene
     完全一致；中断语义也一致（ev 一设，排队中的 job 由 worker 摘掉）。
 
-    NAI 云端渠道不走这条（云端队列管不着优先级）——run() 那边已经分流。
+    NAI 云端渠道不走这条（云端队列管不着在途上限）——run() 那边已经分流。
     """
     handles = []                       # (panel, seed, job, 入队时刻)
     prio_left = EXCLUSIVE_MAX
-    log.info("独占通道：待跑 %d 格一次性入队，前 %d 张优先票",
+    log.info("独占通道：待跑 %d 格一次性入队（前 %d 格绕过在途上限，按 gseq 排队）",
              len([p for p in todo if p.state == "pending"]), EXCLUSIVE_MAX)
     for p in todo:
         if ev.is_set():
@@ -1735,9 +1741,9 @@ def run(script_path, only=None, silver_only=False, redo=False,
     try:
         # 阶段一：所有格先用同一个渠道渲染完（按模型分批，别逐格换渠道）
         # 独占通道（2026-11-11 站主页勾选）：本机渠道时把待跑格一次性推上
-        # 队列、前 EXCLUSIVE_MAX 张优先票压后所有已排队任务；NAI 云端管不着
-        # 排队顺序，退回逐格跑。加气泡（阶段二）不吃独占——气泡必须 25 步，
-        # 用户本来就要它慢慢来。
+        # 队列（绕过每会话在途上限，按 gseq 正常排队，**不插队**）；NAI 云端
+        # 管不着在途上限，退回逐格跑。加气泡（阶段二）不吃独占——气泡必须
+        # 25 步，用户本来就要它慢慢来。
         if exclusive and scene_skill not in image_jobs.NAI_SKILLS:
             _run_scene_exclusive(task, todo, scene_skill, scene_opts, ev)
         else:

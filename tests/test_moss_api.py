@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from flask import Flask                                # noqa: E402
 
 from app.features.comic import moss_api                               # noqa: E402
+from app.features.comic import moss_comic                             # noqa: E402
 
 
 def _spec(layout="2x2", n=9):
@@ -150,8 +151,9 @@ class SaveTest(_Base):
         texts = [x for x in items if x["label"] == "text"]
         self.assertEqual(len(chars), 4)          # 四格各一个画面元素
         # 第一格在上左、最后一格在下右——分格位置靠 bbox 钉，不靠散文顺序
-        self.assertEqual(chars[0]["bbox"], [-768, -512, 0, 0])
-        self.assertEqual(chars[-1]["bbox"], [0, 0, 768, 512])
+        hy, hx = moss_comic._HY, moss_comic._HX
+        self.assertEqual(chars[0]["bbox"], [-hy, -hx, 0, 0])
+        self.assertEqual(chars[-1]["bbox"], [0, 0, hy, hx])
         # 气泡 / 拟声都进了 items，且原文照录（不做「」包裹）
         self.assertEqual([x["text"] for x in texts], ["晚安", "哗"])
         self.assertTrue(all(x["bbox"] for x in texts))
@@ -295,6 +297,29 @@ class DefaultStyleTest(_Base):
         self.assertIn("screentone dot shading", moss_api.DEFAULT_STYLE)
         with open(os.path.join(d, "prompts.txt"), encoding="utf-8") as fh:
             self.assertIn(moss_api.DEFAULT_STYLE, fh.read())
+
+    def test_bw_manga_style_key_switches_profile(self):
+        """2026-12-12：选黑白网点档时 spec 落 BW_STYLE、档位名落盘，编剧侧收 bw_manga。"""
+        spec = _spec()
+        seen = {}
+
+        def fake(brief, pages, call, progress=None, group=False, style=None):
+            seen["style"] = style
+            return spec, {"secs": 1, "pages": []}
+
+        with mock.patch.object(moss_api.moss_agent, "generate", side_effect=fake):
+            r = self.c.post("/api/moss/two_agent",
+                            json={"brief": "她在直播", "pages": 1, "style": "bw_manga"})
+        self.assertTrue(r.get_json()["ok"], r.get_json())
+        self.assertEqual(seen["style"], "bw_manga")
+        self.assertEqual(r.get_json()["style_key"], "bw_manga")
+        d = os.path.join(self.state, r.get_json()["task"])
+        with open(os.path.join(d, "spec.json"), encoding="utf-8") as fh:
+            saved = json.load(fh)
+        self.assertEqual(saved["style"], moss_api.BW_STYLE)
+        self.assertEqual(saved["style_key"], "bw_manga")
+        # 认不出来的档位名回落到默认档，不许把野值写进 spec
+        self.assertEqual(moss_api.style_key("whatever"), moss_api.STYLE_DEFAULT_KEY)
 
 
 class SkipDoneTest(_Base):
@@ -536,7 +561,7 @@ class ContinueTest(_Base):
         name, _d, _s = self._mk_book()
         got = {}
 
-        def fake(ctx, pages, call, group=False):
+        def fake(ctx, pages, call, group=False, style=None):
             got["ctx"] = ctx
             return self._fake_spec(pages), {"secs": 1}
 

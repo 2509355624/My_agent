@@ -115,27 +115,54 @@ def _friend_qq():
 # `moss-light`（moss光影），现在 `moss-qunyou` 只挂 nai5 一个——漫画台跟着
 # 变成 nai5 单挂，要四件套得另指 `moss-light`。
 SKILL = "moss-qunyou"
-# 2026-10-31：moss 小漫画频道定档 **30 步 / cfg 3.5**（用户拍板）。
+# 2026-12-12：moss 三条渠道（含漫画台）统一成 **25 步 / 896×1344**（用户拍板）。
 #
-# 25 → 30 的依据是上面那张实测表：25→30 多花约 12 秒，与 50 步的像素差从
-# 7.22 降到 6.19，肉眼看不出差别，但**一格文字的面积越小越吃步数**——2×2
-# （每格 512 宽）在 25 步就够，3×2（每格 341 宽）留一点余量更稳。
+# 沿革：2026-10-31 曾定 30 步 / cfg 3.5（3×2 每格 341 宽，文字面积小、留余量）。
+# 12-12 先按 11-21 那本的原始参数回档到 30 步 / 1024×1536 / HIKA 0.8，随后用户
+# 拍板「全部统一为 25 步长和 896×1344」——一页约 74 秒，画质约等于 30 步
+# （与 50 步的像素差 7.22 vs 6.19），而 896×1344 是 12GB 卡的安全档
+# （1024×1536 峰值 12027 MB、随机 OOM，见 skill.md 的 12-10 定档）。
 #
-# ⚠️ cfg 从 3.0 提到 3.5 **不是纯画质参数**。`skills/moss-qunyou/skill.md`
+# ⚠️ cfg 3.5 **不是纯画质参数**。`skills/moss-qunyou/skill.md`
 # 第 122 行记着：`<|pose_and_clothing_neg|>` 那段结构化负向**只在 cfg>1 时
 # 起作用**。提 cfg 等于把整个负向池的拽力一起加大，构图可能被往「床上/脱衣」
 # 方向带。跑几张如果发现人物姿态被拽跑，第一件事是把这里退回 3.0。
-STEPS = 30
+STEPS = 25
 CFG = 3.5
 # 默认画风（2026-11-22 用户按「回家」成图定档，原串照抄）：现有全彩锁下这句
 # 会渲染成冷蓝夜色 + 暖灯、清晰墨线的安静生活向。agent 每本会自己写一句
 # style，在 two_agent 出口写死覆盖它，保证跨本不漂；换画风只改这一处。
 DEFAULT_STYLE = ("black and white manga page, crisp inked lineart, screentone dot shading, "
                  "high contrast evening light, quiet slice-of-life mood")
-# 分辨率：群友原版 1024×1536。实测这个尺寸在 12GB 卡上能出图（8 步 72 秒），
-# 降到 896×1344 反而在采样阶段出纯噪声，所以保持原版尺寸不动。
+# 画风档（2026-12-12 用户按 11-21《操场汗湿的短袖》那本定档）：页面下拉传 key，
+# 这里换成 spec["style"] 那段「画法 + 光」。原串照抄那本的成图参数，不自己改词。
+# 两个档的差别不只是措辞：`bw_manga` 会让编剧改走 moss_agent.BW_OVERRIDE 那套
+# 黑白网点规则（meta / 分格句 / 每格尾句 / 灰阶 palette），`daily` 走原来的全彩锁。
+BW_STYLE = ("black and white manga page, greyscale screentone dot shading, crisp inked lineart, "
+            "bold black ink outlines, pen crosshatching, flat shading, no color cast")
+STYLES = {"daily": DEFAULT_STYLE, "bw_manga": BW_STYLE}
+STYLE_DEFAULT_KEY = "daily"
+
+
+def style_text(key):
+    """页面传的 key → spec["style"]。传进来的本来就是整串时原样返回，不吞老调用方。"""
+    key = str(key or "").strip()
+    if not key:
+        return DEFAULT_STYLE
+    return STYLES.get(key, key)
+
+
+def style_key(key):
+    """页面传的 key 归一成档位名；认不出来的当默认档（老链路只传 daily）。"""
+    key = str(key or "").strip()
+    return key if key in STYLES else STYLE_DEFAULT_KEY
+# 分辨率（2026-12-12 统一）：**896×1344**，仍是 2:3 竖版，像素比 1024×1536 少 23%，
+# 是同一套构图的等比缩。这条不是随手改的：12-10 实测 1024×1536 下峰值显存
+# 中位 12 GB 出头、贴着卡的红线随机炸（`skills/moss-qunyou/skill.md` 有表），
+# 896×1344 是安全档。旧注释里「896 会出纯噪声」那句是更早一版配方的结论，
+# 已被 12-10 起的实跑推翻。
 # 改这里必须同步 `moss_comic._CANVAS_W/_CANVAS_H`，否则 bbox 会整体偏。
-WIDTH, HEIGHT = 1024, 1536
+WIDTH, HEIGHT = 896, 1344
 SEED_BASE = 20261501
 OUT_ROOT = "web/moss漫画"
 # 群友的图另起一棵树（2026-11-24 用户拍板）：**只分「站主 / 群友」两层**，
@@ -671,6 +698,9 @@ def _payload(d, spec=None, prompts=None):
         "task": task,
         "title": spec.get("title"),
         "style": spec.get("style"),
+        # 档位名单独给一份（2026-12-12）：`style` 那一串是给出图端的画法+光，
+        # 页面回显要认的是档位（daily / bw_manga），不能拿整串去比对下拉。
+        "style_key": spec.get("style_key") or STYLE_DEFAULT_KEY,
         "cast": spec.get("cast") or {},
         "ratio": "%dx%d" % (WIDTH, HEIGHT),
         "steps": int(spec.get("steps") or STEPS),
@@ -706,7 +736,7 @@ def api_moss_write():
     brief = moss_agent.compose_brief(moss_agent.parse_brief(brief), fallback=brief)
     spec, raw, err = moss_comic.write(
         brief, pages=pages,
-        style=str(data.get("style") or "").strip(),
+        style=style_text(data.get("style")),
         ratio="%dx%d" % (WIDTH, HEIGHT),
         layout=str(data.get("layout") or "").strip(),
         provider=str(data.get("provider") or "").strip() or None,
@@ -777,6 +807,9 @@ def api_moss_two_agent():
     group = bool(data.get("group"))
     if group:
         legacy = False
+    # 画风档（2026-12-12）：页面选的是 key，编剧侧要知道这是不是黑白网点档，
+    # 出图侧的 spec["style"] 用它换「画法 + 光」那一串。群像也照传，两档互不干扰。
+    use_style = style_key(data.get("style"))
 
     # 把页面选的模型绑进 call：链路内部多次调用（成稿 / 重修）都走它。
     def bound_call(system, user, max_tokens=8000, temperature=None, tag=""):
@@ -793,14 +826,17 @@ def api_moss_two_agent():
                 moss_agent.compose_brief(moss_agent.parse_brief(brief), fallback=brief),
                 pages, bound_call)
         else:
-            spec, report = moss_agent.generate(brief, pages, bound_call, group=group)
+            spec, report = moss_agent.generate(brief, pages, bound_call, group=group,
+                                               style=use_style)
     except BaseException as exc:                # noqa: BLE001 - 模型侧异常一律转 502
         return jsonify({"ok": False,
                         "error": "MOSS 链路失败：%s" % (str(exc) or exc.__class__.__name__)}), 502
 
     # 画风由代码定档，不用模型每本自填的 scenes[1]：那句随剧情变化，跨本会漂。
     # 写在出口而不是 generate 内部，用户手改 spec 前的第一份事实就统一。
-    spec["style"] = DEFAULT_STYLE
+    spec["style"] = style_text(use_style)
+    # 档位名一起落盘：页面上要能回显「这本是哪一个画风」，续集也好接手。
+    spec["style_key"] = use_style
     # 原始需求存进 spec（2026-11-25）：逐页聊天要拿「作者原来要什么」当最高
     # 优先级，否则改一句就跑偏。之前只有返回值里带 brief，落盘的 spec 里没有。
     spec["brief"] = brief
@@ -904,13 +940,18 @@ def api_moss_continue():
                              provider=provider, model=model)
 
     group = bool(data.get("group"))
+    # 续集沿用父本的画风档：页面没传就照上一本（`style_key`）走，
+    # 两边都没写才落默认档——不然黑白网点那本续出来会突然变回全彩。
+    use_style = style_key(data.get("style") or spec_old.get("style_key"))
     try:
-        spec, report = moss_agent.generate(ctx, pages, bound_call, group=group)
+        spec, report = moss_agent.generate(ctx, pages, bound_call, group=group,
+                                           style=use_style)
     except BaseException as exc:                # noqa: BLE001 - 模型侧异常一律转 502
         return jsonify({"ok": False,
                         "error": "MOSS 链路失败：%s" % (str(exc) or exc.__class__.__name__)}), 502
 
-    spec["style"] = DEFAULT_STYLE
+    spec["style"] = style_text(use_style)
+    spec["style_key"] = use_style
     # 角色设定必须和上一页逐字一致，否则同一张脸下一集就变了样。
     if cast:
         spec["cast"] = dict(cast)

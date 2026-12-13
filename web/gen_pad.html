@@ -362,6 +362,7 @@
       <div class="h-head">
         <span>历史（本机生成）</span>
         <span class="spacer"></span>
+        <button class="btn small" id="btnHRefresh" onclick="reloadHistory()">刷新</button>
         <button class="btn small" onclick="clearHistory()">清空</button>
         <button class="btn small" onclick="toggleHistory()">隐藏 ▸</button>
       </div>
@@ -815,7 +816,7 @@ function cacheLoras() {
 }
 
 async function loadLoras(skill) {
-  LORA = []; LORA_KIND = '';
+  LORA = []; LORA_KIND = ''; LORA_FILES = [];
   const box = document.getElementById('loraBox');
   if (!skill) { box.classList.remove('on'); return; }
   let d;
@@ -1102,6 +1103,18 @@ async function loadHistory() {
     HISTORY = d.rows || [];
   } catch (e) { return; }
   renderHistory();
+}
+
+// 历史栏手动刷新（2026-12-13 用户要求）：本页自己发的任务跑完会自动 loadHistory，
+// 但 QQ 侧、漫画台、另一台设备出的图不会推过来，原来只能整页 F5 才看到。
+// 点了就重拉 /api/gen/history，按钮短暂变「刷新中」防连点。
+async function reloadHistory() {
+  const b = document.getElementById('btnHRefresh');
+  if (b) { b.disabled = true; b.textContent = '刷新中'; }
+  try { await loadHistory(); }
+  finally {
+    if (b) { b.disabled = false; b.textContent = '刷新'; }
+  }
 }
 
 // ── 历史行上的 LoRA 短标（2026-10-28：方便同 seed 对比）──

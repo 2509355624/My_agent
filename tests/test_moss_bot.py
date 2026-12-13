@@ -233,7 +233,7 @@ class ManualTest(unittest.TestCase):
         m = moss_bot.MANUAL
         for word in ("moss漫画", "moss续集", "moss重画", "moss合集"):
             self.assertIn(word, m)
-        for must in ("引用", "编号", "私聊", "群聊", "六格", "大大怪"):
+        for must in ("引用", "编号", "私聊", "群聊", "上下两格", "大大怪"):
             self.assertIn(must, m)
         self.assertIn("moss重画", moss_bot.USAGE)
         self.assertIn("moss合集", moss_bot.USAGE)
@@ -366,32 +366,36 @@ class MissNoteTest(unittest.TestCase):
 
 
 class LayoutDefaultTest(unittest.TestCase):
-    """单页默认五格（2026-11-03 从六格改回五格，见 moss_bot.LAYOUT 注释）。"""
+    """单页默认上下两格（2026-12-12 起只保留 single/2h/3h 三套版式）。"""
 
-    def test_layout_is_five_panels(self):
-        self.assertEqual(moss_bot.LAYOUT, "1t2m2b")
+    def test_layout_is_two_panels(self):
+        self.assertEqual(moss_bot.LAYOUT, "2h")
         self.assertEqual(moss_bot.PAGES, 1)
-        self.assertEqual(len(moss_comic.LAYOUTS[moss_bot.LAYOUT][1]), 5)
+        self.assertEqual(len(moss_comic.LAYOUTS[moss_bot.LAYOUT][1]), 2)
 
     def test_every_panel_has_enough_pixels(self):
-        """每格至少 25 万像素——低于这个数中文会糊。
+        """每格不少于画布的 16%——低于这个占比中文会糊。
 
-        旧默认 `2t4b` 的下排四格只有 512×384 = 19.7 万，是出图质量差的主因。
+        12-10 那会儿口径是「至少 25 万像素」，那是 1024×1536 画布的 512×512
+        （26.2 万）。12-12 画布统一降到 896×1344 后同一个占比是 448×448
+        （20.1 万），所以判据改成按画布算，不写死绝对值。
+        旧默认 `2t4b` 的下排四格只有 512×384 = 画布的 12.5%，是出图质量差的主因。
         """
+        canvas = moss_comic._CANVAS_W * moss_comic._CANVAS_H
         for b in moss_comic.LAYOUT_BOXES[moss_bot.LAYOUT]:
             w, h = b[3] - b[1], b[2] - b[0]
-            self.assertGreaterEqual(w * h, 250000,
-                                    "格子 %dx%d 只有 %.1f 万像素"
-                                    % (w, h, w * h / 10000))
+            self.assertGreaterEqual((w * h) * 100, canvas * 16,
+                                    "格子 %dx%d 只有画布的 %.1f%%"
+                                    % (w, h, (w * h) * 100.0 / canvas))
 
     def test_default_is_not_the_equal_grid(self):
         """默认不能退回等分网格：等权平铺没有主次。"""
         self.assertNotEqual(moss_bot.LAYOUT, "3x2")
 
     def test_usage_mentions_default_panels(self):
-        self.assertIn("默认六格", moss_bot.USAGE)
-        self.assertIn("五格", moss_bot.USAGE)
-        self.assertIn("等分六格", moss_bot.USAGE)
+        self.assertIn("默认上下两格", moss_bot.USAGE)
+        self.assertIn("单格", moss_bot.USAGE)
+        self.assertIn("三格", moss_bot.USAGE)
 
 
 class SmallComicWordTest(unittest.TestCase):
@@ -432,10 +436,6 @@ class DetectLayoutTest(unittest.TestCase):
 
     def test_panel_count_words(self):
         cases = {
-            "四格：知更鸟登台演唱": "2x2",
-            "知更鸟登台演唱，画成四格": "2x2",
-            # 裸说六格给「上二下四」，不是等分六格
-            "六格 鲁迪推开洛琪希家的门": "2t4b",
             "两格：雨夜便利店": "2h",
             "三格 她走进房间": "3h",
         }
@@ -444,33 +444,22 @@ class DetectLayoutTest(unittest.TestCase):
             self.assertTrue(ok, text)
             self.assertEqual(lay, want, text)
 
-    def test_equal_six_panels_must_be_asked_for(self):
-        """要等分六格必须说出来：默认六格是有主次的「上二下四」。"""
-        for text in ("等分六格 他愣在原地", "六格一样大 他愣在原地", "上三下三 他愣在原地"):
+    def test_retired_count_words_fall_back(self):
+        """四格/五格/六格这类旧版式已经下线：认不到就落回默认 `2h`，不映射旧格数。"""
+        for text in ("四格：知更鸟登台演唱", "六格 鲁迪推开门",
+                     "五格 她站在门口", "等分六格 他愣在原地",
+                     "六格一样大 他愣在原地"):
             lay, _clean, ok = self._pick(text)
-            self.assertTrue(ok, text)
-            self.assertEqual(lay, "3x2", text)
+            self.assertFalse(ok, text)
+            self.assertEqual(lay, moss_bot.LAYOUT, text)
 
-    def test_five_panels_defaults_to_the_writable_one(self):
-        """裸说「五格」给 1t2m2b：四小格 512 宽，能正常写字。"""
-        for text in ("五格：她站在门口", "五格 她站在门口", "5格 她站在门口"):
+    def test_descriptive_phrasing_falls_back(self):
+        """旧的「上面一大格 / 上排三个小格」等描述性说法不再映射，落回默认。"""
+        for text in ("上面一大格 她推开门", "上排三个小格 他愣住",
+                     "上面两个大格 她和他隔着门"):
             lay, _clean, ok = self._pick(text)
-            self.assertTrue(ok, text)
-            self.assertEqual(lay, "1t2m2b", text)
-
-    def test_descriptive_phrasing(self):
-        cases = {
-            "上面一大格 她推开门，发现屋里有别人": "1t2m2b",
-            "上排三个小格 他愣住，然后转身": "3t2b",
-            "上面两个大格 她和他隔着一道门": "2t4b",
-            "用 1t2m2b 她坐在窗边": "1t2m2b",
-            "3t2b 三个反应加两个大画面": "3t2b",
-            "用 2t4b 她坐在窗边": "2t4b",
-        }
-        for text, want in cases.items():
-            lay, _clean, ok = self._pick(text)
-            self.assertTrue(ok, text)
-            self.assertEqual(lay, want, text)
+            self.assertFalse(ok, text)
+            self.assertEqual(lay, moss_bot.LAYOUT, text)
 
     def test_single_panel_needs_clear_signal(self):
         """「一格」这个词太日常，只有在句首或带指令词时才算版式。"""
@@ -502,18 +491,15 @@ class DetectLayoutTest(unittest.TestCase):
             "知更鸟登台演唱，画成四格": "知更鸟登台演唱",
             "六格 鲁迪推开洛琪希家的门": "鲁迪推开洛琪希家的门",
             "等分六格 鲁迪推开洛琪希家的门": "鲁迪推开洛琪希家的门",
-            "用 1t2m2b 她坐在窗边": "她坐在窗边",
         }
         for text, want in cases.items():
             _lay, clean, ok = self._pick(text)
-            self.assertTrue(ok, text)
+            self.assertFalse(ok, text)
             self.assertEqual(clean, want, text)
 
     def test_every_picked_layout_exists(self):
         """认出来的键必须在 LAYOUTS / LAYOUT_BOXES 里都有，否则编译时 KeyError。"""
-        for text in ("四格 x", "六格 x", "五格 x", "两格 x", "三格 x", "一格：x",
-                     "上面一大格 x", "上排三个小格 x", "上面两个大格 x",
-                     "等分六格 x"):
+        for text in ("两格 x", "三格 x", "一格：x"):
             lay, _clean, ok = self._pick(text)
             self.assertTrue(ok, text)
             self.assertIn(lay, moss_comic.LAYOUTS, text)

@@ -3303,6 +3303,104 @@ _K2_FORMAT_SECTION = """【krea2 自然语言通道（2026-12-12 起，这一话
    六项逐格对齐，对不上就改动作句 / 光影句，不许改卡。"""
 
 
+# ─── moss 自然语言档（2026-12-13）────────────────────────────
+#
+# 和前两档的本质差别：**一页 = 一张图**。krea2 档仍是「一格一张、气泡后期用
+# qwen 贴上去」；这一档把分格线、气泡、中文台词一起交给生图模型画，所以：
+#   · 剧本里没有 `气泡:` / `标签:` 两行，台词全在 `画面:` 的英文里；
+#   · 后端没有阶段二（加气泡），页数 = 批次数；
+#   · 不走标签审计、不走补正员（判据只看结构事实，见 `_moss_nl_check`）。
+#
+# 规则来源是 2026-12-13 三轮实拍收敛出来的五步写法（单格最稳、两格其次、
+# 三格必须全中近景；Global 逐字照抄就够管一致性，不需要锚点表）。**不要再往
+# 里加「角色/场景锚点表」这类结构**——用户已明确否决。
+_MOSS_NL_MODES = frozenset(("moss_nl",))
+
+_MOSS_NL_SYSTEM = """你是条漫编剧，同时是 MOSS-Image 的生图提示词工程师。
+
+这一档**一页 = 一张图**：你写的每页 `画面:` 会原样作为唯一提示词发给 MOSS
+生图渠道，分格线、气泡、中文台词全部由它画进图里（后期不再贴字）。所以：
+
+- 一页一个 `## 第 N 页` 标题，页内**只有一行 `画面:`**（太长可以直接折到下一行，
+  不要另起字段）；
+- **不要写 `气泡:` / `气泡2:` / `标签1:` / `人物:` 这些字段**——台词、旁白、
+  动作一律写进 `画面:` 的英文里；
+- 不写画风串、不写 booru 标签、不写负面词；`画面:` 里除引号里的中文台词外，
+  **一个中文字都不许有**。
+- 需求里写了 `视角:` / `主角:` 就照着理解，但不要把它们抄成单独的行。
+
+【输出格式】（照这个骨架写，只换尖括号里的内容）
+
+# 标题：<中文标题，不超过 12 字>
+
+## 第 1 页
+画面: <一整段英文>
+
+## 第 2 页
+画面: <一整段英文>
+
+共 __PAGES__ 页，一页都不能多、不能少。
+
+【每页 `画面:` 的五步写法（顺序固定）】
+
+1. **版式句**（三选一，逐字照抄）：
+   - 单格：A full-color manga page, one single panel filling the whole page.
+   - 上下两格：A full-color manga page divided into two vertical panels (top
+     and bottom) with a clear black border and a thin white gutter between them.
+   - 上中下三格：A full-color manga page divided into three panels stacked top
+     to bottom, with clear black borders and thin white gutters.
+   一页 1~3 格，默认单格或两格。**不许四格五格，不许左右并排两格**。三格页
+   **每一格都必须是中景或特写**——出现全身 / 远景 / 空镜，那一格的人就会掉成
+   幼态、跟别的格不是同一个人。
+
+2. **Global character design:** 一段，写清发型发色（含发饰）、瞳色、整套衣服
+   （上衣 / 领子与领结 / 裙子或裤子 / 袜子 / 鞋，每件都带颜色）。**每页逐字
+   照抄同一段**；换装页就改这一页的 Global（写进格子里会退化成「一整条连衣裙」）。
+   发带写成明确形态：a plain wide cream cloth headband, no bow。
+
+3. **逐格描述**：一格一句到两句，用 `Panel 1 (top panel): ` /
+   `Panel 2 (bottom panel): ` 开头。
+   - 顺序：景别 → 这一下在做什么 → 表情（只写脸上看得见的大件：眼睛、嘴、脸红）
+     → 环境两三样东西；
+   - 一格只写一个定格动作，写成摆得出来的姿态（`sitting at the desk with a
+     pencil in her right hand`），不要写「正要 / 准备 / 慢慢地」；
+   - 同一件道具、同一个位置跨页出现时，用同一句话写回来。
+
+4. **气泡与文字**：这一页有几句话就写几个气泡，按说话顺序从左上到右下：
+   A small round speech bubble next to her says "我回来啦…".
+   台词用中文，一句不超过 10 个字；说话人不同就写清位置（`next to her` /
+   `above her head`）。每页最后必须收一句：
+   Only these speech bubbles: "…". No other text, no narration boxes, no sound
+   effects.
+   这一页一句台词都没有时，写 No text anywhere on this page.（不写它会自己
+   编日文台词、加爱心符号）。
+
+5. **页尾一句氛围**：光从哪来、什么颜色、整体气氛。
+
+【硬规则】
+- **禁 mirror / reflection**：不写镜子、倒影、玻璃反光里的人（写了会出现两个她）。
+- **禁贴脸级微细节**：不写「嘴角一点酱汁」「发丝粘在脸上」这种小到画不准的东西。
+- 不写爱情线、不写身体接触（牵手、搂抱、贴脸、靠肩）；兄妹日常只写一起做事、
+  互相照应。不要 NTR、不要骨科暗示。
+- 相邻两页不许是同一件事；一页只发生一件事，剧情靠翻页推进。
+- 躺着盖被子写 under a blanket up to her shoulders, only her head and arms
+  visible above the blanket。
+- Global 里没写过的人，不许出现在画面里。"""
+
+
+def _moss_nl_system(pages, safe_mode=False):
+    """moss 档的 system：一份独立的自然语言提示词（不套 `_SYSTEM_TMPL`）。
+
+    为什么不走 krea2 那套「切块改写」：那一档和 V3 共用剧本契约（`气泡:` 还在、
+    还要贴字），只换 `画面:` 的写法；这一档连契约都换了（一页一段、无气泡行、
+    无阶段二），在标签版模板上切十几刀比另立一份更难维护。
+    """
+    text = _MOSS_NL_SYSTEM.replace("__PAGES__", str(pages))
+    if safe_mode:
+        text = text + "\n\n" + _SAFE_MODE_SECTION
+    return text
+
+
 # 视角三档的文案表（2026-10-22 加第三档）。
 #
 # 一档 = 一整套「跟机位有关」的文案，共 8 组。**为什么要成表而不是各处 if**：
@@ -3412,6 +3510,10 @@ def _system_prompt(panels, no_search=False, pov_mode="pov", safe_mode=False):
     各档共用的部分（规范正文、格数、长度、禁用词、颜色规则）一个字不动——
     换模式只是换机位口径，**不是放宽画面质量要求**。
     """
+    if pov_mode in _MOSS_NL_MODES:
+        # moss 档（2026-12-13）：整份独立提示词，不套标签版模板（契约不同，
+        # 见 `_moss_nl_system`）。放最前面，省掉后面所有占位符替换。
+        return _moss_nl_system(panels, safe_mode=safe_mode)
     text = _SYSTEM_TMPL
     text = text.replace("__TOOLS__",
                         _NO_SEARCH_SECTION if no_search else _TOOLS_SECTION)
@@ -3734,6 +3836,47 @@ def _k2_check_nl(text):
     return True, ""
 
 
+_MOSS_NL_MIN_CHARS = 300   # 一页提示词（版式 + Global + 逐格 + 气泡 + 氛围）远不止这个长度
+_MOSS_NL_CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+_MOSS_NL_QUOTED = re.compile(r'"[^"]*"')
+
+
+def _moss_nl_check(text, pages):
+    """moss 档的结构判据：只看「能不能直接送生图」，不判标签语义。
+
+    三条：页数对得上、每页 `画面:` 够长（不是一句话糊过去的标签串）、引号外
+    没有中文（中文只允许出现在台词引号里，漏出去会被生图当成噪声）。跟 krea2
+    档同一个理由：标签判据拿句子喂进去会满屏误报，模型为了讨好判据会把提示词
+    拆回标签，正好把这一档写废。
+    """
+    _, got = comic.parse_script_text(text)
+    if len(got) != pages:
+        return False, ("只解析到 %d 页，要求 %d 页——每一页都要以 `## 第 N 页` "
+                       "开头，页内只有一行 `画面:`" % (len(got), pages))
+    short, cjk = [], []
+    for p in got:
+        s = (p.get("scene") or "").strip()
+        if len(s) < _MOSS_NL_MIN_CHARS:
+            short.append(p["no"])
+            continue
+        # 引号外出现中文 = 两个问题都算：要么把 `气泡:` / `标签:` 写进了画面，
+        # 要么旁白漏成了中文。生图只认英文，中文漏出去会变成噪声字块。
+        if _MOSS_NL_CJK.search(_MOSS_NL_QUOTED.sub("", s)):
+            cjk.append(p["no"])
+    why = []
+    if short:
+        why.append("这些页的 `画面:` 太短（%s）：必须把版式句 + Global character "
+                   "design + 逐格描述 + 气泡与收尾句 + 氛围句一次写全"
+                   % "、".join(short[:8]))
+    if cjk:
+        why.append("这些页的 `画面:` 在引号外出现了中文（%s）：中文只许写在台词"
+                   "引号里，其余全部是英文（`气泡:` / `标签:` 这类字段也不要写）"
+                   % "、".join(cjk[:8]))
+    if why:
+        return False, "；".join(why)
+    return True, ""
+
+
 def check(text, panels, brief="", pov_mode="pov"):
     """按契约 + 标签库校验剧本，返回 (是否合格, 问题描述)。
 
@@ -3757,6 +3900,10 @@ def check(text, panels, brief="", pov_mode="pov"):
     每格要视角标签 / 多人只写一套外貌 / solo 冲突 / 女女向用错 pov / 视角行
     对不上）。其余判据照旧——自由视角是放宽机位，不是放宽画面质量。
     """
+    if pov_mode in _MOSS_NL_MODES:
+        # moss 档（2026-12-13）：一页一段自然语言、没有 `气泡:` / `标签:` 行，
+        # 通用契约（每格必须有气泡和旁白）在它身上不成立。只做结构判据。
+        return _moss_nl_check(text, panels)
     ok, why = comic_writer._validate(text, panels)
     if not ok:
         return False, why
@@ -4067,7 +4214,7 @@ def write_script(brief, panels=3, character="", provider=None, model=None,
     # krea2 档写死不查库（2026-12-12）：查库搜的是 booru 标签，这一话写的是英文
     # 句子，查到的词一个也用不上，只会白烧十几轮额度。前端也把那个勾选藏了，
     # 这里再挡一道手搓请求。
-    if pov_mode in _K2_MODES:
+    if pov_mode in _K2_MODES or pov_mode in _MOSS_NL_MODES:
         no_search = True
 
     # provider 留空 = 用「当前全局生效的那家」（管理页可热更新的默认 provider）。
@@ -4081,13 +4228,17 @@ def write_script(brief, panels=3, character="", provider=None, model=None,
     if no_search:
         max_rounds = min(max_rounds, NO_SEARCH_ROUNDS)
 
+    user_msg = comic_writer._user_prompt(brief, panels, character, prev,
+                                         prev_outfit_text)
+    if pov_mode in _MOSS_NL_MODES:
+        # 这一档的「格」= 页（一页一张图），需求里那行「格数：N」改成「页数：N」，
+        # 免得模型把页再拆成格去写（拆了页数就对不上了）。
+        user_msg = user_msg.replace("格数：", "页数：")
     base = [
         {"role": "system", "content": _system_prompt(panels, no_search=no_search,
                                                      pov_mode=pov_mode,
                                                      safe_mode=safe_mode)},
-        {"role": "user", "content": comic_writer._user_prompt(brief, panels,
-                                                              character, prev,
-                                                              prev_outfit_text)},
+        {"role": "user", "content": user_msg},
     ]
     # 回炉时只带「上次交出的剧本 + 错因」，不带工具中间结果——那些加起来几万字，
     # 带进下一轮会把上下文顶爆，而它们对改稿没有帮助（错因已经说清了）。
@@ -4120,9 +4271,13 @@ def write_script(brief, panels=3, character="", provider=None, model=None,
             log.warning("[comic-agent] 第 %d 稿没交出正文", attempt)
             if no_search:
                 feedback = [{"role": "user", "content":
-                             "你上一轮**没有交剧本**。这一轮请立刻输出完整剧本"
-                             "（每一格都要有 `画面:` 和 `气泡:`，只输出剧本本"
-                             "身），不要再输出工具调用——这次没有工具可调。"}]
+                             ("你上一轮**没有交剧本**。这一轮请立刻输出完整剧本"
+                              "（每一页都要有 `## 第 N 页` 和一行 `画面:`，"
+                              "只输出剧本本身），不要再输出工具调用——这次"
+                              "没有工具可调。" if pov_mode in _MOSS_NL_MODES else
+                              "你上一轮**没有交剧本**。这一轮请立刻输出完整剧本"
+                              "（每一格都要有 `画面:` 和 `气泡:`，只输出剧本本"
+                              "身），不要再输出工具调用——这次没有工具可调。")}]
             else:
                 feedback = [{"role": "user", "content":
                              "你上一轮只顾着查标签库，**没有交剧本**。这一轮请立刻输出"

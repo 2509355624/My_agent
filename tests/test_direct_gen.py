@@ -123,6 +123,25 @@ class ChannelParseTest(unittest.TestCase):
                 self.assertEqual(_pc(text),
                                  (skill, desc))
 
+    def test_anima_new_channels_parseable(self):
+        """2026-12-11 留下的 ae/mh + 既有 q/guangrun：原话点名必须锁住，
+        不能被裸 `anima` 当三档兜底吃成 hd_3_clear（群 233 实录：点 AE 跑了
+        HD3-Clear）。id 原名 / 空格写法 / 中文点名词都要认。
+        """
+        for text, skill, desc in (
+                ("anima-ae 少女", "anima-ae", "少女"),
+                ("anima ae 少女", "anima-ae", "少女"),
+                ("anima-mh 少女", "anima-mh", "少女"),
+                ("anima mh 少女", "anima-mh", "少女"),
+                ("anima-q 少女", "anima-q", "少女"),
+                ("q版 少女", "anima-q", "少女"),
+                ("anima q版 少女", "anima-q", "少女"),
+                ("anima-guangrun 少女", "anima-guangrun", "少女"),
+                ("anima光润 少女", "anima-guangrun", "少女"),
+                ("光润 少女", "anima-guangrun", "少女")):
+            with self.subTest(text=text):
+                self.assertEqual(_pc(text), (skill, desc))
+
     def test_all_ten_krea2_channels_are_parseable(self):
         """krea2 系 10 条（2026-10-08 拆 5 条 → 10-09 加 3 条 → 10-10 加 写实/通用）：
         全名和夹空格两种写法都要认。

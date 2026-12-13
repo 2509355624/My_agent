@@ -374,6 +374,53 @@ class ComicScriptApiTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(self.tmp, "C20261011-01",
                                                     "prev.txt")))
 
+    def _mk_ep(self, name, said, parent=""):
+        d = os.path.join(self.tmp, name)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "script.md"), "w", encoding="utf-8") as f:
+            f.write("# 标题：%s\n\n## 01\n画面: 1girl, solo\n气泡: （女）%s\n标签1: 旁白\n"
+                    % (name, said))
+        if parent:
+            with open(os.path.join(d, "prev.txt"), "w", encoding="utf-8") as f:
+                f.write(parent + "\n")
+        return d
+
+    def test_prev_chain_walks_parents(self):
+        """接整条线（2026-12-13）：顺着 prev.txt 往上追，更早几集的前情也要在。
+
+        原来只读直接上一集，第三集看不到第一集讲什么；连载需求下这是硬伤。
+        """
+        self._mk_ep("C20261101-01", "第一集台词")
+        self._mk_ep("C20261101-02", "第二集台词", "C20261101-01")
+        self._mk_ep("C20261101-03", "第三集台词", "C20261101-02")
+        with mock.patch.object(comic_api, "_COMICS_ROOT", self.tmp), \
+             mock.patch.object(comic_agent, "write_script",
+                               return_value=GOOD_SCRIPT) as m:
+            d = self._post(prev="C20261101-03")
+            self._wait(d["job"])
+        prev = m.call_args.kwargs.get("prev")
+        for said in ("第一集台词", "第二集台词", "第三集台词"):
+            self.assertIn(said, prev)
+        # 时间顺序：最早那集排在前面，并带集号锚
+        self.assertIn("### 第 1 集", prev)
+        self.assertLess(prev.index("第一集台词"), prev.index("第三集台词"))
+        # 画面行同样不能因为上溯而漏进来
+        self.assertNotIn("1girl, solo", prev)
+
+    def test_prev_chain_survives_cycle(self):
+        """prev.txt 被手改成环时不能死循环：每个任务只看一次，读完就停。"""
+        self._mk_ep("C20261102-01", "环甲", "C20261102-02")
+        self._mk_ep("C20261102-02", "环乙", "C20261102-01")
+        with mock.patch.object(comic_api, "_COMICS_ROOT", self.tmp), \
+             mock.patch.object(comic_agent, "write_script",
+                               return_value=GOOD_SCRIPT) as m:
+            d = self._post(prev="C20261102-02")
+            self._wait(d["job"])
+        prev = m.call_args.kwargs.get("prev") or ""
+        self.assertIn("环乙", prev)
+        self.assertIn("环甲", prev)
+        self.assertEqual(1, prev.count("环甲"))
+
     def test_unknown_prev_falls_back_to_plain_episode(self):
         with mock.patch.object(comic_api, "_COMICS_ROOT", self.tmp), \
              mock.patch.object(comic_agent, "write_script",
@@ -1070,7 +1117,8 @@ class ComicRenderOptsApiTest(unittest.TestCase):
         d = r.get_json()
         self.assertTrue(d["ok"])
         self.assertFalse(d["saved"])
-        self.assertEqual(len(d["opts"]["loras"]), 6)
+        # anima-line 模板 2026-12-13 改成 4 条（删 star cat/reina、双 detailer 拆成一条 0.15）
+        self.assertEqual(len(d["opts"]["loras"]), 4)
         self.assertEqual(d["opts"]["base"]["sampler_name"], "er_sde")
         self.assertEqual(d["resources"]["loras"], self.res["loras"])
 

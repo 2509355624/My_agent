@@ -1862,9 +1862,10 @@ def enqueue(target, target_id, workflow, skill=None, nai_i2i=None, prompt=None,
                   reply_to=reply_to, at_user=at_user,
                   i2i_src=i2i_src, i2i_name=i2i_name,
                   anima_draw=anima_draw, lock_key=key, owner=owner)
-        # 优先票（2026-11-11 漫画台「独占通道」）：worker 拿锁时登记优先票，
-        # 排到所有已排队普通票前面（见 comfy_gate.hold 的 priority 说明）。
-        # 只影响独木桥顺序，不改变任何出图行为；QQ / 群友路径不传，恒 False。
+        # `priority`（2026-11-11 漫画台「独占通道」，2026-12-13 收窄语义）：
+        # 只表示「绕过每会话在途上限，允许一次性把一批格全推上队列」，**不再
+        # 影响排队顺序**（`comfy_gate` 的 `!` 优先票已下线）。QQ / 群友路径
+        # 不传，恒 False。
         job.priority = bool(priority)
         # 网页端托管的任务号（2026-12-05）：跑图台 / 工作台的 `_JOBS` 自己会
         # 重建这张单，队列层的恢复流程看到这个号就跳过，避免恢复两遍。

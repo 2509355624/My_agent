@@ -112,17 +112,17 @@ LAYOUTS = {
         "equal panels in the bottom row, all separated by thin white gutters.",
         ["Top panel", "Middle left panel", "Middle right panel",
          "Bottom left panel", "Bottom right panel"],
-        "上一下四五格：上面一个大画面，中下各两格放反应（四小格 512 宽，带台词首选）",
+        "上一下四五格：上面一个大画面，中下各两格放反应（四小格 448 宽，带台词首选）",
     ),
     # 2026-10-31 晚：六格「上二下四」——**新的默认六格**。
     #
-    # 为什么换掉 3×2：3×2 是六格等分（每格 341×768，各占 16.7%），两处吃亏：
+    # 为什么换掉 3×2：3×2 是六格等分（每格 298×672，各占 16.7%），两处吃亏：
     #   ① 版面没有重心，六格同权，读起来像幻灯片而不是漫画（面积就是阅读停留
     #      时间，等权等于告诉读者「这六格一样重要」，等于没告诉）；
-    #   ② 格宽 341 是文字临界区，气泡+旁白要合计压到 20 字，比 512 少一半余量。
+    #   ② 格宽 298 是文字临界区，气泡+旁白要合计压到 17 字，比 448 少一半余量。
     #
-    # 上二下四把上排两格做成 512×768（各 25%），下排四格 512×384（各 12.5%）：
-    #   · 格宽全部 512 = 2×2 的规整格，台词预算不砍；
+    # 上二下四把上排两格做成 448×672（各 25%），下排四格 448×336（各 12.5%）：
+    #   · 格宽全部 448 = 2×2 的规整格，台词预算不砍；
     #   · 面积拉开 2 倍，主次一眼看得出来（差 1.2 倍是看不出的，反而显乱）；
     #   · 全是规整矩形，模型对「上排两等分 / 下排两行两等分」服从度高。
     #
@@ -134,9 +134,14 @@ LAYOUTS = {
         ["Top left panel", "Top right panel",
          "Middle left panel", "Middle right panel",
          "Bottom left panel", "Bottom right panel"],
-        "上二下四六格：上排两格建场（各 25%），下排四格连打反应（各 12.5%，512 宽不减字数）",
+        "上二下四六格：上排两格建场（各 25%），下排四格连打反应（各 12.5%，448 宽不减字数）",
     ),
 }
+
+# 2026-12-12 起编剧合同只暴露这三套版式：single 单格 / 2h 上下两格 / 3h 上中下三格。
+# 上面 LAYOUTS 里的 3t / 2x2 / 3x2 / 3t2b / 1t2m2b / 2t4b 常量保留给旧档兼容，
+# 不再写给编剧看、也不出现在可选清单里。
+WRITER_LAYOUTS = ("single", "2h", "3h")
 
 # 画风预设（`--style` 可以直接传这些名字）
 # ⚠️ 只放「画法 + 光照类型 + 色调 + 气质」，**不放具体环境**——写进
@@ -278,10 +283,11 @@ def _cols(text):
     return "three columns"
 
 # ── 画布几何（§15 `abs_centralized` / `yxyx`）─────────────────
-# 1024×1536（与 `moss_api.WIDTH/HEIGHT` 必须一致），原点在画布中心，
-# x 向右、y 向下 → x∈[-512,512]、y∈[-768,768]。
-# 换尺寸必须同步改这两个数，否则 bbox 会整体偏移。
-_CANVAS_W, _CANVAS_H = 1024, 1536
+# 896×1344（与 `moss_api.WIDTH/HEIGHT` 必须一致），原点在画布中心，
+# x 向右、y 向下 → x∈[-448,448]、y∈[-672,672]。
+# 换尺寸必须同步改这两个数，否则 bbox 会整体偏移。12-12 从 1024×1536 统一降下来，
+# 下面的版式/字数预算都按 896 宽写的。
+_CANVAS_W, _CANVAS_H = 896, 1344
 _HX, _HY = _CANVAS_W // 2, _CANVAS_H // 2
 # 三分版的上下切点：按画布高度算，不写死（1536 时代写死过 -256/256）
 _TQ = _HY // 3
@@ -301,12 +307,16 @@ LAYOUT_BOXES = {
 def _thirds():
     """横向三等分的两个切点（画布中心为原点）。
 
-    单独算成函数而不是写死 `-171 / 170`：换尺寸时 `_HX` 变了，这里跟着走，
-    不用再去改一串魔数。1024 宽下是 -171 / 170（三段 341/341/342）。
+    单独算成函数而不是写死切点：换尺寸时 `_HX` 变了，这里跟着走，不用再去
+    改一串魔数。宽度除不尽 3 时把余数摊给前几列（最多差 1 像素，不然格线
+    一眼就歪）。896 宽下三段是 299/299/298。
     """
-    step = (2 * _HX) // 3
-    a = -_HX + step
-    return a, a + step
+    total = 2 * _HX
+    base, rem = divmod(total, 3)
+    w1 = base + (1 if rem >= 1 else 0)
+    w2 = base + (1 if rem >= 2 else 0)
+    a = -_HX + w1
+    return a, a + w2
 
 
 _C3A, _C3B = _thirds()
@@ -324,36 +334,36 @@ LAYOUT_BOXES["3t2b"] = [
 
 # ── 五格「三层 1+2+2」：横向全部满宽切半，纵向三等分 ──────────────
 # 纵向切点同样按画布高度算，不写死 -256 / 256（换尺寸时自动跟）。
-_TH3 = (2 * _HY) // 3          # 1024 宽 × 1536 高时 = 512
+_TH3 = (2 * _HY) // 3          # 896 宽 × 1344 高时 = 448
 _Y1 = -_HY + _TH3              # -256
 _Y2 = _Y1 + _TH3               #  256
 LAYOUT_BOXES["1t2m2b"] = [
-    [-_HY, -_HX, _Y1, _HX],    # 上：1024×512 大格
-    [_Y1, -_HX, _Y2, 0],       # 中左：512×512
-    [_Y1, 0, _Y2, _HX],        # 中右：512×512
-    [_Y2, -_HX, _HY, 0],       # 下左：512×512
-    [_Y2, 0, _HY, _HX],        # 下右：512×512
+    [-_HY, -_HX, _Y1, _HX],    # 上：896×448 大格
+    [_Y1, -_HX, _Y2, 0],       # 中左：448×448
+    [_Y1, 0, _Y2, _HX],        # 中右：448×448
+    [_Y2, -_HX, _HY, 0],       # 下左：448×448
+    [_Y2, 0, _HY, _HX],        # 下右：448×448
 ]
 
 # ── 六格「上二下四」（默认六格）：纵向二等分，下半区再横向纵向各二等分 ──────
 # 上排两格 512×768（各 25%），下排四格 512×384（各 12.5%）。
 # 面积比 2:1，主次明确；格宽全是 512，所以台词预算和 2×2 一样，不砍字。
 # 行高按画布算不写死 384：换尺寸时自动跟。
-_QM = _HY // 2                 # 1024×1536 时 = 384，下半区单行高度
+_QM = _HY // 2                 # 896×1344 时 = 336，下半区单行高度
 LAYOUT_BOXES["2t4b"] = [
-    [-_HY, -_HX, 0, 0],        # 上左：512×768  ← 建场
-    [-_HY, 0, 0, _HX],         # 上右：512×768  ← 建场
-    [0, -_HX, _QM, 0],         # 中左：512×384  ← 反应 1
-    [0, 0, _QM, _HX],          # 中右：512×384  ← 反应 2
-    [_QM, -_HX, _HY, 0],       # 下左：512×384  ← 反应 3
-    [_QM, 0, _HY, _HX],        # 下右：512×384  ← 反应 4
+    [-_HY, -_HX, 0, 0],        # 上左：448×672  ← 建场
+    [-_HY, 0, 0, _HX],         # 上右：448×672  ← 建场
+    [0, -_HX, _QM, 0],         # 中左：448×336  ← 反应 1
+    [0, 0, _QM, _HX],          # 中右：448×336  ← 反应 2
+    [_QM, -_HX, _HY, 0],       # 下左：448×336  ← 反应 3
+    [_QM, 0, _HY, _HX],        # 下右：448×336  ← 反应 4
 ]
 
 
 def layout_min_width(layout):
     """该版式**最窄那一格**的像素宽度；版式不存在返回 0。
 
-    文字容量跟格宽走、不跟格数走：512 宽的格能稳放 11~12 字，341 宽就得压到
+    文字容量跟格宽走、不跟格数走：448 宽的格能稳放 10~11 字，298 宽就得压到
     「气泡+旁白合计 ≤20 字」。这个数直接从 bbox 算，不靠人工维护一张
     「哪个版式放多少字」的表——以后加新版式自动就跟上了。
     """
@@ -380,10 +390,9 @@ _SYSTEM = """你是漫画编剧，也负责把每一页写成**生图模型能�
   "style": "画风串（英文，见下）",
   "cast": {"角色名": "英文外形串", "另一个角色": "…"},
   "pages": [
-    {"n": 1, "layout": "2t4b",
+    {"n": 1, "layout": "2h",
      "plan": {"key_panel": 1,
-              "shots": ["wide shot", "medium shot", "close-up",
-                        "medium close-up", "close-up", "extreme close-up"]},
+              "shots": ["wide shot", "close-up"]},
      "scene": "英文场景串",
      "panels": [{"desc": "英文画面描述",
                  "bubbles": ["第一条台词", "第二条台词"],
@@ -413,9 +422,8 @@ positive 提示词是英文的，中途夹一段中文会让光照描述被截�
 **plan**（每页一条，**必须写在 scene 和 panels 之前**）：
   先想清楚整页怎么走，再动笔写每一格。这是防止「整页全画中景、一点都不起落」的唯一手段——
   逐格局部决策必然产出一模一样的构图。三个键：
-  - `key_panel`：这一页的**视觉重心**是第几格。必须是面积最大的那一格
-    （2t4b 是第 1 或第 2 格；1t2m2b 固定是第 1 格；3t2b 是第 4 或第 5 格；
-    3x2 任选；2x2 任选）。
+  - `key_panel`：这一页的**视觉重心**是第几格。三套版式每格都是满宽，
+    哪格画面最贵就标哪格。
     整页最贵的那个画面放这里。
   - `shots`：每格的景别，英文，**长度必须等于格数**，按顺序对应。
     相邻两格不许同景别，整页至少三档（close-up / medium shot / wide shot）。
@@ -437,7 +445,7 @@ positive 提示词是英文的，中途夹一段中文会让光照描述被截�
    ✗ `completely nude`（模型照样会把前面那件衣服画回来）
    ✗ `her cardigan pushed aside`（"推在一边"在模型眼里还是穿着）
 这是 2026-11-12 修「前面露出来了、后面又遮回去」的核心手段：**每一格自己钉住**，
-不要指望 state 那一句话管五格。
+不要指望 state 那一句话管整页。
 
 **跨页也要接住**：上一页最后一格如果是裸的，这一页第一格的 `state` 必须从
 「已经裸着」起算，`desc` 同样要写 `no <衣服>`；反过来，穿衣的戏不许在下一页
@@ -449,13 +457,11 @@ positive 提示词是英文的，中途夹一段中文会让光照描述被截�
 ⚠️ **一页只能一个地点**。格与格之间是**同一空间里的连续瞬间**，不是过场剪辑。
 剧情要换地点（浴室 → 厨房 → 玄关）就必须换页；一页里写
 `… in the bathroom, then a sunny kitchen` 这种两个场景，模型会把两个地点
-画进同一张图，四格全部串味（2026-10-28 实测：一句话剧本塞 4 格，出了
+画进同一张图，整页全部串味（2026-10-28 实测：一句话剧本塞多格，出了
 浴室+厨房混合背景）。页数给得不够时，宁可只画前几个地点，也不要跨地点压进一页。
 
-**panels**：格数必须和 layout 完全一致：
-  single=1格 / 2h=2格 / 3h=3格 / 3t=3格 / 2x2=4格
-  3t2b=5格 / 1t2m2b=5格
-  2t4b=6格 / 3x2=6格
+**panels**：格数必须和 layout 完全一致，只允许这三套：
+  single=1格（整页一格）/ 2h=2格（上下）/ 3h=3格（上中下）
 
 **desc**（每格）：英文 25~60 词，一到三句，按这个顺序写：
   ① **景别，直接放在第一句开头**：`A close-up of …` / `A wide shot of …` /
@@ -499,7 +505,7 @@ positive 提示词是英文的，中途夹一段中文会让光照描述被截�
 ⑤ **同一个体位连续几格时，靠景别和角度变化推进**，不靠换动作：
    第 1 格 wide 看到两个人怎么叠在一起 → 第 2 格 close-up 手抓着床单 →
    第 3 格 extreme close-up 脸侧过去贴着床垫 → 第 4 格 from behind 看到她的背线和腰。
-   这样五格是同一件事的五个切面，读起来连贯，也不会每格都像换了姿势。
+   这样这几格是同一件事的几个切面，读起来连贯，也不会每格都像换了姿势。
 
 ⑥ **不许一格塞两个体位**。一格一个姿势，换姿势必须有单独一格写过渡
    （`she is already turned onto her side, one knee drawn up`），否则模型会把两个
@@ -520,15 +526,14 @@ positive 提示词是英文的，中途夹一段中文会让光照描述被截�
   要写就写**这一格里身体或动作的一笔**（「凉气窜上来」「手抬到一半」），
   或者干脆留空——留空比写错强。
   字数分两档，**别混用**：
-  · **≤22 字**——只给整页面积最大的那几格用（2t4b 上排两格、1t2m2b 第 1 格、
-    3t 上格、single），这里是给「一段叙述」的位置；
-  · **≤11 字**——其余小格一律短句，小格里塞长旁白会糊成一团。
+  · **≤19 字**——整页满宽格都能用，这里是给「一段叙述」的位置；
+  · **≤11 字**——短旁白一律短句，小格里塞长旁白会糊成一团。
   一页最多一格用长旁白，其余都是短句。
 **sfx**（拟声字）：中文 2~3 字，只在真的有动作声时写，每页最多 1 个。
   能写就写（脚步、水声、翻页），没有就留空。sfx 不占 bubbles/caption 的额度。
   旁白框固定在画面左上、气泡贴在右下并往上叠，三者不会互相打架。
 
-**每页的排版节奏**：一页六格里**至少三格有字、最多空两格**，不要整页空白。
+**每页的排版节奏**：一页里**至少过半格子有字**，不要整页空白。
 但**允许单格无字**——收尾定格、纯视觉冲击的那一格留空更有力。
 留空的那一格，编译时会自动追加 `No speech bubble and no text in this panel`，
 你不用自己写。**你绝对不要在 `desc` 里自己写这句话**——只有真的没有文字的格子
@@ -573,33 +578,17 @@ positive 提示词是英文的，中途夹一段中文会让光照描述被截�
     - 至少一格 `wide shot`（全身 + 环境，人物在画面里可以很小）
     - `key_panel` 那一格写全页信息量最大的画面：全身、双人同框、大情绪或大场面
     - 其余格用 `medium shot` / `medium close-up` 过渡
-    - `2t4b` 的上排两格**不要都写「同一个人同一角度」**：格 1 用 `wide shot`
-      交代人与环境的关系，格 2 给另一个人或环境细节；下排四格才是连续反应
+    - 相邻两格**不要都写「同一个人同一角度」**：一格用 `wide shot`
+      交代人与环境的关系，另一格给另一个人或环境细节、反应
     全部写成中景或胸像 = 整页平，这是最常见的翻车方式。
 
-# 版式选择（配合「这一页画什么」）
+# 版式选择（配合「这一页画什么」）——只允许这三套，不要写其他格数
   single —— 一个很大的情绪画面 / 一个动作的定格
-  2h     —— 一问一答的两拍对话
-  3t     —— 一个主画面 + 底下两个细节特写（手、眼睛、道具）
-  2x2    —— 四个同权瞬间并置（连拍感），节奏快
-  3h     —— 上下三段：三个并列的切面
-  2t4b   —— 上排两格 512×768 建场（谁、在哪、两人什么关系），
-            下排四格 512×384 连打反应。面积 2:1，主次一眼可见。
-  3x2    —— 等分六格（每格 341 宽，各占 16.7%）。**只有真要「六个同权瞬间」
-            才用**：动作分解、表情连拍、多场景并置。别的戏用它会整页平，
-            而且每格字数预算只有 512 格的一半。
-  1t2m2b —— **默认五格**：第 1 格满宽大画面放最贵的一镜，中下四格放反应。
-            四小格宽度和 2x2 一样（512），带台词时首选这个五格。
-  3t2b   —— 单页五格：上排三个窄格（341 宽）快节奏推进，下排两个大格
-            放重头戏。适合「三个短促反应 + 两个大画面」，上排别塞长台词
+  2h     —— 一问一答的两拍对话（上格 → 下格）
+  3h     —— 上下三段：三个并列切面（上格 → 中格 → 下格）
 
-⚠️ 文字容量跟着**格宽**走，不跟格数走（窄格塞满长台词会开始漏字）：
-  · 512 宽（2x2 全部、2t4b 全部六格、1t2m2b 四小格、3t2b 下排、3t 下排）：
-    每条气泡 ≤11 字（最多两条），旁白 ≤11 字
-  · 341 宽（3x2 全部六格、3t2b 上排三格）：**气泡+旁白合计 ≤20 字**，
-    这种格子只放一条短气泡，不要开第二条
-  · 1024 宽（1t2m2b 第 1 格、3t 上格、3h 全部）：旁白可以写到 22 字，
-    气泡仍按条算（最多两条、每条 ≤11 字）
+⚠️ 三套版式每格都是 896 宽：每条气泡 ≤10 字（最多两条），旁白 ≤19 字；
+   窄格才需要压字数，这三套里没有窄竖条。
 
 # 故事怎么写（这一页要让人想翻下一页）
 
@@ -609,16 +598,16 @@ positive 提示词是英文的，中途夹一段中文会让光照描述被截�
 3. **这一页结束时什么变了**——关系、处境、认知，至少变一样。
    什么都没变＝这一页白画。
 
-格数不是画面数，是**节拍数**。五格/六格按这条线走：
+格数不是画面数，是**节拍数**。按这条线走：
 
   建场 → 诱发 → 升级 → 转折 → 收束
 
-  · **建场**：谁在哪、气氛对不对。前情多的时候这里用长旁白（≤22 字）。
+  · **建场**：谁在哪、气氛对不对。前情多的时候这里用长旁白（≤19 字）。
   · **诱发**：一个东西出现了——一句话、一个动作、一件物品、一个人。
   · **升级**：反应比上一拍更过一点（语气、两人的距离、手上的动作）。
   · **转折**：读者以为的 A 其实是 B。**这一拍不能省**，省了整页就是平铺直叙。
   · **收束**：停在「刚落地」或「还没完」的画面上。
-  六格时把「升级」拆成两拍，**不是多加一个收束**。
+  格数少时把「升级」并入「转折」，**不是多加一个收束**。
 
 **每一格都必须推进**：读者看完这格，要多知道一件事、或多感觉到一层情绪。
 判断方法：把这格的台词和上一格对调，故事完全一样 → 这格是废格，换一个节拍。
@@ -629,7 +618,7 @@ positive 提示词是英文的，中途夹一段中文会让光照描述被截�
 
 用户给的是**一个场景**，不是**一段剧情**。所以：
 
-- **五格画的是同一件事、同一个时间点的五个切面**：谁在看、看的是哪里、
+- **每格画的是同一件事、同一个时间点的几个切面**：谁在看、看的是哪里、
   身体什么反应、什么表情、什么东西进了画面。
 - **绝对不要在一页里讲完起承转合**。不要「先是……然后……接着……最后……」。
   读者看完这一页应该像看**一组连拍**，而不是看一段动画。
@@ -706,24 +695,16 @@ positive 提示词是英文的，中途夹一段中文会让光照描述被截�
   "style": "cool blue dusk light from behind the platform roof, long shadows on the concrete, warm lamp glow on one side",
   "cast": {"woman": "a young woman in her early twenties with short black hair tucked behind one ear, a grey blazer, a red scarf"},
   "pages": [
-    {"n": 1, "layout": "1t2m2b",
+    {"n": 1, "layout": "2h",
      "plan": {"key_panel": 1,
-              "shots": ["wide shot", "medium close-up", "close-up",
-                        "extreme close-up", "medium shot"]},
+              "shots": ["wide shot", "close-up"]},
      "scene": "a rural bus stop at dusk, a rusted timetable board, one wooden bench, dry grass and a leaning utility pole at the roadside",
      "panels": [
        {"desc": "A wide shot of {woman} sitting alone on a wooden bench at a rural bus stop at dusk, seen from the side at eye level, a rusted timetable board behind her and dry grass bending in the wind at the roadside",
-        "bubbles": [], "sfx": "",
-        "caption": "末班车晚了四十分钟，站牌上的时刻表还是去年。"},
-       {"desc": "A medium close-up of {woman} lifting her head toward the road, her short black hair moving in the wind, the red scarf loose at her throat, warm dusk light on one side of her face, shot at eye level",
         "bubbles": ["总算来了。", "……不是这班。"], "sfx": "",
-        "caption": ""},
-       {"desc": "A close-up of {woman} looking down at her own hands in her lap, fingers tightening around a folded paper ticket, the grey blazer sleeve wrinkled, no other hands in frame, shot from above",
-        "bubbles": ["你先上吧。"], "sfx": "", "caption": ""},
-       {"desc": "A close-up of the expired ticket in her palm, the printed date faded and the corner torn, her thumb pressing the fold flat, cold blue shadow across her knuckles, shot from above",
-        "bubbles": [], "sfx": "", "caption": "票是去年的。"},
-       {"desc": "A medium shot of {woman} still sitting on the bench as the bus pulls away behind her, red tail lights shrinking, her head turned away from the camera, dry grass in the foreground at eye level",
-        "bubbles": [], "sfx": "", "caption": ""}
+        "caption": "末班车晚了四十分钟，站牌上的时刻表还是去年。"},
+       {"desc": "A close-up of {woman} looking down at her own hands in her lap, fingers tightening around a folded paper ticket, the grey blazer sleeve wrinkled, the expired ticket in her palm, the printed date faded and the corner torn, her thumb pressing the fold flat, cold blue shadow across her knuckles, shot from above",
+        "bubbles": ["你先上吧。"], "sfx": "", "caption": "票是去年的。"}
      ]}
   ]
 }
@@ -759,7 +740,7 @@ _FRONTMATTER_RE = re.compile(r"^\s*---\s*\n.*?\n\s*---\s*\n", re.S)
 # 真人写实 + §7 毛孔基底 + 负面池封杀 `anime / 2d / cel shading`）、固定采样点
 # （640×960 / 25 步 / cfg 3.5 / SLG 空）与我们这件事**正面冲突**：
 # 编剧只写一句英文画面描述，画风串由 `_CEL_LOCK`/`STYLES` 注入，参数由
-# `moss_api` 固定成 1024×1536 / 8 步 / cfg 3 / SLG 22。
+# `moss_api` 固定成 896×1344 / 25 步 / cfg 3.5 / SLG 22。
 #
 # 2026-10-28 查证：注入后实测的 spec 里没有出现 photoreal / pore / film grain /
 # 640 / 960（13 篇历史 spec 逐个扫过），说明 `_SYSTEM` 的优先级那句已经兜住了一部分。
@@ -903,10 +884,10 @@ def _user_brief(brief, pages, style, ratio, layout="", prev="", prev_scene="",
                          "这是用户点名的版式，**不许换、不许多给或少给格子**。"
                          % (layout, n_cells, lay[2]))
             mw = layout_min_width(layout)
-            if mw and mw < 512:
-                # 341 宽的窄格：21 字以上就开始漏字，逼它把重点放回画面
+            if mw and mw < _HX:
+                # 298 宽的窄格：18 字以上就开始漏字，逼它把重点放回画面
                 lines.append("⚠️ 这个版式最窄的格子只有 **%d 像素宽**：气泡和旁白"
-                             "**合计 ≤20 字**，宁可少写，把信息量交给画面。" % mw)
+                             "**合计 ≤17 字**，宁可少写，把信息量交给画面。" % mw)
             # 单页 / 多页 说两种完全不同的话（2026-11-03 用户拍板）。
             #
             # 原来这里无条件写「一格推进一拍，读完是一段完整的小故事」——
@@ -988,8 +969,8 @@ def hard_issues(spec, brief=""):
 
     三类判据（用户点名）：
       1. 结构硬伤：动作未覆盖、景别 <3 档、格数不对
-      2. 文字超限：气泡 >11 字、旁白 >22 字（零错字区，超了会漏字乱序）
-      3. 套路化：五格景别永远是同一个顺序（模板排列，不是按内容规划）
+      2. 文字超限：气泡 >11 字、旁白 >19 字（零错字区，超了会漏字乱序）
+      3. 套路化：每格景别永远是同一个顺序（模板排列，不是按内容规划）
 
     返回 `[(类别, 说明), ...]`；空列表 = 没有硬伤。
     """
@@ -1013,7 +994,8 @@ def hard_issues(spec, brief=""):
         plan = p.get("plan") if isinstance(p.get("plan"), dict) else {}
         shots = [str(s or "").strip().lower() for s in (plan.get("shots") or [])]
         levels = {s for s in shots if s}
-        if len(levels) < 3:
+        need = min(3, want)  # 单格免档数；两格至少两档；三格及以上至少三档
+        if len(levels) < need:
             out.append(("结构", "第 %s 页景别只有 %d 档，整页会平"
                         % (n, len(levels))))
         for k in range(1, len(shots)):
@@ -1101,7 +1083,7 @@ def check(spec):
         lay = p.get("layout") or ""
         if lay not in LAYOUTS:
             issues.append("第 %s 页 layout「%s」不认识（可用 %s）"
-                          % (n, lay, "/".join(LAYOUTS)))
+                          % (n, lay, "/".join(WRITER_LAYOUTS)))
             continue
         want = len(LAYOUTS[lay][1])
         # plan 校验（只报不拦）：没有 plan 的页基本就是「逐格局部决策」，
@@ -1121,7 +1103,8 @@ def check(spec):
                         issues.append("第 %s 页 plan.shots 第 %d、%d 格景别相同（%s）"
                                       % (n, k, k + 1, norm[k]))
                 levels = {s for s in norm if s}
-                if len(levels) < 3:
+                need = min(3, want)
+                if len(levels) < need:
                     issues.append("第 %s 页 plan.shots 只有 %d 档景别，整页会平"
                                   % (n, len(levels)))
         panels = p.get("panels") or []
@@ -1514,7 +1497,7 @@ def write(brief, pages=4, style="", ratio="1024x1536", provider=None,
     if progress:
         progress("编剧开始")
     # 输出预算按页数给：接了 SKILL.md 之后每格 desc 会写得更细（规范要求
-    # desc 25~60 词、scene 15~40 词），一页 2×2 四格的 JSON 约 800 token。
+    # desc 25~60 词、scene 15~40 词），一页三格的 JSON 约 800 token。
     # 不显式开口子就会被服务端默认上限截在半句话上 → JSON 解析直接失败，
     # 白烧一次调用。同 `comic_story.write_story` 的口径。
     budget = max(4096, int(pages) * 900)

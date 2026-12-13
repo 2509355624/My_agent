@@ -590,6 +590,10 @@
 
 <script>
 let TASK = null;          // 任务 id（C<日期>-<序号>）
+// 当前任务用的创作口径（2026-12-13）：moss 档的任务不出气泡、不挂补正，
+// 界面上那两组按钮要藏掉。来源只有两个——status 的 pov_mode，和编剧完成时的
+// pov_mode；下拉框本身不算（用户可以点着玩，但正在看的那本是钉死的）。
+let TASK_POV_MODE = '';
 
 // 内容补正报告的总开关（2026-12-10 用户：「内容补正隐藏掉，我不需要看到」）。
 // 改成 true 就把整块 diff 放回来，用于排查补正到底改了什么——平时保持 false。
@@ -765,7 +769,7 @@ function restoreSafeMode() {
 // 静默停在旧档，看起来像这次没生效。换键 = 一次性回到新默认。
 const LS_POV_MODE = 'comic_pov_mode_v3';
 
-const POV_MODES = ['pov', 'pov_v3', 'pov_multi', 'free', 'third'];
+const POV_MODES = ['pov', 'pov_v3', 'pov_v3_k2', 'moss_nl', 'pov_multi', 'free', 'third'];
 const DEFAULT_POV_MODE = 'pov_v3';
 const LS_SILVER_MODE = 'comic_silver_mode';
 
@@ -790,6 +794,8 @@ function rememberPovMode() {
   const HINT = {
     pov: 'POV 第一人称原版（留档对照，界面已不可选）：镜头＝观众的眼睛，画面里只有女主',
     pov_v3: 'POV 第一人称 V3：镜头＝观众的眼睛，每格只有一位女主；可写多女主名册，这一格看妹妹、下一格看闺蜜，靠翻页换人、旁白转场',
+    pov_v3_k2: 'krea2 自然语言档：机位规则照 V3，但每格「画面」写成整段英文句子（krea2 吃句子不吃标签）；画风卡 / 角色卡 / 场景卡 / 机位句要逐字复用，只有动作和光影能变。这一档只画 krea2 画风，出图请选 krea2-动漫 渠道',
+    moss_nl: 'MOSS 自然语言档：一页一张图，每页「画面」是一整段英文（版式句 + Global 角色设定 + 逐格描述 + 气泡中文台词 + 氛围），分格线 / 气泡 / 文字全画在图里；不走补正、不加气泡，出图渠道请选 moss（moss-qunyou），尺寸 896×1344',
     pov_multi: 'POV 多角色：还是第一人称，但画面里可以有两位女主，左右站位锁死（仅限两位）',
     free: '自由视角：编剧自己挑机位，可以画双人同框',
     third: '第三人称：镜头站在旁边看，双人同框是常态、不写 POV 标签'
@@ -1065,8 +1071,11 @@ async function pollScript() {
   ta.style.display = 'block'; ta.value = d.script;
   renderSilverParts(d.silver);            // 固定部分 / 逐格动态部分分栏
   renderFix(d.fix);                       // 补正报告（编剧之后那一步）
+  // 这一本用的创作口径（2026-12-13）：moss 档要藏掉补正助手 / 加气泡入口。
+  if (d.pov_mode) { TASK_POV_MODE = d.pov_mode; setPovMode(d.pov_mode); }
   document.getElementById('scriptOps').style.display = 'flex';
-  document.getElementById('chatBox').style.display = 'block';
+  document.getElementById('chatBox').style.display =
+    TASK_POV_MODE === 'moss_nl' ? 'none' : 'block';
   loadChatHistory();
   loadRenderOpts();                       // 渲染参数卡（这个任务的 render.json）
   applyMode();                            // 编剧期间可能被切到生图模式，这里再收一次
@@ -2047,7 +2056,11 @@ function fillRenderForm(opts, res, caps) {
     let h = '';
     loras.forEach(l => {
       const short = String(l.name || '').replace(/^moss-/, '').replace(/\.safetensors$/, '');
-      h += '<div class="row rlora-toggle" data-slot="' + l.slot + '" style="margin-bottom:6px">'
+      // data-name 留着给提交用（2026-12-13）：后端按槽号对齐模板，插图时只需要
+      // slot，但**存进 render.json 的槽必须带名字**——不带的话下次读回来
+      // 名字是空的，参数卡上 33 行就变成只有复选框、没有名字。
+      h += '<div class="row rlora-toggle" data-slot="' + l.slot + '" data-name="' + esc(l.name || '')
+        + '" style="margin-bottom:6px">'
         + '<label style="display:flex;align-items:center;gap:6px;flex:1;min-width:0;font-size:12px;color:var(--text-dim);cursor:pointer">'
         + '<input type="checkbox" class="ron"' + (l.on ? ' checked' : '') + '>'
         + '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(l.name) + '">'
@@ -2175,6 +2188,7 @@ function collectRenderOpts() {
       // moss：带槽号和开关，后端按槽写 on_/strength_ 字段
       document.querySelectorAll('#loraRows .rlora-toggle').forEach(r => {
         loras.push({slot: parseInt(r.dataset.slot, 10),
+                    name: r.dataset.name || '',
                     on: r.querySelector('input.ron').checked,
                     strength: parseFloat(r.querySelector('input.rstr').value)});
       });
@@ -2241,6 +2255,7 @@ async function saveLoraToTemplate() {
   const slots = [];
   document.querySelectorAll('#loraRows .rlora-toggle').forEach(r => {
     slots.push({slot: parseInt(r.dataset.slot, 10),
+                name: r.dataset.name || '',
                 on: r.querySelector('input.ron').checked,
                 strength: parseFloat(r.querySelector('input.rstr').value)});
   });
@@ -2307,6 +2322,13 @@ function clearPromptSuffix() {
 
 const STATE_CN = {pending: '排队', rendered: '待加气泡', done: '完成'};
 
+// moss 档（一页一张图）没有阶段二：`rendered` 就是成品状态，不能显示成
+// 「待加气泡」——那会让用户去找一个不存在的下一步（2026-12-13）。
+function stateCn(st) {
+  if (TASK_POV_MODE === 'moss_nl' && st === 'rendered') return '已出图';
+  return STATE_CN[st] || st;
+}
+
 // 图片 URL 只带「文件指纹」做失效，不再带 Date.now()（2026-11-11）。
 // HTTP 缓存按**完整 URL** 做 key：时间戳每帧都变 = 每次都是新地址，后端
 // 已有的 ETag / 304 和浏览器本地缓存全被绕过，重绘格子就得把所有图重下
@@ -2330,7 +2352,8 @@ function stageTiming(exec, wall) {
 
 function renderSlot(p) {
   const badge = p.error ? '<span class="badge b-error">出错</span>'
-    : '<span class="badge b-' + p.state + '">' + (STATE_CN[p.state] || p.state) + '</span>';
+    : '<span class="badge b-' + p.state + '">' + stateCn(p.state) + '</span>';
+  const mossPage = TASK_POV_MODE === 'moss_nl';   // 一页一张图：没有加气泡这一步
   const revs = String(p.rev || '0/0').split('/');   // status: "raw指纹/final指纹"
   const img = (url, alt, which, rev) => url
     ? '<img class="zoomable" loading="lazy" src="' + imgUrl(url, rev)
@@ -2354,10 +2377,15 @@ function renderSlot(p) {
     ops.push('<button class="btn small" onclick="rerender(\'' + p.no + '\')">▶ 跑这一格</button>');
     ops.push('<button class="btn small" onclick="editToggle(\'' + p.no + '\')">✏️ 改画面词</button>');
   }
-  if (p.state === 'rendered')
-    ops.push('<button class="btn small" onclick="bubble(\'' + p.no + '\')">🫧 加气泡</button>');
-  if (p.state === 'done')
-    ops.push('<button class="btn small" onclick="bubble(\'' + p.no + '\')">↩️ 从底图重画</button>');
+  if (mossPage) {
+    // 一页一张图：气泡已经在图里，这里只留重跑与改词；「加气泡 / 从底图重画」
+    // 一律不出现（点了会在已经带气泡的图上再叠一层字）。
+  } else {
+    if (p.state === 'rendered')
+      ops.push('<button class="btn small" onclick="bubble(\'' + p.no + '\')">🫧 加气泡</button>');
+    if (p.state === 'done')
+      ops.push('<button class="btn small" onclick="bubble(\'' + p.no + '\')">↩️ 从底图重画</button>');
+  }
   // 画法开关，只给「有第二句台词」的格——别的格没有第二个气泡可画。
   // 默认「一遍画完」：2026-10-11 起两个气泡+旁白一次交付，省掉一次 50~70 秒。
   // 「分开画」是退路：某格一遍画崩了就切回来单独重跑（走原来的两遍老路）。
@@ -2374,7 +2402,8 @@ function renderSlot(p) {
   const timing = timingBits.length
     ? '<span class="timing" title="执行＝模型纯执行耗时（不含排队）；等＝含排队/重试的墙上时间">'
       + '⏱ ' + timingBits.join(' ｜ ') + '</span>' : '';
-  return '<div class="slot"><div class="head"><span class="no">格 ' + p.no + '</span>'
+  return '<div class="slot"><div class="head"><span class="no">'
+    + (mossPage ? '页 ' : '格 ') + p.no + '</span>'
     + badge + '<span class="seed">' + (p.seed != null ? 'seed ' + p.seed : '') + '</span>'
     + timing + '</div>'
     + '<div class="imgs"><div>' + img(p.scene_url, '场景图未生成', 'scene', revs[0]) + '</div>'
@@ -2499,6 +2528,7 @@ async function refresh() {
   renderFix(d.fix);          // 重新补正后靠这个 2 秒轮询把报告刷出来
   renderPortraits(d.portraits);   // 生图模式的写真（③ 卡），顺带刷新单张重跑的结果
   RUNNING = d.running || null;   // renderSlot 靠它判断排队的格有没有线程在管
+  TASK_POV_MODE = d.pov_mode || '';   // moss 档的任务不出气泡 / 不挂补正
   _panels = d.panels || [];      // 水印编辑器：从面板里挑有成品图的格
   const grid = document.getElementById('grid');
   if (!d.panels.length) {
@@ -2594,7 +2624,10 @@ async function refresh() {
   }
   const done = d.panels.filter(p => p.state === 'done').length;
   const rendered = d.panels.filter(p => p.state === 'rendered').length;
-  let prog = TASK ? ('进度：' + done + '/' + d.panels.length + ' 完成 · ' + rendered + ' 待加气泡') : '';
+  // moss 档没有「待加气泡」这一步：一页一张图，出完就是成品（2026-12-13）。
+  let prog = TASK ? (TASK_POV_MODE === 'moss_nl'
+    ? '进度：' + (done + rendered) + '/' + d.panels.length + ' 已出图'
+    : '进度：' + done + '/' + d.panels.length + ' 完成 · ' + rendered + ' 待加气泡') : '';
   // 两段耗时汇总（2026-11-11）：对「整本」显示的口径。exec 段任一格缺失后端就
   // 给 null → 本次只显示 wall（并标注格数），不显示会误导的半成品 exec 合计。
   const tm = d.timing || {};
@@ -2608,7 +2641,8 @@ async function refresh() {
   const segs = [seg('底图阶段', tm.scene), seg('加气泡阶段', tm.bubble)].filter(Boolean);
   if (segs.length) prog += ' ｜ ⏱ ' + segs.join(' · ');
   document.getElementById('progress').textContent = prog;
-  document.getElementById('bubbleAllRow').style.display = 'flex';
+  document.getElementById('bubbleAllRow').style.display =
+    TASK_POV_MODE === 'moss_nl' ? 'none' : 'flex';
   document.getElementById('btnBubbleAll').disabled = rendered === 0 || !!d.running;
   const zip = document.getElementById('btnZip');
   zip.href = '/api/comic/download?task=' + encodeURIComponent(TASK || '');
@@ -2756,6 +2790,7 @@ async function switchTask(name) {
 async function loadTaskUI(name, prefix) {
   const d = await api('/api/comic/status?task=' + encodeURIComponent(name));
   TASK = name; rememberTask(name);
+  TASK_POV_MODE = d.pov_mode || '';     // moss 档的任务不挂补正 / 加气泡
   const ta = document.getElementById('script');
   ta.style.display = 'none'; ta.value = '';
   document.getElementById('scriptOps').style.display = 'none';
@@ -2771,7 +2806,8 @@ async function loadTaskUI(name, prefix) {
     if (s.script) {
       ta.style.display = 'block'; ta.value = s.script;
       document.getElementById('scriptOps').style.display = 'flex';
-      document.getElementById('chatBox').style.display = 'block';
+      document.getElementById('chatBox').style.display =
+        TASK_POV_MODE === 'moss_nl' ? 'none' : 'block';
       loadChatHistory();
       renderFix(d.fix);
       // 自由视角任务重开时，固定/动态分栏从 fix.json 的 silver 段还原
@@ -2842,17 +2878,27 @@ function savedMode() {
 // 只换输入框和按钮文案（这部分两种模式共用同一套控件）
 function syncModeInputs() {
   const p = curMode() === 'portrait';
+  // moss 档（moss_nl，2026-12-13）：一页一张图，判据靠模式而不是任务——
+  // 下拉一换，下面几个控件的显隐就要跟着变。
+  const moss = !p && povMode() === 'moss_nl';
   document.getElementById('heroine').style.display = p ? '' : 'none';
   document.getElementById('character').style.display = p ? 'none' : '';
-  document.getElementById('panels').title = p ? '写真相张数（1~12）' : '格数';
+  document.getElementById('panels').title = p ? '写真相张数（1~12）'
+    : (moss ? '页数（一页一张图，每页 1~3 格）' : '格数');
   document.getElementById('panels').max = p ? 12 : 30;
   document.getElementById('btnScript').textContent = p ? '生成写真' : '生成剧本';
   // 「跳过查库」只对 POV 编剧路线有意义；silver 自由路线固定一次 API。
+  // krea2 档（pov_v3_k2）也藏起来：后端写死不查库（查的是 booru 标签，
+  // 而这一档写英文句子，查到的词一个也用不上），露着只会让人以为能勾。
+  // moss 档（moss_nl，2026-12-13）同理，而且它连补正都不走：`重新补正` 按钮
+  // 一起藏掉（补正员那套标签清单在整页提示词上用不上）。
   const silver = !p && ['free', 'third'].indexOf(povMode()) >= 0;
-  document.getElementById('skipSearchWrap').style.display = (p || silver) ? 'none' : '';
+  const k2 = !p && povMode() === 'pov_v3_k2';
+  document.getElementById('skipSearchWrap').style.display =
+    (p || silver || k2 || moss) ? 'none' : '';
   document.getElementById('silverModeWrap').style.display = silver ? '' : 'none';
   document.getElementById('povModeWrap').style.display = p ? 'none' : '';
-  document.getElementById('btnRefix').style.display = silver ? 'none' : '';
+  document.getElementById('btnRefix').style.display = (silver || moss) ? 'none' : '';
   document.getElementById('fixPanel').style.display = 'none';
   document.getElementById('brief').placeholder = p
     ? '想拍什么：花田里回眸、天台看夕阳、教室靠窗午睡……（一次多张，每张换场景/服装/构图）'
@@ -2879,6 +2925,7 @@ function switchMode() {
  */
 function applyMode() {
   const p = curMode() === 'portrait';
+  const moss = !p && povMode() === 'moss_nl';
   const hasScript = !!document.getElementById('script').value.trim();
   const showScript = !p && hasScript;
   // 自由视角已经有「固定部分 / 动态部分」分栏时，textarea 收起：它只是内部拼接
@@ -2887,7 +2934,10 @@ function applyMode() {
   document.getElementById('script').style.display =
     (showScript && !partsShown) ? 'block' : 'none';
   document.getElementById('scriptOps').style.display = showScript ? 'flex' : 'none';
-  document.getElementById('chatBox').style.display = showScript ? 'block' : 'none';
+  // moss 档不挂补正助手：它改的是「整页提示词」，聊天里按格说「03 格腿画出来」
+  // 对不上号，而且后端也不走补正链路（2026-12-13）。
+  document.getElementById('chatBox').style.display =
+    (showScript && !moss) ? 'block' : 'none';
   // 内容补正面板（2026-12-10）：不再跟着剧本露出来，它退化成一行状态条，由
   // refix 自己管显隐——这里一律收起，免得旧任务的报告又冒出来。
   document.getElementById('fixPanel').style.display = 'none';
@@ -2897,7 +2947,7 @@ function applyMode() {
   // 以为选了会对写真生效（写真渲染走 portrait.py，不读这个字段）。
   const cRow = document.getElementById('charLoraRow');
   if (cRow) cRow.style.display = (!p && !!TASK && _characters.length) ? '' : 'none';
-  document.getElementById('btnRefix').style.display = silver ? 'none' : '';
+  document.getElementById('btnRefix').style.display = (silver || moss) ? 'none' : '';
   // 槽位卡装的是漫画格；「接上一集」只对剧本有意义。生图模式下一并收起。
   document.getElementById('slotCard').style.display = p ? 'none' : '';
   document.getElementById('prevLabel').style.display = p ? 'none' : '';

@@ -50,28 +50,29 @@ def _mk_script(tmp, n):
 
 
 class GatePriorityTicketTest(unittest.TestCase):
-    """优先票的排序：! 前缀压后所有普通票。"""
+    """2026-12-13：优先票下线——`priority` 参数保留，但票不再带 `!`、不插队。"""
 
-    def test_priority_prefix_sorts_before_normal(self):
+    def test_priority_param_does_not_prefix_ticket(self):
         a = os.path.basename(comfy_gate._ticket_path(True))
         b = os.path.basename(comfy_gate._ticket_path(False))
-        self.assertTrue(a.startswith("!"), "优先票文件名要有 ! 前缀")
+        self.assertFalse(a.startswith("!"), "不再有 ! 前缀，票一律普通")
         self.assertFalse(b.startswith("!"))
-        self.assertLess(a, b, "sorted() 一比优先票就该排前面")
 
-    def test_priority_tickets_fifo_among_themselves(self):
-        # 优先票之间没有特权：早登记的在前（时间戳定长，字典序即先后）。
-        import time as _time
-        first = os.path.basename(comfy_gate._ticket_path(True))
-        _time.sleep(0.000001)                       # 保证 time_ns 不重复
-        second = os.path.basename(comfy_gate._ticket_path(True))
-        self.assertLess(first, second)
+    def test_priority_tickets_fifo_by_gseq(self):
+        # 同一全局号源下按 gseq 排队，priority 不再给任何特权。
+        late = comfy_gate.register_ticket(9, priority=True)
+        early = comfy_gate.register_ticket(4, priority=True)
+        self.addCleanup(comfy_gate.drop_ticket, late)
+        self.addCleanup(comfy_gate.drop_ticket, early)
+        names = [n for n in comfy_gate._tickets()
+                 if comfy_gate._ticket_seq(n) in (4, 9)]
+        self.assertEqual([comfy_gate._ticket_seq(n) for n in names], [4, 9])
 
     def test_make_ticket_priority_lands_in_queue_dir(self):
         fp = comfy_gate.make_ticket(priority=True)
         self.addCleanup(comfy_gate._drop_ticket, fp)
         self.assertTrue(fp)
-        self.assertTrue(os.path.basename(fp).startswith("!"))
+        self.assertFalse(os.path.basename(fp).startswith("!"))
         self.assertIn(fp, [os.path.join(comfy_gate.queue_dir(), n)
                            for n in comfy_gate._tickets()])
 
@@ -248,7 +249,7 @@ class ApiStartExclusiveTest(unittest.TestCase):
         spawned = {}
         run_calls = []
 
-        def fake_spawn(path_, phase, fn, on_error=None, finish=None):
+        def fake_spawn(path_, phase, fn, on_error=None, finish=None, **kw):
             spawned["fn"] = fn
             return True
 
@@ -320,7 +321,7 @@ class ApiRerunExclusiveTest(unittest.TestCase):
         spawned = {}
         run_calls = []
 
-        def fake_spawn(path_, phase, fn, on_error=None, finish=None):
+        def fake_spawn(path_, phase, fn, on_error=None, finish=None, **kw):
             spawned["fn"] = fn
             return True
 

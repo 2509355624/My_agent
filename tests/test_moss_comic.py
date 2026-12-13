@@ -123,17 +123,20 @@ class ThreeTierFivePanelTest(unittest.TestCase):
     def test_every_panel_is_at_least_512_wide(self):
         """这是选它当默认五格的理由，不能被后来改成更窄的铺法。"""
         widths = [b[3] - b[1] for b in self.boxes()]
-        self.assertGreaterEqual(min(widths), 512)
-        self.assertEqual(min(widths), 512)
+        half = moss_comic._CANVAS_W // 2
+        self.assertGreaterEqual(min(widths), half)
+        self.assertEqual(min(widths), half)
 
     def test_min_width_matches_the_letters_budget(self):
         """`layout_min_width` 要能算出真实的窄格，别处靠它提示字数。"""
-        self.assertEqual(moss_comic.layout_min_width("1t2m2b"), 512)
-        self.assertEqual(moss_comic.layout_min_width("2x2"), 512)
-        self.assertEqual(moss_comic.layout_min_width("3x2"), 341)
-        # 3t2b 的上排三格是 341，下排两格 512 → 取最窄
-        self.assertEqual(moss_comic.layout_min_width("3t2b"), 341)
-        self.assertEqual(moss_comic.layout_min_width("single"), 1024)
+        half = moss_comic._CANVAS_W // 2
+        third = min(b[3] - b[1] for b in moss_comic.LAYOUT_BOXES["3x2"][:3])
+        self.assertEqual(moss_comic.layout_min_width("1t2m2b"), half)
+        self.assertEqual(moss_comic.layout_min_width("2x2"), half)
+        self.assertEqual(moss_comic.layout_min_width("3x2"), third)
+        # 3t2b 的上排三格是三等分宽，下排两格半宽 → 取最窄
+        self.assertEqual(moss_comic.layout_min_width("3t2b"), third)
+        self.assertEqual(moss_comic.layout_min_width("single"), moss_comic._CANVAS_W)
         self.assertEqual(moss_comic.layout_min_width("不存在的版式"), 0)
 
 
@@ -194,8 +197,8 @@ class TwoTierSixPanelTest(unittest.TestCase):
     def test_every_panel_is_at_least_512_wide(self):
         """格宽全 512 = 2x2 的规整格，所以台词预算和 2x2 一致，这是选它当默认的理由。"""
         widths = [b[3] - b[1] for b in self.boxes()]
-        self.assertEqual(set(widths), {512})
-        self.assertEqual(moss_comic.layout_min_width("2t4b"), 512)
+        self.assertEqual(set(widths), {moss_comic._CANVAS_W // 2})
+        self.assertEqual(moss_comic.layout_min_width("2t4b"), moss_comic._CANVAS_W // 2)
 
 
 class SixPanelPromptTest(unittest.TestCase):

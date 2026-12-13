@@ -907,8 +907,20 @@ def api_loras():
     wf = (load_skill(skill) or {}).get("workflow") or {}
     if not lora_slots.has_toggle(wf):
         return jsonify({"ok": True, "skill": skill, "kind": "", "slots": []})
+    # 每槽可换文件（2026-12-13）：模板里 20 个槽名是写死的，想试新 LoRA 只能手改
+    # workflow.json。把 ComfyUI 现有清单一起给前端，行内下拉即可换槽名，提交时
+    # 由 `lora_slots.normalize` → `apply_slots` 覆盖 lora_N 字段，模板一个字节不动。
+    # 拉不到清单（ComfyUI 没开）就返回空列表：前端退化成只勾开关，不猜。
+    loras = []
+    try:
+        from app.tools.normal import comfy_workflow as cw
+        loras = cw.resource_list().get("loras") or []
+        # 旧 → 新：新下载的排最后，免得在 188 条里翻来翻去（见 lora_slots 顶部注释）
+        loras = lora_slots.sort_by_age(loras)
+    except Exception as e:
+        log.info("拉取 ComfyUI LoRA 清单失败（%s），槽位只给开关", e)
     return jsonify({"ok": True, "skill": skill, "kind": "toggle",
-                    "slots": lora_slots.read_slots(wf)})
+                    "slots": lora_slots.read_slots(wf), "loras": loras})
 
 
 @bp.route("/api/lora/save", methods=["POST"])

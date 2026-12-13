@@ -60,7 +60,7 @@ class MossStudioSimpleTest(unittest.TestCase):
                 # 2026-11-22：一句话剧情拆成「男主 / 女主 / 剧情」三栏，
                 # brief 退役，换成 male / female / plot。
                 "male", "female", "plot",
-                "layout", "style", "pages", "btn-write",
+                "style", "pages", "btn-write",
                 "spec-card", "spec-title", "spec-style", "cast-list", "issues",
                 "btn-save", "btn-draw-all", "lora-card", "lora-rows",
                 "btn-lora-save", "pages-wrap", "zoom", "toast", "histsel",
@@ -83,16 +83,21 @@ class MossStudioSimpleTest(unittest.TestCase):
         self.assertIn("不用 localStorage 记状态", html)
         self.assertIn("details.edit-fold > summary", html)
 
-    def test_one_chain_and_one_style(self):
-        """2026-11-22：双段勾选框与自定义画风退役，下拉只留一种画风。"""
+    def test_one_chain_two_styles_no_layout_preset(self):
+        """2026-11-22 双段勾选框与自定义画风退役；2026-12-12 加黑白网点档、
+        顶部「格子预设」整条删掉（版式交给编剧按剧情判断）。"""
         html = _html()
         for gone in ("twoAgent", "twoHint", "styleCustom", "/api/moss/write"):
             self.assertNotIn(gone, html)
+        # 格子预设退役：页面上不再有 #layout 这个总控下拉，也不许再把它塞进请求体
+        self.assertNotIn('id="layout"', html)
+        self.assertNotIn('payload.layout', html)
         self.assertIn('var r = await api("/api/moss/two_agent", payload);', html)
         style = html[html.index('<select id="style"'):]
         style = style[:style.index("</select>")]
-        self.assertEqual(style.count("<option"), 1)
-        self.assertIn('<option value="daily" selected>日常明亮</option>', style)
+        self.assertEqual(style.count("<option"), 2)
+        self.assertIn('<option value="daily" selected>日常明亮（全彩赛璐璐）</option>', style)
+        self.assertIn('<option value="bw_manga">moss-黑白（网点 + 可爱少女）</option>', style)
 
     def test_outline_drives_pages_and_brief(self):
         """分集大纲：填了就按行数当页数、并拼进 brief；留空不改变旧行为。"""
