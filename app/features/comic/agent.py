@@ -812,6 +812,139 @@ def composition_conflicts(text):
     return out
 
 
+# ─── 跨格服饰连续性（2026-12-13）───────────────────────────
+#
+# 起因：14 页的稿子写到后段，上一格还穿着 `white camisole`，下一格只写裙子，
+# 上衣被当成「没变的部分」省略掉。每格生图都是独立提示词、模型没有记忆，
+# 省掉的层就真的消失——上半身空着，或者它自己补一件完全不相干的衣服。
+# 量化（comics/ 下 175 份 ≥10 格稿）：82 处丢层，全篇后 1/3 占 41 处、前 1/3
+# 只有 9 处。不是不懂规范（「三·补 A」写着每格写全），是长稿记忆衰减。
+#
+# 判据故意做得**很松**：只报「上一格这一桶有、这一格整桶空」。同桶里换一件
+# （`white shirt` → `sailor uniform`）不报，特写拍不到的桶不报，写了动作词
+# 或把衣服挂到别处的格也不报——宁可漏，不要用一堆误报把稿子反复打回。
+
+_OUTFIT_ACCESS = frozenset((
+    "collar", "ribbon", "tie", "bowtie", "belt", "scarf", "neckerchief",
+    "hairband", "glasses", "sunglasses", "earphones", "headphones", "headset",
+    "necklace", "earrings", "choker", "brooch", "watch", "bag", "backpack",
+    "satchel", "handbag", "purse", "briefcase", "umbrella", "gloves", "mittens",
+))
+_OUTFIT_TOP = frozenset((
+    "shirt", "blouse", "sweater", "cardigan", "vest", "jacket", "coat",
+    "hoodie", "uniform", "dress", "sailor", "clothes", "outfit",
+    "camisole", "tank", "tshirt", "kimono", "yukata", "apron", "jersey",
+))
+_OUTFIT_BRA = frozenset(("bra", "bikini"))
+_OUTFIT_BOTTOM = _BOTTOM_WORDS | frozenset((
+    "panties", "underwear", "bloomers", "leggings", "pajamas"))
+_OUTFIT_FEET = _FOOTWEAR_WORDS | _LEGWEAR_WORDS | frozenset((
+    "sock", "stockings", "tabi", "geta"))
+
+# 桶的中文名 + 词表。顺序即报错顺序：上装最先——它是实测丢得最多的一桶。
+_OUTFIT_BUCKETS = (
+    ("上装", _OUTFIT_TOP),
+    ("下装", _OUTFIT_BOTTOM),
+    ("鞋袜", _OUTFIT_FEET),
+    ("内衣", _OUTFIT_BRA),
+)
+
+# 「已经不在身上」的短语：挂在臂弯 / 在床上 / 拿在手里 / 掉在地上。
+# 命中任意一条就认为这一层已经交代过，不再要求它出现在「身上」。
+_OUTFIT_OFF = (
+    "on the bed", "on the chair", "on the floor", "on the bench", "on the desk",
+    "on the sofa", "on the table", "on the stool", "over her forearm",
+    "over her arm", "over one arm", "in her hand", "in her hands", "holding",
+    "hanging", "lying", "dropped", "around her ankles", "around her waist",
+    "beside her", "beside the", "next to", "under her",
+    "sliding down her legs", "lowered to her", "pulled down", "pushed down",
+    "half off", "off one shoulder", "at her elbow", "at her elbows",
+    "at her waist", "at her feet",
+)
+
+# 哪些景别拍不到哪些桶。**按桶细分**：`upper body` 拍不到下装和鞋袜，
+# 但上装 / 内衣就在画面里——2026-12-13 实跑逮到：格 06 是 `upper body`、
+# 上身只剩 `white lace bra`，整格被「特写豁免」放过，图上还是缺一层。
+# `cowboy shot` 能看到大腿，只有鞋袜拍不到（与 `_COMPOSITION_SCOPE` 一致）。
+_SHOT_SKIP_BUCKETS = (
+    (frozenset(("upper body", "waist up", "from waist up")),
+     frozenset(("下装", "鞋袜"))),
+    (frozenset(("cowboy shot",)), frozenset(("鞋袜",))),
+    (frozenset(("close-up", "close up", "portrait", "bust", "face")),
+     frozenset(("上装", "下装", "鞋袜", "内衣"))),
+)
+
+
+def _shot_skip(shots):
+    """这一格按景别拍不到的桶名集合。"""
+    for tags, buckets in _SHOT_SKIP_BUCKETS:
+        if shots & tags:
+            return buckets
+    return frozenset()
+
+# 动作词：英文短语 + 中文旁白里的动词。有动作就算正常换装，不报丢层。
+_OUTFIT_ACTION_RE = re.compile(
+    r"\b(pull(?:ing|ed)?|tak(?:e|ing|en)\s+off|remov(?:e|ing|ed)|"
+    r"slid(?:e|ing)?|slip(?:ping|ped)?|lower(?:ing|ed)?|unbutton\w*|unzip\w*|"
+    r"stepp?(?:ing|ed)?\s+out|kick(?:ing|ed)?\s+off|peel(?:ing|ed)?|"
+    r"tug(?:ging|ged)?|lift(?:ing|ed)?|push(?:ing|ed)?\s+(?:down|off)|"
+    r"chang(?:e|ing|ed)|undress\w*|strip(?:ping|ped)?)\b"
+    r"|脱|换|穿|褪|拿下|摘下|解开|挂在|搁在|放在|丢|踢开|套上|披上",
+    re.I,
+)
+
+
+def _outfit_layers(p):
+    """一格的衣服分层：返回 ({桶: [tag]}, {已脱/挂起的桶}, 这一格的景别集合)。"""
+    on = {name: [] for name, _ in _OUTFIT_BUCKETS}
+    off = set()
+    shots = set()
+    for tag in _scene_tags(p):
+        shots.add(tag)
+        toks = _tag_tokens(tag)
+        if toks & _OUTFIT_ACCESS:
+            continue                     # 领子 / 领带 / 腰带 / 包不算一层
+        bucket = None
+        for name, words in _OUTFIT_BUCKETS:
+            if toks & words:
+                bucket = name
+                break
+        if not bucket:
+            continue
+        if any(f in tag for f in _OUTFIT_OFF):
+            off.add(bucket)
+        else:
+            on[bucket].append(tag)
+    return on, off, shots
+
+
+def outfit_drops(text):
+    """跨格丢层：上一格这一桶有衣服、这一格整桶空了，且没有脱衣动作。
+
+    返回 [(格号, 桶名, 上一格那几层的 tag)]。只做检测出清单（交给补正员补标签），
+    不是准入闸门。
+    """
+    _, panels = comic.parse_script_text(text)
+    out = []
+    prev = None
+    for p in panels:
+        on, off, shots = _outfit_layers(p)
+        skip = _shot_skip(shots)
+        if prev is not None:
+            # 只看**画面行**有没有动作：旁白里写「她把吊带脱了」不算交代——
+            # 生图模型看不到旁白，画面上照样是空着上半身。2026-12-13 实跑
+            # 8 格稿逮到：格 06 画面里 `camisole` 没了，旁白写了「吊带也脱了」，
+            # 于是整条判据被放过，图上还是缺一层。
+            if not _OUTFIT_ACTION_RE.search(p.get("scene") or ""):
+                for name, _ in _OUTFIT_BUCKETS:
+                    if name in skip:
+                        continue
+                    if prev.get(name) and not on[name] and name not in off:
+                        out.append((p["no"], name, prev[name]))
+        prev = on
+    return out
+
+
 # ─── 多人同框（2026-10-12）───────────────────────────────
 #
 # 用户那一话第 5 格：`2girls` + 两套外貌平铺交叉（`navy pleated skirt` 写了两遍、
@@ -2139,6 +2272,11 @@ _POV_V2_EXTRA = """21V2. **画外第三方：镜头外那些人不进画面，�
    - **不许出现会改形制的近义词**：`camisole` / `halter top` / `slip dress` /
      `one-piece dress` / `sleeveless dress`——除非剧情真的换装。
    - 换装必须有一格动作格（正在脱 / 穿），下一格才写新状态（规范「三·补 A」）。
+   - **每格先把上一格身上的那几层原样抄一遍，再写这一格的变化**。
+     只写「变了的那一件」（比如换了裙子就只写裙子）是最常见的翻车：生图模型
+     看不到上一格，那一格上半身就是空的，或者它自己补一件不相干的衣服。
+     2026-12-13 量化 14 页稿：丢层 82 处，全篇后 1/3 占一半——不是不会写，
+     是写到后面把「没变的部分」当成冗余省掉了。**格数越多越要回头抄。**
    - 总称可以留，但只能**跟在形制件后面当补充**，不许拿它替代形制件。"""
 
 
@@ -3983,6 +4121,22 @@ def check(text, panels, brief="", pov_mode="pov"):
             "同一格里同一件东西写了两次（%s）：`backpack` 和 `backpack on one "
             "shoulder` 是**同一件**，两个都写模型会画两个包。合并成一个标签，"
             "颜色写在里面（`white backpack on one shoulder`）。" % items)
+    drops = outfit_drops(text)
+    if drops:
+        items = "；".join(
+            "格 %s 缺%s（上一格是 %s）" % (
+                no, name, "、".join("`%s`" % t for t in tags[:2]))
+            for no, name, tags in drops[:6])
+        problems.append(
+            "这些格**丢了上一格还在穿的一层衣服**：%s。每一格都是独立生成、模型"
+            "没有记忆——上一格写了 `white camisole`，这一格只写裙子，画出来上半身"
+            "就是空的（或者它自己补一件完全不相干的衣服）。**修法只有一种：把上一格"
+            "的那几层原样补回这一格的 `画面:`**，别改剧情、别改景别、别动其它标签。"
+            "只有这一格真的在脱衣时才算例外：真有动作就把「哪件离开身体、它现在"
+            "在哪、身上还剩哪几层」一起写进 `画面:`（例：`white camisole, white "
+            "sailor uniform hanging over her forearm`）。⚠️ **动作只写在旁白里"
+            "不算**——生图模型看不到旁白，画面行里没动作，图上就是凭空少一层。"
+            % items)
     pov = [] if no_pov else pov_conflicts(
         text, allow_multi=(pov_mode == "pov_multi"))
     if pov:
