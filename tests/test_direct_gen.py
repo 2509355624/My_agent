@@ -4482,6 +4482,20 @@ class BooruOrderTest(unittest.TestCase):
                 self.assertIn(page, t)
         self.assertIn("不许自己编域名", t)
 
+    def test_qwen_narrowed_to_editing_or_real_photo(self):
+        """2026-12-14 用户报「qwen 老是往真人方向走」：把渠道定位收窄。
+
+        三条硬主张：① 只有「原图上编辑」或「明确要真人照片感」才选 qwen，
+        二次元需求回 anima 系；② qwen 底模挂真人 LoRA 是事实，写进模板；
+        ③ 照片感规则改成条件段，画风需求那一轮一条都不套。
+        """
+        t = self._t()
+        self.assertIn("什么时候才走 Qwen", t)
+        self.assertIn("底模挂的是真人 LoRA", t)
+        self.assertIn("别选 qwen，回 anima 系", t)
+        self.assertIn("只在这轮要真人照片感时才套", t)
+        self.assertIn("先判一件事", t)
+
     def test_chan_hint_moved_to_the_tail(self):
         """`{chan_hint}` 原来在正文正中（2574 字处）。
 
