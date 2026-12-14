@@ -36,22 +36,72 @@ log = logging.getLogger("skills")
 UPSCALE_POLICY_FILE = state_path("image_upscale_policy.json")
 
 
-def upscale_bypass_enabled():
-    """末尾像素放大是否旁路。默认 True（1 = 取消放大）。"""
+def _upscale_policy():
+    """读开关文件；读不到返回空 dict（等于默认旁路）。"""
     try:
         with open(UPSCALE_POLICY_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return bool(data.get("bypass", True))
+        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
-        return True
+        return {}
+
+
+def _skill_name_of(path):
+    """从 `skills/<name>/workflow.json` 取出 `<name>`；取不到返回空串。"""
+    parts = [p for p in str(path or "").replace("\\", "/").split("/") if p]
+    for i in range(len(parts) - 1, -1, -1):
+        if parts[i] == "skills":
+            return parts[i + 1] if i + 1 < len(parts) else ""
+    return ""
+
+
+def _keep_upscale(data, name):
+    """`keep_upscale` 里点名保留这条渠道吗。
+
+    2026-12-14 用户拍板：旁路仍全局开着（12GB 卡扛不住全站一起放大），但
+    **krea2 族单独放行**——它末尾是 4x 写实超分 + 0.5 降采样，单张只多 7s，
+    而原来那个 2.3 MB 动漫超分把写实发丝描成锯齿。所以开关拆成两层：
+    `bypass` 管全站、`keep_upscale` 是白名单。
+
+    白名单条目：目录名（全等），或以 `-` / `*` 结尾（前缀匹配，`krea2-` 覆盖
+    整族 8 条）。
+    """
+    for k in (data.get("keep_upscale") or []):
+        k = str(k or "").strip()
+        if not k:
+            continue
+        if name == k:
+            return True
+        if k[-1] in "-*" and name.startswith(k[:-1]):
+            return True
+    return False
+
+
+def upscale_bypass_enabled(path=None):
+    """末尾像素放大是否旁路。默认 True（1 = 取消放大）。
+
+    `path` 传进来时先过白名单：命中 `keep_upscale` 的渠道**照常放大**。
+    """
+    data = _upscale_policy()
+    if not bool(data.get("bypass", True)):
+        return False
+    name = _skill_name_of(path) if path else ""
+    if name and _keep_upscale(data, name):
+        return False
+    return True
 
 
 def set_upscale_bypass(enabled):
-    """写开关文件；返回是否写入成功。"""
+    """写开关文件；返回是否写入成功。
+
+    **读-改-写**：`keep_upscale` 白名单不能被这个开关顺手抹掉。
+    """
     try:
         os.makedirs(os.path.dirname(UPSCALE_POLICY_FILE), exist_ok=True)
+        data = _upscale_policy()
+        data["bypass"] = bool(enabled)
         with open(UPSCALE_POLICY_FILE, "w", encoding="utf-8") as f:
-            json.dump({"bypass": bool(enabled)}, f, ensure_ascii=False, indent=2)
+            json.dump(data, f, ensure_ascii=False, indent=2)
         return True
     except OSError as e:
         log.warning("写超分开关失败 %s: %s", UPSCALE_POLICY_FILE, e)
@@ -243,7 +293,7 @@ def load_workflow(path, apply_policy=True):
     except (OSError, json.JSONDecodeError) as e:
         log.warning("工作流解析失败 %s: %s", path, e)
         return None
-    if apply_policy and upscale_bypass_enabled():
+    if apply_policy and upscale_bypass_enabled(path):
         wf = bypass_image_upscale(wf)
     return wf
 

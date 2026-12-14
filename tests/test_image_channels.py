@@ -74,7 +74,7 @@ from app.core.skills import list_skills, load_skill, skill_priority
 # 断言的是**磁盘上的原始骨架**（放大节点还在），骨架事实必须从原文件核对，
 # 所以本模块里把旁路关掉——测的是「模板长什么样」，不是「今天开关开没开」。
 from app.core import skills as _skills
-_skills.upscale_bypass_enabled = lambda: False
+_skills.upscale_bypass_enabled = lambda path=None: False
 
 SKILLS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                       "skills")
