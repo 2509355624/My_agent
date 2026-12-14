@@ -2041,7 +2041,10 @@ class MasterPromptTest(unittest.TestCase):
         # 字」）。补的是 Qwen 能力表（动漫转真人 / 风格迁移 / 多图 / 文字，约
         # 500 字）+ 两条管道的「转真人」路由。用户判断：字数大头本来就在工具
         # 列表，模板再涨一点换「模型知道渠道能干什么」是值的。
-        self.assertLess(len(t), 12000, "整条提示词越过 12000 字预算了")
+        # 2026-12-14：12000 → 13000（用户改口：「上限是一万三来着」）。此前为压回
+        # 12000 删了渔网织物示例、网页入口六行列表、抽象气质段部分措辞；实测
+        # 模板本体 11274 / 空槽 11215 / 最坏 11834 / 点名渠道 11992。
+        self.assertLess(len(t), 13000, "整条提示词越过 13000 字预算了")
 
     def test_prompt_budget_with_a_named_channel(self):
         """点名渠道会额外拼一段「本轮用这个渠道」的话，这一支以前从没测过。
@@ -2060,8 +2063,8 @@ class MasterPromptTest(unittest.TestCase):
 
         with mock.patch.object(direct_gen, "_ask", side_effect=fake_ask):
             direct_gen._translate("moss 画个招牌", hist, skill="moss")
-        # 2026-12-04 同上：预算抬到 12000（用户授权），改动原因见上一个用例。
-        self.assertLess(len(seen["c"]), 12000, "点名渠道后越过预算")
+        # 2026-12-14 同上：预算 12000 → 13000（用户改口）。
+        self.assertLess(len(seen["c"]), 13000, "点名渠道后越过预算")
     def test_ai_may_reply_instead_of_drawing(self):
         self.assertIn('{"reply"', self._rendered())
 
