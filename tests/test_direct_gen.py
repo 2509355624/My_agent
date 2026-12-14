@@ -2074,6 +2074,25 @@ class MasterPromptTest(unittest.TestCase):
         self.assertIn("画师串", t)                       # 画师串要原样用上
         self.assertIn("每一轮都是新请求", t)               # 新请求=全新提示词
 
+    def test_hands_rule_is_general_and_positive(self):
+        """2026-12-14：qwen 单出过「左臂后拉握拳冲镜头 + 右手指按墙」的手崩。
+        手这一路原只有「两只手各自干什么写明」一句，反而鼓励双手各干一件事；
+        改成通用四条（一只手动另一只定住 / 手势落到接触面 / 手侧着放 /
+        手部特写只手），放第二节，所有渠道都吃。"""
+        t = self._rendered()
+        self.assertIn("### 手怎么写", t)
+        self.assertIn("一只手动，另一只定住", t)
+        self.assertIn("手势落到接触面", t)
+        self.assertIn("手侧着放", t)
+        self.assertIn("手部特写只手", t)
+        # 主动作给一只手，不再是「两只手各自干什么写明」
+        self.assertIn("主动作给一只手", t)
+        self.assertNotIn("两只手各自干什么写明", t)
+        # 通用性：不进渠道专属段；网页简版另有一句，同一套口径
+        self.assertNotIn("### 手怎么写", direct_gen._QWEN_RULES)
+        self.assertNotIn("### 手怎么写", direct_gen._KREA2_RULES)
+        self.assertIn("另一只手写静止接触", direct_gen._WEB_TEMPLATE)
+
     def test_template_warns_about_extra_legs(self):
         """2026-12-07：moss光影出过「三条腿」。模板只讲过手（动作配额），
         腿这一路缺规则，补三条：别配侧面机位、写摆好的状态、一格一个姿势。"""
