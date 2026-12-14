@@ -1854,9 +1854,12 @@ class MasterPromptTest(unittest.TestCase):
 
     def test_template_has_the_four_sections(self):
         """2026-10-23 起模板改成 markdown 三节（原【工具】【渠道 skill】
-        【图生图】【提示词怎么写】四个方括号标题已并进三节）。"""
+        【图生图】【提示词怎么写】四个方括号标题已并进三节）。
+
+        2026-12-14：第二节标题由「怎么设计提示词」改为「怎么写提示词」，
+        正文换成骨架句 + 属性锚四段（示例全删）。"""
         t = self._rendered()
-        for part in ("生图 AI", "## 一、怎么用工具", "## 二、怎么设计提示词",
+        for part in ("生图 AI", "## 一、怎么用工具", "## 二、怎么写提示词",
                      "## 三、渠道对照表", "【上一张】", "【最近对话】", "【用户】"):
             with self.subTest(part=part):
                 self.assertIn(part, t)
@@ -4392,25 +4395,35 @@ class BooruOrderTest(unittest.TestCase):
     def _t():
         return direct_gen._MASTER_TEMPLATE
 
-    def test_eight_slots_are_all_present(self):
-        t = self._t()
-        for slot in ("质量词", "人数", "角色与作品", "画师串", "外观", "服饰",
-                     "姿势与动作", "场景、光线、构图"):
-            with self.subTest(slot=slot):
-                self.assertIn(slot, t)
+    def test_four_segments_are_all_present(self):
+        """2026-12-14：八位 tag 顺序表换成四段（骨架句 / 属性锚 / 镜头与光）。
 
-    def test_quality_tags_come_first_and_are_a_single_set(self):
-        """只给一套 `masterpiece, best quality, score_7`。
-
-        Anima / NoobAI / Illustrious / Pony 四套体系的质量串各不相同，都列出来
-        迟早写混（把 Pony 的 `score_9` 写到 Anima 渠道上）。这三段是交集。
+        用户拍板原话：「我们给了这么多的例子其实效果不大，反而因为白熊效应
+        污染大模型」。同日三渠道实测（krea2-asianmix / anima-real /
+        image_gen_v1）都是 tag 堆在关系上崩、自然语言锁不住属性，混合式两头都占。
         """
         t = self._t()
-        self.assertIn("masterpiece, best quality, score_7", t)
-        self.assertNotIn("score_9", t)
-        # 顺序表里质量词在第 1 位：表格首行必须是它
-        head = t[t.index("| 位 | 放什么 |"):]
-        self.assertIn("| 1 | 质量词 |", head[:80])
+        for seg in ("骨架句", "属性锚", "镜头与光", "顺序就是权重"):
+            with self.subTest(seg=seg):
+                self.assertIn(seg, t)
+
+    def test_quality_tags_are_gone_and_left_to_the_workflow(self):
+        """质量词不再由模型写。
+
+        实测：`masterpiece, best quality, score_7, absurdres` 全部去掉后画质不掉，
+        J 组（image_gen_v1 清空 base_prompt）与 H/I 同档，所以这串只留给渠道
+        工作流内置，模板里不再教模型去写。
+        """
+        t = self._t()
+        self.assertNotIn("score_7", t)
+        # masterpiece 只以「负面词」身份出现在照片感规则里（别写它），
+        # 不允许以成品串形式出现，那才是教模型开头堆质量词。
+        self.assertNotIn("masterpiece, best quality", t)
+        # 这句口径留在网页端轻模板里；QQ 主模板整段不提质量词。
+        self.assertIn("质量词和负面词由渠道工作流内置",
+                      direct_gen._WEB_TEMPLATE)
+        # 旧八位表的表头必须消失，否则模型又按 tag 顺序写
+        self.assertNotIn("| 位 | 放什么 |", t)
 
     def test_population_slot_is_mandatory(self):
         t = self._t()
@@ -4443,17 +4456,17 @@ class BooruOrderTest(unittest.TestCase):
             self.assertIn("马赛克", body)
             self.assertIn("否定式", body)
 
-    def test_three_worked_examples_exist(self):
-        """规则再多也不如一个「原话 → 成品」；示例天然带顺序。"""
+    def test_no_worked_examples(self):
+        """2026-12-14 用户拍板：示例全删。
+
+        原话「我们给了这么多的例子其实效果不大，反而因为白熊效应污染大模型」。
+        现在只留「骨架句 / 属性锚 / 镜头与光」三段规则加一句混合原则，
+        不再给成品串——给了模型就照着抄那几句词。
+        """
         t = self._t()
-        self.assertIn("### 三个完整例子", t)
-        ex = t[t.index("### 三个完整例子"):t.index("### 五条基本写法")]
-        self.assertEqual(ex.count("用户："), 3)
-        # 三条示例都以质量词开头（表格里那份不算，所以只在示例段内数）
-        self.assertEqual(ex.count("masterpiece, best quality, score_7"), 3)
-        for frag in ("silver hair", "2girls", "mature female"):
-            with self.subTest(frag=frag):
-                self.assertIn(frag, ex)
+        self.assertNotIn("### 三个完整例子", t)
+        self.assertNotIn("用户：画个银发女高中生", t)
+        self.assertNotIn("score_7", t)
 
     def test_chan_hint_moved_to_the_tail(self):
         """`{chan_hint}` 原来在正文正中（2574 字处）。
