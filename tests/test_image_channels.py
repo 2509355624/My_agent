@@ -172,6 +172,7 @@ BUILTIN_NODES = {
     "VAELoader", "KSampler", "VAEDecode", "CLIPTextEncode", "UNETLoader",
     "CLIPLoader", "EmptyLatentImage", "LoraLoaderModelOnly", "SaveImage",
     "LatentUpscaleBy", "UpscaleModelLoader", "ImageUpscaleWithModel",
+    "ImageScaleBy",
 }
 
 LORA_NODES = ("LoraLoaderModelOnly", "LoraLoader")
@@ -1366,20 +1367,30 @@ class Krea2ChannelTest(unittest.TestCase):
                 self.assertIn("tests.test_image_channels", text,
                               "%s 的 skill.md 没指到本测试文件" % name)
 
-    def test_final_pixel_upscale_is_2x_not_4x(self):
-        """末尾放大必须是 2x——这是**硬耦合**，不是随手换的。
+    def test_final_pixel_upscale_is_4x_then_halved_to_2x(self):
+        """末尾放大 = **4x 写实超分 + 0.5 降采样**，净仍是 2x（2026-12-14 用户拍板 F 方案）。
 
-        第二遍把真实细节抬到 1664×2432 之后，末尾再挂 4x 就是 6656×9728
-        = 64.8 MP、PNG 约 62 MB，**越过腾讯图片上传的 32 MiB 硬限**
-        （超了报 `highway upload error_code=323`）。降成 2x 之后最终尺寸
-        和改造前一样是 3328×4864。
+        原来是 `2x_Ani4Kv2_G6i2_Compact_107500.pth`（2.3 MB、**动漫向**）：它把发丝
+        当线稿描边，krea2 放大后头发边缘出锯齿（实测同 seed 六组对照，见
+        `.tmp/k2hair`）。换成 `4xNMKDSuperscale`（写实向）4 倍超分，再用
+        `ImageScaleBy(0.5, lanczos)` 降回，等于「先超采样再降采样」，边缘自然柔化。
+
+        输出尺寸不变（仍 2496×3648），所以**不会**越过腾讯 32 MiB 上传限——
+        4x 直出 6656×9728 / PNG 约 62 MB 的老坑会报
+        `highway upload error_code=323`，这条是把 4x 降回 2x 而不是让 4x 直出。
         """
         for name in KREA2_CHANNELS:
             wf = _load(name)
             model = wf[_one(wf, "UpscaleModelLoader")]["inputs"]["model_name"]
-            self.assertEqual(model, "2x_Ani4Kv2_G6i2_Compact_107500.pth", name)
-            self.assertNotIn("4x", model,
-                             "%s 末尾又挂回 4x 了——第二遍之后 4x 会越过 32 MiB" % name)
+            self.assertEqual(model, "4xNMKDSuperscale_4xNMKDSuperscale.pt", name)
+            apply_node = _one(wf, "ImageUpscaleWithModel")
+            halve = _one(wf, "ImageScaleBy")
+            self.assertEqual(wf[halve]["inputs"]["image"], [apply_node, 0], name)
+            self.assertEqual(wf[halve]["inputs"]["upscale_method"], "lanczos", name)
+            self.assertEqual(wf[halve]["inputs"]["scale_by"], 0.5, name)
+            # SaveImage 读降采样结果，不是 4x 原图
+            self.assertEqual(wf[_one(wf, "SaveImage")]["inputs"]["images"],
+                             [halve, 0], name)
 
     def test_final_size_is_2496x3648(self):
         """最终尺寸 = 画布 × latent 倍率 × 末尾 2x。
