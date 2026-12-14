@@ -1478,19 +1478,44 @@ class SessionRunner:
         # 现在已经加了 CDN 账本 + 裸名换链两道救，真救不回来就如实说一句，
         # 让对方重发——比瞎画一张强。
         if quote_images and not data_urls:
-            log.warning("引用的 %d 张图一张都没取到，如实告知，不跑模型",
-                        len(quote_images))
-            note = ("你引用的那张图我这边取不到了（当时存的临时副本过期了），"
-                    "麻烦重新发一下原图，或者引用我刚发的那张。")
-            reply_to = str(batch[0].get("message_id") or "") or None
-            try:
-                if self.target == "private":
-                    qq_api.send_private(self.target_id, note, reply_to=reply_to)
-                else:
-                    qq_api.send_group(self.target_id, note, reply_to=reply_to)
-            except Exception:
-                log.exception("告知「引用的图取不到」失败 %s", self.session_key)
-            return
+            # 2026-12-14（用户实测后定）：**账本命中就不许卡在这里**。
+            #
+            # 触发这一段的真实场景：引用几天前机器人发的图。那条消息在协议端
+            # 库里只存了发送参数（本机 `file:///C:/…Temp/wb_qq_img/xxx.png`），
+            # 临时副本 24h 一清就永久死链——这不是「用户图没了」，是**图上没有
+            # 交给 QQ 存**（见 api.image_segment / send_private_file 的注释）。
+            #
+            # 而这类引用**根本不需要图**：正文里那行 `HT-… · 尺寸 · 渠道 · seed`
+            # 跟着引用回来了，账本里有当时真实用过的整段提示词，改词是纯文本的
+            # 活。以前这里一刀切「图取不到就回一句重发」，等于把最该走通的路径
+            # 挡在门口（12-13 05:57 那单 HT-…-055735-714 就这么被误伤的）。
+            #
+            # 所以判据改成：引用正文里能抠到编号、账本也查得到 → 放行，继续按
+            # 纯文本轮跑（`_translate` 的 anchor / 改图管道的账本命中都接得住
+            # 这段原词）。只有账本也查不到时，才如实让对方重发——那种情况确实
+            # 手上什么都没有，瞎画一张比说一句实话更糟。
+            _cited_hit = ""
+            for _t in image_log.find_tags(quoted_text or ""):
+                if image_log.lookup(_t):
+                    _cited_hit = _t
+                    break
+            if _cited_hit:
+                log.info("引用图取不到，但账本命中 %s（%d 张图）→ 按纯文本改词继续跑",
+                         _cited_hit, len(quote_images))
+            else:
+                log.warning("引用的 %d 张图一张都没取到、账本也没有编号，如实告知",
+                            len(quote_images))
+                note = ("你引用的那张图我这边取不到了（当时存的临时副本过期了），"
+                        "麻烦重新发一下原图，或者引用我刚发的那张。")
+                reply_to = str(batch[0].get("message_id") or "") or None
+                try:
+                    if self.target == "private":
+                        qq_api.send_private(self.target_id, note, reply_to=reply_to)
+                    else:
+                        qq_api.send_group(self.target_id, note, reply_to=reply_to)
+                except Exception:
+                    log.exception("告知「引用的图取不到」失败 %s", self.session_key)
+                return
 
         if not text and not data_urls:
             return

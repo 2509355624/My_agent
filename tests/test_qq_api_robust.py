@@ -354,6 +354,73 @@ class TempSessionFallbackTest(unittest.TestCase):
         self.assertIsNone(qq_api.temp_group_of("3985441738"))
 
 
+class ImageSegmentBase64Test(unittest.TestCase):
+    """本地图默认走 `base64://` 段（2026-12-14）。
+
+    起因：`file://` 只是把本机路径交给协议端，它从不上传到 QQ，本机临时副本
+    24h 一清就成永久死链——之后引用这张图 `get_image` 必 retcode 100。
+    走 base64 段，协议端自己上传并把 QQ 的图片 id 记下来，引用才取得到。
+    """
+
+    def _png(self):
+        # 1×1 透明 png，够真就行
+        raw = bytes.fromhex(
+            "89504e470d0a1a0a0000000d4948445200000001000000010806000000"
+            "1f15c4890000000d4944415478da63f8ffff3f0005fe02fea7d6a58b00"
+            "00000049454e44ae426082")
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: os.path.exists(os.path.join(d, "a.png"))
+                        and os.remove(os.path.join(d, "a.png")))
+        p = os.path.join(d, "a.png")
+        with open(p, "wb") as f:
+            f.write(raw)
+        return p, raw
+
+    def test_local_file_becomes_base64_segment(self):
+        p, raw = self._png()
+        seg = qq_api.image_segment(p)
+        self.assertEqual(seg["type"], "image")
+        self.assertTrue(seg["data"]["file"].startswith("base64://"))
+        import base64
+        self.assertEqual(
+            base64.b64decode(seg["data"]["file"][len("base64://"):]), raw)
+
+    def test_opt_out_keeps_file_uri(self):
+        """回退形态必须还在：base64 发不出去时要换回 file://。"""
+        p, _ = self._png()
+        seg = qq_api.image_segment(p, as_base64=False)
+        self.assertTrue(seg["data"]["file"].startswith("file://"))
+
+    def test_http_url_is_left_alone(self):
+        seg = qq_api.image_segment("https://x.test/a.png")
+        self.assertEqual(seg["data"]["file"], "https://x.test/a.png")
+
+    def test_missing_file_falls_back_to_file_uri(self):
+        """文件不在（或读不了）不能把发图这条路挂掉，退回 file:// 让协议端去报错。"""
+        seg = qq_api.image_segment("a.png")
+        self.assertTrue(seg["data"]["file"].startswith("file://"))
+
+    def test_base64_rejected_by_server_retries_with_file_uri(self):
+        """协议端不认 base64:// 时，要自动换 file:// 再发一次，图不能丢。"""
+        p, _ = self._png()
+        # 记下来的必须是**当时**的段：segs 是同一个列表对象，重试时会原地
+        # 换掉最后一段，事后翻 payloads 看到的已经被改过。
+        files = []
+
+        def _call(action, payload, timeout=30):
+            files.append(str(payload["message"][-1]["data"]["file"]))
+            if files[-1].startswith("base64://"):
+                raise RuntimeError("OneBot 调用失败 send_group_msg: bad base64")
+            return {}
+
+        with mock.patch.object(qq_api, "_call", side_effect=_call), \
+                mock.patch.object(qq_api, "_send_log", lambda *a, **k: None):
+            qq_api.send_image("group", "9", p, caption="图来了")
+        self.assertEqual(len(files), 2)
+        self.assertTrue(files[0].startswith("base64://"))
+        self.assertTrue(files[1].startswith("file://"))
+
+
 class ImageReplyAtTest(unittest.TestCase):
     """发图带引用 + @（2026-10-30）。
 

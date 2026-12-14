@@ -10,6 +10,7 @@ SnowLuma（OneBot 11 兼容）HTTP API 封装 + QQ 文本适配
 """
 
 import ast
+import base64
 import itertools
 import json
 import logging
@@ -910,15 +911,40 @@ def text_segment(text):
     return {"type": "text", "data": {"text": text}}
 
 
-def image_segment(path_or_url):
+# 一张图 base64 成段的上限。超过就不塞 JSON（几百 MB 的字符串会把协议端
+# 的解析拖死），退回 file:// 形态。
+_B64_MAX_BYTES = 12 * 1024 * 1024
+
+
+def image_segment(path_or_url, as_base64=True):
     """构造图片消息段。
 
     有两种来源：生图工具产出的本地文件路径，或模型给出的 http 图片地址。
     本地路径要转成 file:// URI（Windows 的反斜杠必须先换成正斜杠）。
+
+    **2026-12-14 起本地文件优先用 `base64://`**：`file://` 交给协议端的是
+    「发送参数」，它只在库里存这串本机路径，从不上传到 QQ——本机临时副本
+    24h 一清（out._sweep），那条消息就成了永久死链，之后谁引用这张图都
+    取不到字节（`get_image` 一律 retcode 100）。用户实测：引用几天前**用户
+    自己发的**图能取到（那是协议端接收流程存下来的媒体），引用几天前**机器人
+    发的**图取不到 —— 差别只在「发送时图有没有交给 QQ」。
+    走 base64 段，协议端拿到的是字节、自己上传并记下 QQ 的图片 id，引用时
+    `get_image` 就能一直重签直链。`as_base64=False` 只给发送失败时的回退用。
     """
     src = str(path_or_url).strip()
     if src.startswith(("http://", "https://")):
         return {"type": "image", "data": {"file": src}}
+    if as_base64:
+        try:
+            if os.path.getsize(src) <= _B64_MAX_BYTES:
+                with open(src, "rb") as f:
+                    raw = f.read()
+                if raw:
+                    return {"type": "image",
+                            "data": {"file": "base64://" + base64.b64encode(raw).decode("ascii")}}
+        except Exception:                             # noqa: BLE001
+            # 读不了就退回 file://，别让发图这条路因为编码挂掉
+            log.warning("图片转 base64 失败，退回 file:// 发送：%s", src)
     abs_path = os.path.abspath(src).replace("\\", "/")
     if not abs_path.startswith("/"):
         abs_path = "/" + abs_path
@@ -1299,24 +1325,36 @@ def send_image(target, target_id, image_path, caption="", reply_to=None,
         segs.append(text_segment(to_qq_text(caption)))
     segs.append(image_segment(image_path))
     data = {}
+
+    def _send(parts):
+        if target == "private":
+            return _call_private(target_id, parts, timeout=60)
+        return _call("send_group_msg",
+                     {"group_id": int(target_id), "message": parts}, timeout=60)
+
     try:
-        if target == "private":
-            data = _call_private(target_id, segs, timeout=60)
-        else:
-            data = _call("send_group_msg",
-                         {"group_id": int(target_id), "message": segs}, timeout=60)
+        data = _send(segs)
     except RuntimeError as exc:
-        bare = [s for s in segs if s.get("type") != "reply"]
-        if len(bare) == len(segs):
-            raise                     # 本来就没带引用，照原样往上报
-        log.warning("带引用的图发不出去（%s %s），去掉引用重发一次：%s",
-                    target, target_id, exc)
-        segs = bare
-        if target == "private":
-            data = _call_private(target_id, segs, timeout=60)
-        else:
-            data = _call("send_group_msg",
-                         {"group_id": int(target_id), "message": segs}, timeout=60)
+        # ① base64 段发不出去（协议端不认这个形态）→ 换回 file:// 再发一次。
+        #   图不能丢：宁可之后引用取不到，也不能这一张直接发不出去。
+        if str((segs[-1].get("data") or {}).get("file", "")).startswith("base64://"):
+            log.warning("base64 图片段发不出去（%s %s），换 file:// 重发：%s",
+                        target, target_id, exc)
+            segs[-1] = image_segment(image_path, as_base64=False)
+            try:
+                data = _send(segs)
+                exc = None
+            except RuntimeError as exc2:
+                exc = exc2
+        if exc is not None:
+            # ② 带引用的图发不出去（引用目标已撤回等）→ 剔掉引用段重发。
+            bare = [s for s in segs if s.get("type") != "reply"]
+            if len(bare) == len(segs):
+                raise                 # 本来就没带引用，照原样往上报
+            log.warning("带引用的图发不出去（%s %s），去掉引用重发一次：%s",
+                        target, target_id, exc)
+            segs = bare
+            data = _send(segs)
     # 日志必须在 return 前面：加返回值那次把它落到了 return 之后，
     # 等于发图一行日志都不打（2026-10-31 修）。
     _send_log(target, target_id, segs)
