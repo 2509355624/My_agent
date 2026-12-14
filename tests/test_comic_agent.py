@@ -1207,6 +1207,24 @@ class PromptTest(unittest.TestCase):
         self.assertNotIn("这族标签库里齐全", p)
         self.assertIn("边界与原因见规则 20", p)
 
+    def test_rule20_object_handoff_draws_result_not_process(self):
+        """规则 20 补丁（2026-12-14）：物件交接画结果、不画过程。
+
+        《错递的那瓶水》整话实犯：旁白「我递水给她」，画面却写
+        `holding ... toward the viewer`（她递向镜头）——我的动作被镜像到
+        女主身上。豁免句「递东西不是接触类」只教了她→我的方向，我→她
+        没有任何规则覆盖，这个空洞从 V1 一直漏到 V3。
+        """
+        p = comic_agent._system_prompt(3)
+        self.assertIn("物件交接：画结果，不画过程", p)
+        self.assertIn("我递给她", p)
+        self.assertIn("她递给我", p)
+        self.assertIn("绝对不许把我的动作镜像到她身上", p)
+        self.assertIn("标签和画面对一遍物件归属", p)
+        # V3（默认档）与修正档共用这段规则，必须同步带上
+        v3 = comic_agent._system_prompt(3, pov_mode="pov_v3")
+        self.assertIn("物件交接：画结果，不画过程", v3)
+
     def test_rule20_direction_by_subject_not_landing(self):
         """规则 20 补丁（2026-10-18）：方向靠「主语 + 手在不在场」定，不靠词义猜。
 
