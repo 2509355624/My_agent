@@ -4318,7 +4318,8 @@ def output_images(entry, job=None, body=""):
                 continue
             sub = str(img.get("subfolder") or "").strip("/\\") or body
             name = str(img["filename"])
-            out.append("%s/%s" % (sub, name) if sub else name)
+            rel = "%s/%s" % (sub, name) if sub else name
+            out.append(comfy_out.compact_image(rel))
     return out
 
 

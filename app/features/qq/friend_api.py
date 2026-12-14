@@ -452,7 +452,13 @@ def api_img():
     path = os.path.join(_gallery_dir(qq), name)
     if not os.path.isfile(path):
         return jsonify({"ok": False, "error": "这张已经清了"}), 404
-    mime = "image/webp" if name.lower().endswith(".webp") else "image/png"
+    # 2026-12-14：大图会被压成 `.jpg`（comfy_out.compact_image），原来只有
+    # webp/png 两个分支，jpg 会被当成 PNG 发出去（浏览器按声明的 MIME 解析
+    # 会直接花屏）。
+    low = name.lower()
+    mime = ("image/jpeg" if low.endswith((".jpg", ".jpeg"))
+            else "image/webp" if low.endswith(".webp")
+            else "image/png")
     # 图是自己的，但别让中间层存——退出登录后不该还能从缓存里翻出来
     resp = send_file(path, mimetype=mime, conditional=False)
     resp.headers["Cache-Control"] = "private, max-age=600"

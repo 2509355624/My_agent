@@ -1224,6 +1224,36 @@ def discard_numbered_images(task_dir, no, kinds=("raw", "final")):
     return removed
 
 
+def _as_png(raw):
+    """收到 JPEG 字节就转回 PNG（2026-12-14）。
+
+    ComfyUI 那头从 2026-12-14 起会把超过 6MB 的大图压成 JPG
+    （`comfy_out.compact_image`：krea2 4x 的 2496×3648 PNG 从 15MB 降到
+    3.5MB）。但漫画任务目录这一层的口径是**写死的 `.png`**：
+    `raw_path`/`final_path`/`watermark_path` 的命名、`/api/comic/img` 的正则、
+    缩略图 `thumb.src_rel` 全都按 `.png` 认。所以这里把 JPG 字节转回 PNG 再
+    落盘——文件名和页面口径不变，`send_from_directory` 声明的 MIME 也对得上，
+    不会出现「页面上一排破图」。
+
+    体积上这里没省（漫画的 raw/final 仍是 PNG），那是另一件事：要让这一层也
+    变小，得把后缀一路放到 `.jpg`，牵动命名 / 正则 / 缩略图 / 打包好几处。
+    转码失败就原样写回——宁可存一张 JPG 顶着 `.png` 名（PIL 认内容、只是
+    浏览器可能不显示），也不要整格图都丢。
+    """
+    if raw[:3] != b"\xff\xd8\xff":
+        return raw
+    try:
+        import io
+        from PIL import Image
+        with Image.open(io.BytesIO(raw)) as im:
+            buf = io.BytesIO()
+            im.save(buf, "PNG")
+        return buf.getvalue()
+    except Exception as e:            # noqa: BLE001
+        log.warning("JPG 转 PNG 失败，按原字节落盘（%s）", e)
+        return raw
+
+
 def _download(filename, dst):
     """把 ComfyUI 那边的输出图取到本地。
 
@@ -1254,7 +1284,7 @@ def _download(filename, dst):
             resp.raise_for_status()
             def _write(tmp, content=resp.content):
                 with open(tmp, "wb") as f:
-                    f.write(content)
+                    f.write(_as_png(content))
             _publish_file(dst, _write)
             return dst
         except Exception as e:
@@ -1292,7 +1322,16 @@ def _copy_from_comfy_output(filename, dst):
     src = os.path.join(root, *parts)
     if not os.path.isfile(src):
         return None
-    _publish_file(dst, lambda tmp: shutil.copyfile(src, tmp))
+
+    def _copy(tmp, src=src):
+        # 不整份复制：源可能是 ComfyUI 那头刚压出来的 `.jpg`，要按 `_as_png`
+        # 的口径换成 PNG 再落盘（原因见 `_as_png`）。
+        with open(src, "rb") as f:
+            raw = f.read()
+        with open(tmp, "wb") as f:
+            f.write(_as_png(raw))
+
+    _publish_file(dst, _copy)
     log.warning("改从 ComfyUI output 目录直接取图：%s", src)
     return dst
 

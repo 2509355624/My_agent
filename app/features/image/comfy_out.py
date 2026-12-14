@@ -34,8 +34,11 @@ output/
 """
 
 import copy
+import logging
 import os
 import re
+
+log = logging.getLogger("comfy_out")
 
 # Windows 路径里的非法字符 + 控制字符。群号是数字，其实碰不到；留着是为了
 # 哪天把群名放进来（`_safe("原神:交流")` → `原神_交流`）也不会炸。
@@ -303,3 +306,79 @@ def prune_same_panel_runs(rel, panel_no, root=None):
         except OSError:
             pass
     return removed
+
+
+# ─── 大图压成 JPG（2026-12-14，用户拍板「JPG q95、无色度抽样」）──────────
+#
+# 起因：krea2 族末尾换成 4x 写实超分之后，2496×3648 的 PNG 从 8.5MB 涨到
+# 15MB（`4xNMKDSuperscale` 在平滑区也烘焙了一层高频颗粒，而 PNG 是无损
+# 编码、对颗粒极贵）。同一张图存 JPG q95 + 4:4:4 只有 3.5MB，PSNR 41.7dB
+# ——肉眼看不出，40 以下才开始在纯色渐变里出色块。
+#
+# **只给超过阈值的图动手**：绝大多数渠道出 1~3MB 的 PNG，一个都不碰，下游
+# 对 `.png` 后缀的假设全部不受影响；会被换成 `.jpg` 的只有 krea2 4x、rs29、
+# miao 这类十几 MB 的大图（2026-12-14 全库 6917 张里只有 110 张 >10MB）。
+#
+# 为什么不在 ComfyUI 里直接出 JPG：内置保存节点只有 png / exr / avif
+# （`SaveImageAdvanced` 实测），`SaveImage` 的 PNG 是写死的；为此改 ComfyUI
+# 源码或加自定义节点都会在下次升级时被覆盖，还得多重启一个进程。
+_COMPACT_OVER_MB = 6.0
+_COMPACT_QUALITY = 95
+
+
+def compact_image(rel, root=None):
+    """太大的 PNG → 同目录同名的 JPG（q95、色度不抽样），返回新的相对路径。
+
+    幂等：`.jpg` 已经躺在盘上就直接用它（不重编码、不重删）。
+    **任何一步出错都原样返回 rel**——省磁盘是优化，不能变成「出图失败」的新
+    原因。原 PNG 只在 JPG 确实写出来、且确实更小时才删。
+
+    调用点：`image_jobs.output_images()`，也就是图刚落盘、任何下游（发图 /
+    记账 / 网页地址 / 漫画台下载）还没拿到路径之前。
+    """
+    rel = str(rel or "").replace("\\", "/").strip("/")
+    if not rel.lower().endswith(".png"):
+        return rel
+    jpg_rel = rel[:-4] + ".jpg"
+    png_path = local_output_path(rel, root)
+    jpg_path = local_output_path(jpg_rel, root)
+    if not png_path or not jpg_path:
+        return rel                       # 远端 ComfyUI / 路径不合法
+    if os.path.isfile(jpg_path) and os.path.getsize(jpg_path):
+        _drop(png_path)                  # 上次压过了（PNG 可能没删干净）
+        return jpg_rel
+    try:
+        size = os.path.getsize(png_path)
+    except OSError:
+        return rel                       # 图还没写盘 / 被清理了
+    if size <= _COMPACT_OVER_MB * 1024 * 1024:
+        return rel
+    tmp = jpg_path + ".tmp"
+    try:
+        from PIL import Image
+        with Image.open(png_path) as im:
+            im.convert("RGB").save(tmp, "JPEG", quality=_COMPACT_QUALITY,
+                                   subsampling=0, optimize=False)
+        if not os.path.isfile(tmp) or not os.path.getsize(tmp):
+            raise RuntimeError("转码后是空文件")
+        os.replace(tmp, jpg_path)
+    except Exception as e:               # noqa: BLE001 — 什么错都不该让出图挂
+        log.warning("大图转 JPG 失败，保留 PNG：%s（%s）", rel, e)
+        _drop(tmp)
+        return rel
+    if os.path.getsize(jpg_path) >= size:
+        _drop(jpg_path)                  # 极少数（本来就不是照片）反而更大
+        return rel
+    _drop(png_path)
+    log.info("大图转 JPG：%s → %s（%.1fMB → %.1fMB）", rel, jpg_rel,
+             size / 1024 / 1024, os.path.getsize(jpg_path) / 1024 / 1024)
+    return jpg_rel
+
+
+def _drop(path):
+    """删文件，删不掉就算了（Windows 上文件被占着是常态）。"""
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
