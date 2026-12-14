@@ -126,6 +126,32 @@ class ImageLedgerTest(_TempStateMixin, unittest.TestCase):
         self.assertEqual(qq_api.lookup_image_url("nope"), "")
         self.assertEqual(qq_api.lookup_image_url(""), "")
 
+    def test_falls_back_to_history_when_get_msg_has_no_image_id(self):
+        """base64 段发出后 `get_msg` 的图片段 url/file **全空**（协议端本地库
+        不留图，实测 -1985706880）。这时要靠聊天记录（服务端视角）拿 CDN 直链，
+        否则自发图账本对 base64 这条改动等于废掉。"""
+        self.call.return_value = {"message": [
+            {"type": "image", "data": {"url": "", "file": "", "summary": ""}}]}
+        hist = {"message_id": "47", "message": [
+            {"type": "image", "data": {
+                "url": "https://cdn/47.jpg",
+                "file": "c5faa79947aa339778ba093ba7e6b7ac.png"}}]}
+        with mock.patch.object(qq_api, "find_in_history",
+                               return_value=hist) as fh:
+            url = qq_api.remember_image_url("47", target="private",
+                                            target_id="2509355624")
+        self.assertEqual(url, "https://cdn/47.jpg")
+        self.assertEqual(qq_api.lookup_image_url("47"), "https://cdn/47.jpg")
+        self.assertEqual(fh.call_args.args[0], "47")
+
+    def test_history_fallback_needs_a_session(self):
+        """没有会话就没法翻记录——不许瞎翻，返回空。"""
+        self.call.return_value = {"message": [
+            {"type": "image", "data": {"url": "", "file": ""}}]}
+        with mock.patch.object(qq_api, "find_in_history") as fh:
+            self.assertEqual(qq_api.remember_image_url("48"), "")
+        self.assertFalse(fh.called)
+
     def test_lookup_ignores_non_http_entry(self):
         with open(os.path.join(self.dir, "urls.json"), "w", encoding="utf-8") as f:
             json.dump({"46": {"url": "file:///C:/x.png", "at": 1}}, f)
@@ -278,7 +304,9 @@ class SendImageSpawnsRememberTest(unittest.TestCase):
              mock.patch.object(qq_api, "threading") as th:
             self.assertEqual(qq_api.send_image("group", "1", "D:/x.png"), "555")
         th.Thread.assert_called_once()
-        self.assertEqual(th.Thread.call_args.kwargs["args"], ("555",))
+        # 2026-12-14：记账线程还要带上会话，get_msg 挑不到直链时靠聊天记录兜底
+        self.assertEqual(th.Thread.call_args.kwargs["args"],
+                         ("555", "group", "1"))
         self.assertEqual(th.Thread.call_args.kwargs["target"],
                          qq_api._remember_image_url_later)
         self.assertTrue(th.Thread.call_args.kwargs["daemon"])

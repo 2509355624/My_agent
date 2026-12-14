@@ -511,33 +511,56 @@ def lookup_image_url(message_id):
     return url if url.startswith(("http://", "https://")) else ""
 
 
-def remember_image_url(message_id, timeout=8):
-    """发图成功后记下这条消息里图片的 CDN 直链。**尽力而为，绝不抛。**
-
-    必须在「本机文件还在」的时候调（`send_image` 返回后立刻调就是），
-    这时协议端 `get_msg` 的图片重签才会成功。
-    """
-    mid = str(message_id or "").strip()
-    if not mid:
-        return ""
-    try:
-        msg = _call("get_msg", {"message_id": mid}, timeout=timeout) or {}
-    except Exception as exc:                              # noqa: BLE001
-        log.info("自发图地址记账失败，get_msg 没取到 %s：%s", mid, exc)
-        return ""
-    url = ""
+def _scan_cdn_url(msg, timeout=8):
+    """从一条消息里挑出图片的 CDN 直链。挑不到返回空串。"""
     for seg in (msg.get("message") or []):
         if not isinstance(seg, dict) or seg.get("type") != "image":
             continue
         data = seg.get("data") or {}
         cand = str(data.get("url") or "").strip()
         if cand.startswith(("http://", "https://")):
-            url = cand
-            break
+            return cand
         cand = image_cache_url(data.get("file"), timeout=timeout)
         if cand:
-            url = cand
-            break
+            return cand
+    return ""
+
+
+def remember_image_url(message_id, timeout=8, target=None, target_id=None):
+    """发图成功后记下这条消息里图片的 CDN 直链。**尽力而为，绝不抛。**
+
+    必须在「本机文件还在」的时候调（`send_image` 返回后立刻调就是），
+    这时协议端 `get_msg` 的图片重签才会成功。
+
+    2026-12-14：发图改 `base64://` 段之后，`get_msg` 回来的图片段 `url` 和
+    `file` **都是空的**（协议端本地库既不存 base64 原文也不存上传后的名字，
+    实测 -1985706880 / -459147369 两条对比：老的 file:// 有本机路径、新的
+    全空）。但**服务端视角的聊天记录里是完整的 CDN 直链 + QQ 侧的图片名**
+    （同一张图 `find_in_history` 0.6 秒就拿到 `multimedia.nt.qq.com.cn/...`）。
+    所以 get_msg 挑不到就翻一次聊天记录兜底——否则 base64 这条改动等于把
+    自发图账本废掉，之后引用这张图永远没有地址。
+    """
+    mid = str(message_id or "").strip()
+    if not mid:
+        return ""
+    url = ""
+    try:
+        msg = _call("get_msg", {"message_id": mid}, timeout=timeout) or {}
+    except Exception as exc:                              # noqa: BLE001
+        log.info("自发图地址记账失败，get_msg 没取到 %s：%s", mid, exc)
+        msg = {}
+    if isinstance(msg, dict):
+        url = _scan_cdn_url(msg, timeout=timeout)
+    if not url and target and target_id:
+        try:
+            hist = find_in_history(mid, target, target_id, count=20,
+                                   timeout=timeout)
+        except Exception:                                 # noqa: BLE001
+            hist = None
+        if isinstance(hist, dict):
+            url = _scan_cdn_url(hist, timeout=timeout)
+            if url:
+                log.info("自发图地址记账改用聊天记录：%s", mid)
     if not url:
         return ""
     now = time.time()
@@ -555,18 +578,23 @@ def remember_image_url(message_id, timeout=8):
     return url
 
 
-def _remember_image_url_later(message_id, tries=4, delay=2.5):
+def _remember_image_url_later(message_id, target=None, target_id=None,
+                              tries=4, delay=2.5):
     """发出去之后**过一会儿**再记账。返回是否记上。
 
     为什么不能紧接着就记（2026-12-07 12:58:56 实测打脸）：`send_image` 一返回
     就去问，协议端媒体缓存还没注册这张图，`get_msg` / `get_image` 全是
     `retcode 100 image not found in cache`；过上几分钟再问，同一个 message_id
     就能拿到 CDN 直链了。等 2.5 秒开始、最多 4 次（约 10 秒）足够覆盖注册延迟。
+
+    `target` / `target_id` 只用于「get_msg 挑不到就翻聊天记录」那条兜底
+    （base64 段发出后协议端本地库不留图，见 `remember_image_url`）。
     """
     for _ in range(tries):
         time.sleep(delay)
         try:
-            if remember_image_url(message_id):
+            if remember_image_url(message_id, target=target,
+                                  target_id=target_id):
                 return True
         except Exception:                                 # noqa: BLE001
             log.info("自发图延迟记账出错，稍后重试", exc_info=True)
@@ -1366,6 +1394,7 @@ def send_image(target, target_id, image_path, caption="", reply_to=None,
         # 「取图失败 → 拿老账本瞎生成」就是这么来的）。
         # **必须异步 + 延迟**：发完立刻问还没注册（实测 retcode 100），丢线程里
         # 隔 2.5 秒起问，不耽误这条消息的发送返回。
-        threading.Thread(target=_remember_image_url_later, args=(mid,),
+        threading.Thread(target=_remember_image_url_later,
+                         args=(mid, target, target_id),
                          daemon=True).start()
     return mid
