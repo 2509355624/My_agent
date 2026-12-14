@@ -4468,6 +4468,20 @@ class BooruOrderTest(unittest.TestCase):
         self.assertNotIn("用户：画个银发女高中生", t)
         self.assertNotIn("score_7", t)
 
+    def test_web_entry_directions_are_listed_and_never_invented(self):
+        """2026-12-14 用户拍板：告诉用户「发什么指令能触发」就够，链接仍由代码填。
+
+        `friend_site.url()` 读 `state/friend_url.txt`，Cloudflare Quick
+        Tunnel 每次重启换地址——模型自己拼域名等于发死链，所以模板只教
+        指令、明令禁止编链接，六条入口一条不许漏。
+        """
+        t = self._t()
+        for page in ("预设网页", "/画廊", "/漫画台", "/工作台",
+                     "/跑图台", "/换装"):
+            with self.subTest(page=page):
+                self.assertIn(page, t)
+        self.assertIn("不许自己编域名", t)
+
     def test_chan_hint_moved_to_the_tail(self):
         """`{chan_hint}` 原来在正文正中（2574 字处）。
 
