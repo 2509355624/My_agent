@@ -870,11 +870,26 @@ def candidates(provider=None, model=None, require_vision=False, strict=False):
         # 调用方没点名 = 用管理页「全局文本模型调度」那一格（2026-12-02）。
         # 全局槽从「只有 provider」扩成「provider + 型号」，这里必须补链头：
         # 不补的话链头仍是链字符串第一项，选中的型号永远轮不到。
-        g_pid = str(settings.get("provider") or "").strip().lower()
-        if g_pid in PROVIDERS:
-            head = (g_pid, (model or "").strip()
-                    or str(settings.get("model") or "").strip()
-                    or PROVIDERS[g_pid]["model"])
+        #
+        # 2026-12-15：**带图轮次先挑视觉槽**。文本槽和视觉槽现在是两格（用户
+        # 当天拍板：文本走中转站、识图走官方），而 `attach_mode and turn_count
+        # == 1` 只置 require_vision、不点名 provider——不在这里先挑视觉槽，head
+        # 就会落在文本槽（中转站 deepseek-v4.1-flash-1214，vision=False），撞下面
+        # 那个「不能读图 + 已关闭降级链」的 RuntimeError，带图对话整轮失败。
+        # 点名了但读不了图的不动：那是调用方明确选的，照老路试，不能偷偷换模型。
+        if require_vision:
+            v_pid = str(settings.get("vision_provider") or "").strip().lower()
+            if v_pid in PROVIDERS:
+                v_head = (v_pid, str(settings.get("vision_model") or "").strip()
+                          or PROVIDERS[v_pid]["model"])
+                if provider_vision(*v_head):
+                    head = v_head
+        if head is None:
+            g_pid = str(settings.get("provider") or "").strip().lower()
+            if g_pid in PROVIDERS:
+                head = (g_pid, (model or "").strip()
+                        or str(settings.get("model") or "").strip()
+                        or PROVIDERS[g_pid]["model"])
 
     # 2026-12-05 用户拍板：网页扮演里**没充值的人一律不许打站主付费的官方**。
     # 12-04 那次只撤掉了「链尾兜底」，挡不住「链头本来就是官方」——
