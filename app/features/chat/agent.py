@@ -940,9 +940,14 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
         if (provider_vision(eff["provider"], eff["model"])
                 and not force_vision):
             attach_mode = True
-        elif not force_vision and not provider and not model:
-            # 没点名模型 = 跟管理页那个全局槽走（2026-12-15 用户拍板：全局
+        elif not force_vision and not provider:
+            # 没点名 provider = 跟管理页那个全局槽走（2026-12-15 用户拍板：全局
             # 一格控制。文本槽 = 免费中转站，视觉槽 = 官方 DeepSeek）。
+            #
+            # 判据只看 provider、**不看 model**：管理页切「继承全局」只会清
+            # provider，model 框里常留着上一家的名字（现场：qq 的 agent.json
+            # 是 provider="" + model="deepseek-flash"）。那种残留的 model 是
+            # 套在「全局那家」身上的，不代表用户点名了模型，照样算「跟全局走」。
             #
             # 全局文本槽若读不了图（中转站就是），**不是**把图转成文字交给它
             # 回答，而是**整轮换到视觉槽**：图跟系统提示词一起，一次调用由
