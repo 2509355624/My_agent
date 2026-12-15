@@ -1177,8 +1177,15 @@ function renderEffective() {
     warn.classList.add('hidden');
   } else {
     const vp = labelOf(detail.vision_provider) + ' · ' + (detail.vision_model || '—');
-    warn.textContent = '当前模型读不了图。带图消息会先由「' + vp + '」识别成文字'
-      + '再交给它 —— 图能看，但细节以识别结果为准。';
+    // 2026-12-15 起两条路不一样，别再说成一句：没点名 provider（继承全局）
+    // 时带图轮**整轮换人**，走视觉槽一次答完；点名了一个读不了图的才退化成
+    // 「先识别成文字再交给它」。写错会让用户以为带图还要多等一轮。
+    warn.textContent = typed
+      ? ('当前模型读不了图。带图消息会先由「' + vp + '」识别成文字'
+         + '再交给它 —— 图能看，但细节以识别结果为准。')
+      : ('继承全局时：纯文本走文本槽，带图那一轮整轮换到「' + vp
+         + '」，图跟系统提示词一次发过去，不会多绕一轮。'
+         + '（model 框留空才算真正跟着全局走）');
     warn.classList.remove('hidden');
   }
   syncModelPick();

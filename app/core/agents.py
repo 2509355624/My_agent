@@ -894,6 +894,15 @@ def _normalize(cfg):
         out[key] = val.strip() if isinstance(val, str) else ""
     _prov = out["provider"].lower()
     out["provider"] = _prov if _prov in PROVIDERS else ""
+    # provider 留空 =「继承全局」，**model 必须一起继承**。
+    # 管理页切「继承全局」只清 provider，model 输入框里常留着上一家的名字，
+    # 存下来就是 provider="" + model="deepseek-flash" 这种残缺组合：下游
+    # （对话、出图出词）把它理解成「用全局那家 + 这个名字」，于是中转站收到
+    # 一个官方型号 → HTTP 404 model is not available on this endpoint。
+    # 2026-12-15 用户用自己的号测图就连撞这一枪（qq_bot.log 12:35:02）。
+    # 模型名是某一家专属的，没有 provider 就没有意义，直接丢掉。
+    if not out["provider"]:
+        out["model"] = ""
 
     # context_budget：0 = 继承全局。只接受区间内的整数——写错（空串、非数字、
     # 越界）一律归 0，不让一个手滑的数字把压缩彻底关掉、或调到每轮都摘要。
