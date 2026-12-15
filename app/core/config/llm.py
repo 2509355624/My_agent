@@ -331,8 +331,20 @@ def get_llm_settings():
     except Exception:
         patch = {}
 
-    provider = str(patch.get("LLM_PROVIDER", LLM_PROVIDER) or LLM_PROVIDER)
-    provider = provider.strip().lower()
+    # ─── 文本槽：provider 留空 =「继承全局」，**model 必须一起继承** ───
+    # 模型名是某一家专属的。如果 provider 回落到了 .env，model 却留着上一家
+    # 写进去的名字（典型现场：管理页切「继承」只清了 provider，文本槽的 model
+    # 输入框里还残留视觉槽那个 deepseek-flash），就会拼出
+    # (cx_a1b2c3d4, deepseek-flash) 这种不存在的组合，请求被对方判
+    # HTTP 404 "model is not available on this endpoint"
+    # ——2026-12-15 用户切「继承链路」撞的就是这一枪，别再让它复发。
+    raw_pid = str(patch.get("LLM_PROVIDER", "") or "").strip().lower()
+    if raw_pid:
+        provider = raw_pid
+        model_src = str(patch.get("LLM_MODEL", LLM_MODEL) or "").strip()
+    else:
+        provider = str(LLM_PROVIDER or "").strip().lower()
+        model_src = str(LLM_MODEL or "").strip()
     if provider not in PROVIDERS:
         provider = LLM_PROVIDER
 
@@ -347,7 +359,7 @@ def get_llm_settings():
             value = cast(default)
         return max(low, min(high, value))
 
-    model = str(patch.get("LLM_MODEL", LLM_MODEL) or "").strip()
+    model = model_src
     if not model:
         model = str(PROVIDERS.get(provider, {}).get("model") or "")
 
