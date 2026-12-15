@@ -1187,6 +1187,16 @@ KREA2_CHANNELS = [
     "krea2-general", "krea2-jiguang", "krea2-shanliang", "krea2-xianshi",
 ]
 
+# 二段的 denoise 分两档（2026-12-15）：表里没写的按 0.35。
+# 极光 / 闪亮 / 现实这三条 2026-11-17 就单独调到 4 步 / 0.42 了（极光是
+# krea2 族唯一的 i2i 渠道，denoise 高一点才有「按提示词重画」的力度），
+# 这次只把其余五条从 2 步 / 0.3 提到 4 步 / 0.35，不动它们。
+KREA2_STAGE2_DENOISE = {
+    "krea2-jiguang": 0.42,
+    "krea2-shanliang": 0.42,
+    "krea2-xianshi": 0.42,
+}
+
 # 2026-12-10 用户拍板封存四条（30 天用量 ≤10 次）：米山舞 / 柔光 / 写实 / 鬼针草。
 # 目录已挪进 `skills/_off/`，不再进形状锁；旧点名词仍留在 `_FIXED_CHAN_MAP`
 # 里兜底（点了落默认档，不会把词塞进提示词）。
@@ -1282,53 +1292,50 @@ class Krea2ChannelTest(unittest.TestCase):
         所以这里逐个连线钉住，而不只是数节点个数。
 
         倍率演进：2.0（2026-10-09 加第二遍扩散时）→ **1.2**（2026-11-15 降口径）
-        → **1.5**（2026-11-16 用户拍板「一次采样之后 1.5x 放大，然后二次采样，
-        最后 2x 放大」）。二段 denoise 同步是 0.3，不是初版那个 0.5。
+        → **1.5**（2026-11-16 用户拍板「一次采样之后 1.5x 放大，然后二次采样」）。
+
+        插值 **2026-12-15 从 `nearest-exact` 换成 `bislerp`**：1.5 不是整数倍，
+        最近邻会按 1/2/1/2 复制行列，把 8px 的潜空间单元拉成 8/16px 不等的硬块；
+        二段又只有 2~4 步、覆盖不住，硬块一路留到最后，100% 放大看脸就是方块纹理。
+        `bislerp` 是潜空间双线性球面插值，出来的底子本身就是连续过渡的。
         """
         for name in KREA2_CHANNELS:
             wf = _load(name)
             up = _upscale(wf)
             s1, s2 = _stage1(wf), _stage2(wf)
             self.assertEqual(wf[up]["inputs"]["samples"][0], s1, name)
-            self.assertEqual(wf[up]["inputs"]["upscale_method"], "nearest-exact", name)
+            self.assertEqual(wf[up]["inputs"]["upscale_method"], "bislerp", name)
             self.assertEqual(wf[up]["inputs"]["scale_by"], 1.5, name)
             self.assertEqual(wf[s2]["inputs"]["latent_image"][0], up, name)
-            self.assertEqual(wf[s2]["inputs"]["denoise"], 0.3, name)
+            self.assertEqual(wf[s2]["inputs"]["denoise"],
+                             KREA2_STAGE2_DENOISE.get(name, 0.35), name)
             self.assertEqual(wf[_one(wf, "VAEDecode")]["inputs"]["samples"][0], s2, name)
 
-    def test_stage2_runs_two_steps(self):
-        """二段固定 2 步（2026-10-09 用户拍板，8 → 3 → 2）。
+    def test_stage2_runs_four_steps(self):
+        """二段 **4 步**（2026-12-15 从 2 步提上来）；denoise 见 `KREA2_STAGE2_DENOISE`。
 
-        **为什么砍步数不塌**：`comfy/samplers.py` 的 `set_steps` 是
-        `new_steps = int(steps/denoise)` 再取 `sigmas[-(steps + 1):]`。所以
-        denoise=0.5 时，`steps=8` 跑「16 步表的最后 8 段」、`steps=2` 跑
-        「4 步表的最后 2 段」——**起点恒为 σmax/2、终点恒为 0，区间与步数无关**，
-        只是步长从 σmax/16 粗到 σmax/4。
+        **为什么从 2 步回到 4 步**：2 步在 denoise 0.3~0.42 上只够「拂一遍」，
+        潜空间放大留下的硬块（`nearest-exact` 时代尤其明显）它修不平，等于把
+        30% 的新细节盖在 70% 的方块底子上。步数 ×2 只多花几秒（二段跑在
+        1248×1824，实测约 5.8 s/步），换来的是二段真能把放大后的底子重画一遍。
 
-        二段跑在 1664×2432 上（像素是一段的 4 倍），单步耗时是一段的 4~5 倍，
-        8 步时占掉单张 173.9s 里的 130.3s，所以它是唯一值得动的地方。
-
-        **真机 A/B（同 seed 同提示词，只改这一段步数）**：
-        | 步数 | 单张 | vs 3 步的像素差 |
-        |---|---|---|
-        | 3 | 86~88s | — |
-        | **2** | **~69s** | 均值 3.92，仅 **0.1%** 的像素差 >40 |
-        | 1 | ~54s | 均值 9.54，**1.4%** 的像素差 >40 |
-
-        2 步与 3 步肉眼无法区分（蕾丝花边、发丝、书脊纹理都在）；**1 步明显劣化**：
-        蕾丝纹理整片消失、胸衣变成光滑柔焦面，头发里还多出一道橙红色伪影。
-        所以停在 2 步——1 步省下的 15s 不值。
+        历史（2026-10-09 那轮 8 → 3 → 2 的 A/B）仍旧成立：2 步与 3 步肉眼分不出、
+        1 步明显劣化。那时末尾还有一道 4x 像素放大在替二段「擦平」硬块；现在
+        末尾放大已旁路，二段是自己扛细节的最后一步，所以步数得给回来。
 
         一段仍锁 8 步（见 `test_cfg_is_one_and_negative_is_empty`）：它跑在
-        832×1216 上只占 24~32s，砍它省不了多少却直接动成图质量。
-        `denoise` 现锁 **0.3**（初版 0.5，2026-11-15 连同 latent 倍率一起降下来）
-        ——改它等于换掉整个 sigma 区间。
+        832×1216 上，砍它省不了多少却直接动成图质量。
+
+        denoise 分两档：多数渠道 0.35（原 0.3 稍抬，配合 4 步把放大痕迹压实）；
+        `krea2-jiguang` / `krea2-shanliang` / `krea2-xianshi` 本来就是
+        4 步 / 0.42（2026-11-17 单独调过，改图重绘比例更高），这次不动。
         """
         for name in KREA2_CHANNELS:
             wf = _load(name)
             s2 = _stage2(wf)
-            self.assertEqual(wf[s2]["inputs"]["steps"], 2, name)
-            self.assertEqual(wf[s2]["inputs"]["denoise"], 0.3, name)
+            self.assertEqual(wf[s2]["inputs"]["steps"], 4, name)
+            self.assertEqual(wf[s2]["inputs"]["denoise"],
+                             KREA2_STAGE2_DENOISE.get(name, 0.35), name)
 
     def test_skill_md_steps_match_the_workflow(self):
         """文档里的步数必须等于 workflow.json 里的步数——**骨架 `krea2` 也算**。
@@ -1392,13 +1399,17 @@ class Krea2ChannelTest(unittest.TestCase):
             self.assertEqual(wf[_one(wf, "SaveImage")]["inputs"]["images"],
                              [halve, 0], name)
 
-    def test_final_size_is_2496x3648(self):
-        """最终尺寸 = 画布 × latent 倍率 × 末尾 2x。
+    def test_final_size_is_1248x1824(self):
+        """最终尺寸 = 画布 × latent 倍率（末尾 4x 已被全局旁路）。
 
         演进：4x 时代 3328×4864（真实细节只有 1.01 MP）→ 插第二遍扩散后仍
         3328×4864（2.0× latent）→ 2026-11-15 降成 1.2× 出 2000×2912 →
-        **2026-11-16 用户拍板 1.5×**：832×1216 → 二段 1248×1824 →
-        末尾 2x → **2496×3648**（9.1 MP）。
+        2026-11-16 用户拍板 1.5×：832×1216 → 二段 1248×1824 →（当时末尾还有
+        2x）2496×3648 → **2026-12-15 末尾放大整条撤掉，直出 1248×1824**。
+
+        末尾那道放大在生产里已经被 `state/image_upscale_policy.json` 旁路
+        （`keep_upscale` 里不再有 `krea2-`），所以**用户拿到的就是 1248×1824**；
+        `workflow.json` 里仍留着 4x + 0.5 的节点，只在关掉旁路时才回到 2496×3648。
 
         注意这里按「画布 × 倍率」直算，不带 ComfyUI 那层 8 对齐取整；
         832/8=104、1216/8=152，乘 1.5 后是 156 / 228，全是整数，无取整误差。
@@ -1407,9 +1418,9 @@ class Krea2ChannelTest(unittest.TestCase):
             wf = _load(name)
             lat = wf[_one(wf, "EmptyLatentImage")]["inputs"]
             scale = wf[_upscale(wf)]["inputs"]["scale_by"]
-            fw = lat["width"] * scale * 2      # 末尾那道 2x 像素放大
-            fh = lat["height"] * scale * 2
-            self.assertEqual((fw, fh), (2496.0, 3648.0),
+            fw = lat["width"] * scale
+            fh = lat["height"] * scale
+            self.assertEqual((fw, fh), (1248.0, 1824.0),
                              "%s 最终尺寸算出来是 %gx%g" % (name, fw, fh))
             # 竖屏：高 > 宽（横屏由 image_jobs.landscape_workflow 对调宽高）
             self.assertGreater(lat["height"], lat["width"], name)
