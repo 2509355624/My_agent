@@ -940,7 +940,30 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
         if (provider_vision(eff["provider"], eff["model"])
                 and not force_vision):
             attach_mode = True
+        elif not force_vision and not provider and not model:
+            # 没点名模型 = 跟管理页那个全局槽走（2026-12-15 用户拍板：全局
+            # 一格控制。文本槽 = 免费中转站，视觉槽 = 官方 DeepSeek）。
+            #
+            # 全局文本槽若读不了图（中转站就是），**不是**把图转成文字交给它
+            # 回答，而是**整轮换到视觉槽**：图跟系统提示词一起，一次调用由
+            # 官方答完。两条路的差别不是风格，是账单和延迟——两段式要多付
+            # 一次识图、还要多等一轮；整轮换人等于就是「没接中转站时的老行为」
+            # 原样搬到带图轮上，QQ / 跑图台 / 工作台 / 漫画台全都自动吃到。
+            try:
+                from app.integrations.vision import active_choice
+                v_pid, v_model = active_choice(agent_id)
+            except Exception:              # noqa: BLE001  读不到就退回老路
+                log.warning("[chat] 读视觉槽失败，退回先识图再回答", exc_info=True)
+                v_pid, v_model = "", ""
+            if v_pid and provider_vision(v_pid, v_model):
+                provider, model = v_pid, v_model
+                attach_mode = True
+            else:
+                user_input = _with_vision(user_input, images, image_owners,
+                                          agent_id)
         else:
+            # 点名了一个读不了图的模型（agent 显式指定 / 本轮强制）：尊重
+            # 那个选择，走老路——先识图转文字，再交给它回答。
             user_input = _with_vision(user_input, images, image_owners,
                                       agent_id)
 
