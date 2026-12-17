@@ -589,6 +589,18 @@ _FIXED_CHAN_MAP = {"sd": "image_gen_v1",
                    # 反应镜头。整条只有一条 LoRA。点名词「q版 / Q版 / anima q版」。
                    "anima-q": "anima-q", "animaq": "anima-q",
                    "q版": "anima-q", "animaq版": "anima-q",
+                   # 2026-12-15 DYL 肥鱼堆上架，界面名「anima-淡彩」（目录/id 仍是
+                   # `anima-dyl`，封面 key、历史图都按 id 找）。「淡彩」「肥鱼」都是
+                   # 渠道专名，画风表里没有，全句可认（光润/半厚涂同款待遇）。
+                   # ⚠️ 裸 ASCII「dyl」故意不进表：短 id 进 difflib typo 候选池
+                   #    容易被劫持（sf 的既有教训）；要打英文就打全「anima dyl」。
+                   "anima淡彩": "anima-dyl",
+                   "anima-淡彩": "anima-dyl",
+                   "淡彩": "anima-dyl",
+                   "肥鱼": "anima-dyl",
+                   "anima肥鱼": "anima-dyl",
+                   "animadyl": "anima-dyl",
+                   "anima-dyl": "anima-dyl",
                    # 手滑多打一个 b：「animab2n」/「anima b 2n」去空格小写后都是
                    # 这一个键。正则认得出（见下面 `_FIXED_CHAN_RE`），但 `_fixed_chan`
                    # 兜底是**原样当渠道名返回**，map 缺条目就会拿一串乱码去出图。
@@ -741,6 +753,13 @@ _FIXED_CHAN_RE = re.compile(
     # `anima q版` 长写法排在裸 `anima q` 前面：同起点左优先，先吃「q版」整串，
     # 别把「版」字留在正文里。
     r"|anima\s*q版|anima[\s\-_]*q|anima-q|q版"
+    # 淡彩（DYL 肥鱼堆：官方裸底模 + 5 LoRA，见 `skills/anima-dyl/`）。
+    # 中文专名「淡彩」「肥鱼」全句可认（画风表里没有这两个词）；id 原名与
+    # 去分隔写法都登记——新建渠道不重启时模块级 `_CHANNELS` 认不到它，
+    # 写进正则就不依赖那份白名单（anima-clear-2 的既有教训）。
+    r"|anima\s*淡彩|anima-淡彩|淡彩"
+    r"|anima\s*肥鱼|肥鱼"
+    r"|anima[\s\-_]*dyl"
     # 2026-11-28 新增三条「二」渠道（`anima-clear-2` / `anima-soft-2` /
     # `anima-gloss-2`）：各自原渠道里用到 Realskin 1.3B 的那一段换成
     # Realskin 2.9B，参数一字不动。点名词是**中文「二」、不带杠**（用户原话
@@ -1552,7 +1571,7 @@ MORE_CHAN_TEXT = (
     "\n"
     "【其他】moss ｜ moss光影 ｜ silver-hd（3x 超清，慢）\n"
     "　　　　qwen角色设定表 ｜ qwen修复 ｜ 半厚涂 ｜ sf ｜ anima多图\n"
-    "　　　　anima线条 ｜ anima 2s ｜ anima 2n ｜ anima写实 ｜ anima鬼针草 ｜ anima肉感 ｜ anima光润 ｜ anima ae ｜ anima mh ｜ Q版 ｜ jank\n"
+    "　　　　anima线条 ｜ anima 2s ｜ anima 2n ｜ anima写实 ｜ anima鬼针草 ｜ anima肉感 ｜ anima光润 ｜ anima ae ｜ anima mh ｜ Q版 ｜ anima淡彩 ｜ jank\n"
     "　　　　sd ｜ nffa ｜ cunny ｜ nai\n"
     "\n"
     "【随心配】随心配 白毛少女　（底模随机选 2 + 画风 LoRA 随机选 5，抽卡出图，\n"
@@ -2044,7 +2063,10 @@ _QWEN_RULES = (
     "真实照片。保持脸型、五官、发型、服装、姿势、构图、背景不变，只把皮肤、"
     "发丝、布料换成真实材质和摄影级光影。**只有这一条要写 real photograph**，"
     "别抄到不转真人的轮次里。\n"
-    "  ② 风格迁移（水彩 / 厚涂 / 赛璐璐 / 写实 / 复古胶片），画面结构不动、只换画法。\n"
+    "  ② 风格迁移（黑白漫画 / 水彩 / 厚涂 / 赛璐璐 / 素描线稿 / 复古胶片），"
+    "画面结构不动、只换画法。**画法必须写死**（黑白写 `black and white manga, "
+    "clean lineart, screentone shading, no color`）——只写 black and white 会出"
+    "一张黑白照片，因为底模 baked 了真人 LoRA、cfg=1 负面词不生效。\n"
     "  ③ 老照片修复上色、去划痕降噪、增强细节。\n"
     "  ④ 去杂物 / 换背景 / 改手改姿势 / 换视角（人物一致性保留得好）。\n"
     "  ⑤ 多图融合（人物+人物 / 商品 / 场景，1~3 张最佳）；"
@@ -2324,13 +2346,14 @@ _MASTER_TEMPLATE = (
     "**默认不垫图**：引用 / 附图只当看图 + 反推提示词的素材，出图走文生图重新画。\n"
     "\n"
     "**先判一件事，再往下走**：这轮是**要在原图上改**（换某处物件、改字、修复、"
-    "转真人）→ 垫图；还是**要一张新的**（换角色、换姿势、换构图、换景别、换画风）→ "
+    "转真人、指着这张图换画法）→ 垫图；还是**要一张新的**（换角色、换姿势、换构图、"
+    "换景别、只说要换个画风重画一张）→ "
     "文生图，原图只当参考反推。判完再看下面各条，别拿「有图」本身当垫图的理由。\n"
     "\n"
     "0. **默认路**：在原词上按新需求改几个词、沿用原渠道，`source_image` 留空、"
-    "`seed` 留空换种子重跑。换装、增减衣物、去衣、加删物件、表情、姿势、朝向、换画风、"
-    "要更精致这类改动**全走这条**，不垫图、不默认 Qwen。"
-    "**渠道一律是被引用那张的原渠道**（除非用户原话点名了别家），"
+    "`seed` 留空换种子重跑。换装、增减衣物、去衣、加删物件、表情、姿势、朝向、"
+    "要更精致、只说要「换个画风重画一张」这类改动**全走这条**，不垫图、不默认 Qwen。"
+    "**渠道一律是被引用那张的原渠道**（除非用户原话点名了别家、或指着这张图换画法走 0.6），"
     "不许自作主张换成 qwen 或别的渠道。\n"
     "\n"
     "0.5 **只有原话明确要在原图上改才垫图**：原话出现图生图 / 垫图 / 在这张上改 / "
@@ -2341,6 +2364,19 @@ _MASTER_TEMPLATE = (
     "重画，改一张废一张），填了会被退回文生图。"
     "垫图轮的 prompt 只写长相 + 衣服 + 这轮要改的那处，**不写动作 / 机位 / 景别 / 画风**；"
     "外观写全，**留空会跑出废图**。\n"
+    "\n"
+    # 2026-12-17 站主拍板：Qwen 的「风格迁移」能力以前只写在能力表里、没写成路由，
+    # 于是「换画风」被 0 段归成默认路（原渠道重画）——同一份模板两个答案，
+    # 模型每轮随机挑一个，表现成「有时成、有时不成」。现在按「有没有指着这张图」分叉。
+    "0.6 **指着这张图换画法**（「把这张转黑白漫画 / 赛璐璐 / 水彩 / 厚涂 / "
+    "素描线稿 / 复古胶片」，即**保留构图只换画法**）→ `source_image` 填 1、"
+    "`skill=qwen_image_v1`（全站唯一能做风格迁移的一条）。prompt 先写保留句"
+    "「人物、姿势、构图、背景保持不变」，再把画法**写死**：黑白写 "
+    "`black and white manga, clean lineart, screentone shading, no color`，"
+    "赛璐璐写 `cel shading, flat color blocks, hard edges`。"
+    "**只写 black and white 会出一张黑白照片**——本机底模 baked 真人 LoRA、"
+    "cfg=1 负面词不生效。只说要「换个画风重画一张」、没指着这张图的仍走 0；"
+    "暗调 / 暖色 / 白天改晚上这类调色不算换画法，也在原渠道加词。\n"
     "\n"
     "2. 嫌它不够精致——「细化 / 更细 / 更放得开 / 再修一遍 / 质感差」→ "
     "`source_image` 留空，在原词上补细节词、沿用原渠道文生图重跑（**不垫图**）。\n"
@@ -2533,6 +2569,7 @@ _MASTER_TEMPLATE = (
     "| anima mh | `anima-mh` | 点名，Realskin anima13 成品线，线条干净、背景完整、暖调不过曝 |\n"
     "| anima光润 | `anima-guangrun` | 点名，anima-line 骨架，detailer 换 qaq 1.4，皮肤更光润 |\n"
     "| Q版 | `anima-q` | 点名，chibi 大头小身，粗黑描边平涂，贴纸/表情包/反应镜头 |\n"
+    "| anima淡彩 | `anima-dyl` | 点名，DYL 肥鱼堆：官方裸底模+5 LoRA，柔光淡彩，1024×1536，热态约 1 分钟；触发词已内置不要重写 |\n"
     # 2026-12-10 封存米山舞 / 柔光 / 写实 / 鬼针草四条（挪进 `skills/_off/`），
     # 表里只列还在卖的 8 条；旧点名词仍在 `_FIXED_CHAN_MAP` 里兜底，落默认档。
     "| krea2 | 亚洲真人=krea2-asianmix、动漫真人=krea2-anime2real、真人cos=krea2-coscandid、奶油=krea2-creamy、通用=krea2-general、极光=krea2-jiguang、闪亮=krea2-shanliang、现实=krea2-xianshi | 点名 krea2+风格词才填 |\n"
@@ -2667,9 +2704,16 @@ _REVISE_TEMPLATE = (
     "**prompt 留空会跑出废图**（实测过：空词 → 金发无脸、站姿乱跑、画面跑偏）。\n"
     "  ② 要更精致——细化 / 更细 / 更放得开 / 质感差 / 再修一遍 → `source_image` 留空，"
     "在原词上补细节词、沿用原渠道文生图重跑（不垫图）；\n"
-    "  ②.5 整张**换画风**（「换成厚涂 / 水彩 / 赛璐璐」「换个画风但人别动」）→ "
-    "**不再垫图**（画风渠道的垫图已关）：把要的画风词写进 prompt、沿用原渠道文生图重画；"
-    "只有他同时点名 qwen 或在极光上改，才按 ① 垫；\n"
+    "  ②.5 只说要**换个画风重画一张**（「换成厚涂 / 水彩 / 赛璐璐」「换个画风但人别动」"
+    "而**没指着这张图**）→ 不垫图：把要的画风词写进 prompt、沿用原渠道文生图重画；"
+    "他点名极光、或在极光上改，才按 ① 垫；\n"
+    "  ②.6 **指着这张图换画法**（「把这张 / 这张图 / 它」+ 转黑白漫画 / 赛璐璐 / "
+    "水彩 / 厚涂 / 素描线稿 / 复古胶片，保留构图只换画法）→ `source_image` 填 1、"
+    "`skill=qwen_image_v1`（全站唯一能做风格迁移）。prompt 先写保留句「人物、姿势、"
+    "构图、背景保持不变」，再把画法写死（黑白：`black and white manga, clean lineart, "
+    "screentone shading, no color`），末尾 `keep everything else exactly the same`；"
+    "只写 black and white 会出一张黑白照片（底模 baked 真人 LoRA、cfg=1 负面词不生效）。"
+    "暗调 / 暖色 / 白天改晚上这类调色不算换画法，仍走 0；\n"
     "  ③ 指出哪里画错了——几只手指、手脚崩、物件位置不对、脸不像 → `source_image` 留空，"
     "照原提示词改掉对不上的那几个词，`skill` 沿用原渠道，`seed` 留空换种子重跑；\n"
     "  ④ 要另一张画面——换角度 / 换景别 / 要全身照 / 重排构图 → `source_image` 留空，"
@@ -2693,9 +2737,9 @@ _REVISE_TEMPLATE = (
     "加个 line 后缀」，**绝不能换算成 hd_3_clear**）；`-` 后面的字漏掉就换错渠道了。"
     "这条优先于下面每一条。\n"
     "  anima-line / anima-2s / anima-2n / anima-real / anima-guizhencao / anima-flesh / "
-    "anima-ae / anima-mh / anima-guangrun / anima-q = "
+    "anima-ae / anima-mh / anima-guangrun / anima-q / anima-dyl = "
     "说「anima线条 / anima 2s / anima 2n / anima写实 / anima鬼针草 / anima肉感 / "
-    "anima ae / anima mh / anima光润 / Q版」"
+    "anima ae / anima mh / anima光润 / Q版 / anima淡彩」"
     "（独立配方，不在画风体系里；原话写了 anima-line 这类整串就填它，"
     "**别往三档上靠**）；\n"
     "  anima（= 三档）= hd_3_<画风>（**只对应裸 `anima` 或「三档 / 二档 / 默认档」"
@@ -2743,7 +2787,7 @@ _REVISE_TEMPLATE = (
     "**不填 `source_image`**，走文生图重新画。先判一件事：用户有没有**明说**要在原图上改"
     "（图生图 / 垫图 / 在这张上改 / 照着画 / 复刻 / 改这张），或说了「修复」。\n"
     " ① **默认路（绝大多数需求）**：引用带编号的自家回执、或自己附的图 + 说「哪里不对 / "
-    "把 X 改成 Y」（换装、增减衣物、表情、姿势、朝向、换画风、要更精致这类局部改动也算）"
+    "把 X 改成 Y」（换装、增减衣物、表情、姿势、朝向、要更精致这类局部改动也算）"
     "→ **不垫图**（不填 `source_image`），在原词上改几个词 / 补细节，skill 沿用原渠道。\n"
     "   先把画面看清楚：手几根、瞳色、姿势、衣服、画面里有没有多余的人；"
     "再对照账本原词，判是**哪个词写错了**还是**画面跑偏了**，只改对不上的那几处。"
@@ -2751,10 +2795,11 @@ _REVISE_TEMPLATE = (
     "   改完直接重跑：**不填 `seed`**——不填就自动换一个新种子。"
     "要的是另一张画面（换姿势 / 换角度 / 换景别 /「重画一版」/ 同感觉再来一张）"
     "也走这条：不垫图、改词、换种子、原渠道重跑。\n"
-    "   同画面只换风格 / 调色（加滤镜 / 暗调 / 亮调 / 暖色 / 复古 / 换个画风 / "
-    "「白天改成晚上」）：原提示词**原样保留**，只在末尾**追加**风格词"
+    "   同画面只调色 / 换光（加滤镜 / 暗调 / 亮调 / 暖色 / 「白天改成晚上」）："
+    "原提示词**原样保留**，只在末尾**追加**色彩与光线词"
     "（`dark tone, moody lighting, low-key lighting` / `warm color grade, "
-    "golden hour` / `night scene, moonlight`），不重新描述画面。\n"
+    "golden hour` / `night scene, moonlight`），不重新描述画面。"
+    "**换画法不在这一条**（要换画法见 ②-3）。\n"
     " ② **他明说要在原图上改 / 加画面里的文字**（「把这张图里的字改成 X」"
     "「附上文字 X」「加一行 X」「在这张图上写 X」），或点名 "
     "Qwen / 千问 / 通义要他动这张 → **垫图走 Qwen**："
@@ -2781,6 +2826,19 @@ _REVISE_TEMPLATE = (
     "prompt 写「把二次元形象转成真实照片，保持脸型、五官、发型、服装、姿势、"
     "构图不变，换成真实皮肤质感、单根发丝、真实布料与摄影级光影」。"
     "这是 Qwen 独有的强项，**别导去 krea2 / anima**。\n"
+    # 2026-12-17 站主拍板：Qwen-Image-Edit 官方能力里「风格迁移」是 high-level 语义编辑，
+    # 本机能做但提示词侧从来没给路由——① 还把「换画风」归进不垫图清单，同一份模板两个答案，
+    # 表现成用户报的「有时候成功有时候不成功」。这里按「有没有指着这张图」切开。
+    " ②-3 **他指着这张图换画法**（「把这张转黑白漫画 / 赛璐璐 / 水彩 / 厚涂 / "
+    "素描线稿 / 复古胶片」，即**保留构图只换画法**）→ `source_image` 填 1、"
+    "`skill=qwen_image_v1`（全站唯一能做风格迁移的一条）。prompt 先写保留句"
+    "「人物、姿势、构图、背景保持不变」，再把画法**写死**：黑白写 "
+    "`black and white manga, clean lineart, screentone shading, no color`，"
+    "赛璐璐写 `cel shading, flat color blocks, hard edges`，水彩写 "
+    "`watercolor wash, soft bleeding edges`。"
+    "**只写 black and white 会出一张黑白照片**——本机底模 baked 真人 LoRA、cfg=1 "
+    "负面词完全不生效。只说要「换个画风重画一张」、没指着这张图的，仍走 ①；"
+    "暗调 / 暖色 / 白天改晚上这类调色不算换画法，也在 ① 原渠道加词。\n"
     " ③ **修复**（引用图 + 「修复 / 修清楚 / 去糊 / 去噪」）= 把这张图本身修清楚，"
     "不是重画 → `skill` 填 `qwen-restore`、`source_image` 填 1，"
     "prompt 只写用户额外提的要求（没提就空着）。"
@@ -3111,7 +3169,8 @@ def _random_resample(kind):
 
 
 def _enqueue(skill, prompt, text, source_image=False, seed=None,
-             resample_fn=None, character="", skip_dup=False, prompt_fix=False):
+             resample_fn=None, character="", skip_dup=False, prompt_fix=False,
+             ratio=None):
     """转译结果落队。返回要发回会话的文本；成功且回执已直发返回 ""。
 
     source_image=True → 垫本轮引用的那张图（传 "1"，下游 comfy_src.resolve
@@ -3129,9 +3188,14 @@ def _enqueue(skill, prompt, text, source_image=False, seed=None,
     prompt_fix=True（2026-12-02 用户拍板，**只有跑图台抽卡直达传**）→ 出图前
     先让 AI 补正提示词里的身体错位/多手多脚/物件归属矛盾。QQ 点名渠道那条
     链路不传，已有的 AI 辅助渠道一律不动。
+    ratio（2026-12-17 站主拍板，**只有 QQ 跑图台传**）→ 目标宽高比 `"2:3"`：
+    下游只改画布宽高、保面积，耗时不变（见 `gen_params.apply_ratio`）。垫图
+    那张跳过的判断在 `generate_image` 里，不在这儿重复。
     """
     from app.tools.normal import generate_image as gi
     extra = {}
+    if ratio:
+        extra["ratio"] = ratio
     if source_image:
         extra["source_image"] = "1"
     if seed:

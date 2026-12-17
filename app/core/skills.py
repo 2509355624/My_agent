@@ -332,6 +332,10 @@ def load_skill(skill_name):
     # 展示名（可选）：渠道 id 是 ASCII（目录名），但界面上要给中文名时写这里
     # （2026-10-29 `moss-light` → 「moss光影」）。
     label = fm.get("label", "")
+    # 分组（可选，2026-12-17）：QQ 跑图台顶部横滑标签按底模族分。写在渠道自己身上，
+    # 新建渠道只加一行 `group: anima` 就自动归位，前端不用再维护一张映射表。
+    # 留空 = 由 `image.routes._group_of()` 按 id 前缀兜底，不用给四十多个目录挨个补。
+    group = fm.get("group", "")
 
     
 
@@ -349,6 +353,7 @@ def load_skill(skill_name):
         "version": version,
         "kind": kind,
         "label": label,
+        "group": group,
         "references": references,
     }
 

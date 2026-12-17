@@ -68,7 +68,12 @@ log = logging.getLogger("generate_image")
 # 单独一条保留：**用户说「修复 / 修清楚 / 去糊 / qwen 修复」→ `qwen-restore` + 垫图**
 # （修的是这张图本身，用户自己会这么说，不诱导）。
 # 其余那些曾经自动垫图的理由（改画面文字 / 动漫转真人 / 点名 Qwen / 细化质感 /
-# 换画风人别动）都不再单独构成垫图理由；要垫必须原话里先有明确的改图指令。
+# 「换个画风重画一张」）都不再单独构成垫图理由；要垫必须原话里先有明确的改图指令。
+# ⚠️ 2026-12-17 站主拍板的新例外：**指着这张图换画法**（「把这张转黑白漫画 / 赛璐璐 /
+#   水彩 / 厚涂」）**算**明确改图指令 → 填 1 + `qwen_image_v1`。Qwen-Image-Edit 官方
+#   能力里「风格迁移」属于 high-level 语义编辑，本机同样做得到；以前模板把它归进
+#   「不垫图」清单、能力表又写着能做，自相矛盾，表现成用户报的「有时成有时不成」。
+#   判据是**有没有指着这张图**：只说「换个画风重画一张」的仍不垫。
 # 渠道优先沿用原渠道（**但垫图时渠道只剩 qwen 系 + `krea2-jiguang`**：
 # 原渠道是 silver / anima 系 / rs29 这类已封存垫图的，就退回文生图重画）。
 # 没有骨架或查不到原渠道就落 qwen_image_v1。
@@ -972,7 +977,8 @@ def _generate_image(prompt, skill=None, lora=None, source_image="",
                     denoise=None, seed=None, use_character=None, preset=None,
                     anima_preset=None,
                     _skip_confirm=False, resample_fn=None, user_text="",
-                    character="", skip_dup=False, prompt_fix=False):
+                    character="", skip_dup=False, prompt_fix=False,
+                    ratio=None):
     # `character`（2026-11-06）：大大怪在角色库候选块里挑好的 key，直通
     # `char_loras.apply(key=…)`——有空就不走向量召回 + 大模型判定，省一次调用
     # 也省一个误判点。空串 = 旧行为（走 `match`），这是整套改动的回滚开关。
@@ -1006,6 +1012,12 @@ def _generate_image(prompt, skill=None, lora=None, source_image="",
     # `execute_tool` 是 `fn(**args)`（registry.py:40，不做参数过滤），模型万一
     # 手滑传了它，删掉签名就会抛 TypeError 被包成「工具执行失败」，模型会以为
     # 工具坏了、反复重试。`__CHARACTER__` 占位符的替换则一并删了——没有工作流再用它。
+
+    # `ratio`（2026-12-17 站主拍板，**只有 QQ 跑图台传**）：目标宽高比，如
+    # `"2:3"`。只改画布宽高、保面积，所以耗时不变（见 `gen_params.apply_ratio`）；
+    # 放大链全是倍率，不改比例。垫图那张**跳过**——i2i 的画布由参考图 +
+    # `resolution` 面积档决定，硬改宽高等于把参考图拉成另一个比例（qwen 的脸
+    # 会变形）。QQ 对话与工具路径不传，恒 None，行为与从前一致。
 
     # 提交前先看一眼：已经中断就别再往 ComfyUI 队列里塞新任务了
     if is_cancelled():
@@ -1340,6 +1352,21 @@ def _generate_image(prompt, skill=None, lora=None, source_image="",
         # 引号把 JSON 打破）与重绘强度。这两个只在 workflow_i2i.json 里出现。
         workflow = _apply_i2i_placeholders(workflow, uploaded, denoise_txt)
 
+    # 跑图台「比例」（2026-12-17 站主拍板）：只改画布宽高、保面积，出图耗时
+    # 不变。放在提示词/种子占位符替换**之后**——那时 workflow 已是纯 dict，
+    # 改的是副本，不碰磁盘模板。垫图那张跳过（理由见上面 `ratio` 那段）。
+    ratio_note = ""
+    if ratio and not is_i2i:
+        from app.features.image import gen_params
+        _rn, _rsize = gen_params.apply_ratio(workflow, ratio)
+        if _rsize:
+            ratio_note = "画布 %d×%d（比例 %s）" % (_rsize[0], _rsize[1], ratio)
+        else:
+            log.warning("比例 %s 没应用上（渠道 %s 认不出画布节点），按模板尺寸跑",
+                        ratio, skill)
+    if ratio_note:
+        source_note = (source_note + " · " + ratio_note) if source_note else ratio_note
+
     # 用户点名换 lora 才走这段；不传 lora 时一行替换逻辑都不执行，
     # 工作流原样提交，跟从前完全一样。
     #
@@ -1597,16 +1624,18 @@ tool = {
                   "英文短语如 `on the left side of the red wooden desk`；完整写法见"
                   "系统提示的生图方法段）。\n\n"
                   "动漫档 `hd_3_*` 只有这 4 个：`hd_3_clear` / `hd_3_soft` / `hd_3_gloss` / `hd_3_curvy`，末尾带 2x 放大。\n"
-                  "独立动漫渠道：`anima-line` / `anima-2s` / `anima-2n` / `anima-real` / `anima-guizhencao` / `anima-flesh` / `anima-guangrun` / `anima-ae` / `anima-mh` / `anima-q`。\n"
+                  "独立动漫渠道：`anima-line` / `anima-2s` / `anima-2n` / `anima-real` / `anima-guizhencao` / `anima-flesh` / `anima-guangrun` / `anima-ae` / `anima-mh` / `anima-q` / `anima-dyl`（「anima淡彩」，DYL 肥鱼堆柔光淡彩）。\n"
                   "第二代：`anima-clear-2` / `anima-soft-2` / `anima-gloss-2`。"
                   "这里的二是第二代不是二档，裸 clear / soft / gloss 仍走 `hd_3_*`。\n"
                   "`rs29` 是 2.9B 底模的高清三档版。裸肉感是画风词（`hd_3_curvy`），不算点名。\n"
                   "换不换渠道只看他话里有没有档位名或具体像素：报了档位或像素就传 `hd_3_<画风>`，"
                   "没说画风用 `hd_3_clear`；只说了画质形容词就不换，走默认。\n"
                   "三个备选渠道点名才用，别主动推荐、别当默认。\n"
-                  "- `qwen_image_v1`：**默认不用它改图**。它是现在**唯二**能接参考图的渠道之一。"
+                  "- `qwen_image_v1`：**默认不用它改图**。它是现在**唯二**能接参考图的渠道之一，"
+                  "也是**全站唯一既会改图又会改字**的一条（改画面文字 / 加删换物件 / 换背景 / "
+                  "去杂物 / 改手改姿势 / 换画法（风格迁移）/ 动漫转真人 / 修复上色 / 多图融合）。"
                   "只有用户明说要在原图上改"
-                  "（图生图 / 在这张上改 / 把图里文字改成 X / 转真人）时才传它 + `source_image=1`，"
+                  "（图生图 / 在这张上改 / 把图里文字改成 X / 转真人 / 把这张换画法）时才传它 + `source_image=1`，"
                   "prompt 只写改动那句；引用图只提需求 → 按图反推、原渠道文生图重画。\n"
                   "另两处用途：要写实照片感、或提示词是一整段自然语言时也用它。"
                   "prompt 写完整主谓宾的句子，不写标签堆、不写负面词、不传 lora；只出单张，要多变体分多次调用。\n"
@@ -1654,7 +1683,7 @@ tool = {
             "skill": {"type": "string", "description": _skill_param_desc()},
             "lora": {"type": "string", "description": "可选，用户点名换 lora 时才传。文件名:强度，逗号分隔，如 `x.safetensors:0.8,y.safetensors:0.5`，文件名要完整（.safetensors 结尾），每个渠道 2 个槽"},
             "preset": {"type": "string", "description": "群友自己存的 LoRA 组合，`zdy-` 开头的令牌（如 `zdy-光影`）。原话里出现 `zdy-xxx` 就把整个词原样填进来，不改写、不拆开、不要往 `lora` 里抄——它是一整套槽位，工具会按说话人查库并套用。查不到会返回可用的名字，照转告用户即可。传了 preset 就不用传 lora（预设优先）。"},
-            "source_image": {"type": "string", "description": "参考图，填 1 表示用本轮那张图当底图。本轮那张图**只有两个来源**：对方引用的图 → 他自己这一条刚发的图；两样都没有就是没图，填了会报错。\n**系统不会替你补图（2026-12-04 晚拍板）**：不会翻他上一条消息里的图，也不会拿你上一次出的图顶上——这么做会让「画一个胡桃」被当成改上一张。\n**没图就别硬垫**：对方说「把 X 改成 Y」「这张图改一下」而本轮既没发图也没引用时，不要垫图、不要凭空画，直接回一句「引用那张图给我，我才能改」；他引用过来，那一轮才填 1。\n**默认不填（2026-12-05 二次拍板）**：引用 / 附图一律先当「看图 + 反推提示词」的素材，出图走文生图重新画——把这张图当参考、写出新的英文词，skill 沿用原渠道（或按需求重选），不填 1。换装、增减衣物、表情、姿势、朝向、改画风、细化质感这类局部改动**也都走文生图重画**，不默认垫图、不默认 Qwen。\n**只有原话明确要在原图上改才填 1**：出现图生图 / 垫图 / 在这张上改 / 照着画 / 复刻 / 改这张 这类明确指令——没说这类话，一律不填。\n**保留的唯一自动例外**：原话是「修复 / 修清楚 / 去糊 / qwen 修复」→ 填 1 + skill=qwen-restore（修的是这张图本身）。**能垫图的只有三个（2026-12-05 三度收紧）**：`qwen_image_v1`、`qwen-restore`、`krea2-jiguang`。silver / silver-hd / hd_3_* / rs29 / anima 系（anima-real / anima-line / anima-2s）的垫图已经**全部关掉**——实测脸和配色会被自家 LoRA 整体重画，改一张废一张；**别再填它们**，填了会被退回文生图、还白搭一句说明。想「在这张上换画风」也不再垫图：把画风写进词里、原渠道文生图重画。垫图轮的 prompt 只写「角色长相 + 穿什么 + 要改的那一处」，不写动作 / 姿势 / 机位 / 景别 / 画风词。\n判据是「要改哪一层」：\n填 1 时的渠道对照（前提都是他已经明说要在原图上改）：改画面文字 / 动漫转真人 → skill=qwen_image_v1，prompt 只写改动那句，末尾补 `keep everything else exactly the same`；说「修复 / 修清楚 / 去糊」→ skill=qwen-restore，prompt 可留空；动漫转真人 prompt 写 `turn this anime image into a real photograph, keep face shape, hairstyle, outfit, pose and composition, realistic skin texture, individual hair strands, real fabric, photographic lighting`，这是 Qwen 独有的能力，别导去 krea2 / anima。\n不填 1：指出哪里画错了（几只手指 / 手脚崩 / 物件位置不对 / 脸不像）→ 看图改掉对不上的词，skill 沿用原渠道，seed 留空换种子重跑；要另一张画面（换角度 / 换景别 / 要全身照 / 重排构图）→ 拿这张的词把新需求并进去，原渠道文生图；嫌不够精致（细化 / 更放得开 / 质感差）→ 在原词上补细节词、原渠道重跑；只是点评 / 反推提示词 / 问来头 → 不填。\n用户自己给了提示词就原样用，不改写、不删词。\n本机渠道的重绘强度是定死的，传 denoise 也没用。"},
+            "source_image": {"type": "string", "description": "参考图，填 1 表示用本轮那张图当底图。本轮那张图**只有两个来源**：对方引用的图 → 他自己这一条刚发的图；两样都没有就是没图，填了会报错。\n**系统不会替你补图（2026-12-04 晚拍板）**：不会翻他上一条消息里的图，也不会拿你上一次出的图顶上——这么做会让「画一个胡桃」被当成改上一张。\n**没图就别硬垫**：对方说「把 X 改成 Y」「这张图改一下」而本轮既没发图也没引用时，不要垫图、不要凭空画，直接回一句「引用那张图给我，我才能改」；他引用过来，那一轮才填 1。\n**默认不填（2026-12-05 二次拍板）**：引用 / 附图一律先当「看图 + 反推提示词」的素材，出图走文生图重新画——把这张图当参考、写出新的英文词，skill 沿用原渠道（或按需求重选），不填 1。换装、增减衣物、表情、姿势、朝向、细化质感这类局部改动**也都走文生图重画**，不默认垫图、不默认 Qwen。\n**只有原话明确要在原图上改才填 1**：出现图生图 / 垫图 / 在这张上改 / 照着画 / 复刻 / 改这张 这类明确指令——没说这类话，一律不填。\n**保留的唯一自动例外**：原话是「修复 / 修清楚 / 去糊 / qwen 修复」→ 填 1 + skill=qwen-restore（修的是这张图本身）。**能垫图的只有三个（2026-12-05 三度收紧）**：`qwen_image_v1`、`qwen-restore`、`krea2-jiguang`。silver / silver-hd / hd_3_* / rs29 / anima 系（anima-real / anima-line / anima-2s）的垫图已经**全部关掉**——实测脸和配色会被自家 LoRA 整体重画，改一张废一张；**别再填它们**，填了会被退回文生图、还白搭一句说明。想「在这张上换画法」（把这张转黑白漫画 / 赛璐璐 / 水彩 / 厚涂 / 素描线稿）→ 这**算明说要在这张上改**：填 1 + `skill=qwen_image_v1`（全站唯一能做风格迁移），这是 2026-12-17 的新口径；只说要「换个画风重画一张」、没指着这张图的，仍不填、把画风写进词里原渠道重画。垫图轮的 prompt 只写「角色长相 + 穿什么 + 要改的那一处」，不写动作 / 姿势 / 机位 / 景别 / 画风词——**只有换画法那一轮例外：画法词必须写死**（黑白写 `black and white manga, clean lineart, screentone shading, no color`）。\n判据是「要改哪一层」：\n填 1 时的渠道对照（前提都是他已经明说要在原图上改）：改画面文字 / 动漫转真人 → skill=qwen_image_v1，prompt 只写改动那句，末尾补 `keep everything else exactly the same`；说「修复 / 修清楚 / 去糊」→ skill=qwen-restore，prompt 可留空；动漫转真人 prompt 写 `turn this anime image into a real photograph, keep face shape, hairstyle, outfit, pose and composition, realistic skin texture, individual hair strands, real fabric, photographic lighting`，这是 Qwen 独有的能力，别导去 krea2 / anima。\n不填 1：指出哪里画错了（几只手指 / 手脚崩 / 物件位置不对 / 脸不像）→ 看图改掉对不上的词，skill 沿用原渠道，seed 留空换种子重跑；要另一张画面（换角度 / 换景别 / 要全身照 / 重排构图）→ 拿这张的词把新需求并进去，原渠道文生图；嫌不够精致（细化 / 更放得开 / 质感差）→ 在原词上补细节词、原渠道重跑；只是点评 / 反推提示词 / 问来头 → 不填。\n用户自己给了提示词就原样用，不改写、不删词。\n本机渠道的重绘强度是定死的，传 denoise 也没用。"},
             "seed": {"type": "integer", "description": "生图种子。平时不传，不传就是随机。范围 0 到 4294967295，格式错或超界会报错，不要猜。\n种子印在图那行 caption 上（编号 · 分辨率 · 渠道 · seed 数字），对方引用那条消息就能带回来。\n用户说同种子重跑、用这个种子再来一张：从 caption 取 seed 原样填回，渠道和提示词都不动。他没说改什么，就一字不改重跑一张。\n他同时说了要改什么（换表情、换衣服），只改那几个词，seed 和渠道照填。\n同一个种子要配同样的提示词、渠道、lora 才画得出同一张图；改提示词重画是构图大体在、细节变。\n只有本机渠道认种子（hd_* / qwen_image_v1 / image_gen_v1 / krea2-* / nffa / moss），skill=nai 传了会被拒。"}
         },
         "required": ["prompt"]

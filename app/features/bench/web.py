@@ -235,7 +235,7 @@ def _check_token():
 
 
 def _channel_rows():
-    """官方渠道列表 → 网页卡片 JSON 行（id + 中文名 + 简介 + 封面）。"""
+    """官方渠道列表 → 网页卡片 JSON 行（id + 中文名 + 简介 + 封面 + 分组）。"""
     from app.features.image import routes as gen_api
     rows = []
     for c in gen_api.channels():
@@ -249,8 +249,18 @@ def _channel_rows():
             "cover": "/api/runbench/cover/%s" % cid,
             "has_cover": runbench_api.has_cover(cid),
             "cloud": bool(c.get("cloud")),
+            # 分组（2026-12-17）：顶部横滑标签按它过滤。老缓存里没有这个字段，
+            # 前端会当「其他」处理，不会崩。
+            "group": c.get("group") or "other",
         })
     return rows
+
+
+def _channel_payload():
+    """渠道行 + 标签条用的分组表（只给有渠道的组，顺序由后端定）。"""
+    from app.features.image import routes as gen_api
+    rows = _channel_rows()
+    return rows, gen_api.group_table(rows)
 
 
 def _preset_rows():
@@ -470,8 +480,10 @@ def api_check():
     if k is None:
         return parsed
     target, target_id = parsed
+    rows, groups = _channel_payload()
     return _cached_json({"ok": True, "target": target,
-                         "channels": _channel_rows(),
+                         "channels": rows,
+                         "groups": groups,
                          "presets": _preset_rows(),
                          "prompt_max": _PROMPT_MAX})
 
@@ -509,9 +521,22 @@ def api_cards():
 @bp.route("/api/runbench/list", methods=["GET"])
 def api_list():
     """免令牌版列表（官方渠道 + 预设）。跑图台页面用，不涉及出图。"""
+    rows, groups = _channel_payload()
     return _cached_json({"ok": True,
-                         "channels": _channel_rows(),
+                         "channels": rows,
+                         "groups": groups,
                          "presets": _preset_rows()})
+
+
+def _ratio_of(body):
+    """跑图台「比例」（2026-12-17 站主拍板）：`body["ratio"]` 形如 `"2:3"`。
+
+    只做**格式**校验（`gen_params.normalize_ratio`），真正换算在
+    `generate_image` 里按渠道自己的画布面积算——所以这里不知道渠道也不需要知道。
+    空值 = 按渠道模板，不报错。
+    """
+    from app.features.image import gen_params
+    return gen_params.normalize_ratio((body or {}).get("ratio"))
 
 
 @bp.route("/api/runbench/gen", methods=["POST"])
@@ -531,6 +556,9 @@ def api_gen():
     name = str(body.get("name") or "").strip()
     prompt = str(body.get("prompt") or "").strip()
     image = str(body.get("image") or "").strip()
+    ratio, ratio_err = _ratio_of(body)
+    if ratio_err:
+        return jsonify({"ok": False, "error": ratio_err}), 400
     if kind not in ("channel", "preset", "raw"):
         return jsonify({"ok": False, "error": "出图类型不对"}), 400
     if not name:
@@ -565,10 +593,13 @@ def api_gen():
     tag = "RB-" + time.strftime("%Y%m%d-%H%M%S") + "-" + os.urandom(2).hex()
     with _JOBS_LOCK:
         _JOBS[tag] = {"token": k, "kind": kind, "name": name, "prompt": prompt,
-                      "image": image, "state": "queued", "error": "", "ts": time.time()}
-    threading.Thread(target=_run, args=(tag, k, parsed, kind, name, prompt, image),
+                      "image": image, "ratio": ratio,
+                      "state": "queued", "error": "", "ts": time.time()}
+    threading.Thread(target=_run,
+                     args=(tag, k, parsed, kind, name, prompt, image, ratio),
                      daemon=True).start()
-    return jsonify({"ok": True, "tag": tag, "kind": kind, "name": name})
+    return jsonify({"ok": True, "tag": tag, "kind": kind, "name": name,
+                    "ratio": ratio})
 
 
 def _parse_batch(body):
@@ -580,6 +611,10 @@ def _parse_batch(body):
     mode = str(body.get("mode") or "").strip()
     if mode not in ("same", "each", "text"):
         return None, "出图方式不对", 400
+    # 比例（2026-12-17）：整批共用一个，五种玩法都一样（前端也只有一排）。
+    ratio, ratio_err = _ratio_of(body)
+    if ratio_err:
+        return None, ratio_err, 400
     items = body.get("items")
     if not isinstance(items, list) or not items:
         return None, "没有要跑的图", 400
@@ -627,7 +662,8 @@ def _parse_batch(body):
         # 用户看到的报错是「第 2 格没有图，也没有写需求」，可他明明传了图）；
         # 五图各画在上面已经把没图的格子 continue 掉了，文生图五连则不看图。
         # 真正「什么都没有」的整单，由下面按模式各自的兜底判住。
-        rows.append({"image": image, "prompt": prompt, "skill": skill})
+        rows.append({"image": image, "prompt": prompt, "skill": skill,
+                     "ratio": ratio})
 
     if len(rows) > _BATCH_MAX:
         return None, "一次最多跑 %d 张" % _BATCH_MAX, 400
@@ -643,7 +679,8 @@ def _parse_batch(body):
                 break
         if not img:
             return None, "先传一张参考图", 400
-        rows = [{"image": img, "prompt": "", "skill": r["skill"]}
+        rows = [{"image": img, "prompt": "", "skill": r["skill"],
+                 "ratio": ratio}
                 for r in rows]
     elif mode == "text":
         # 文生图五连：一句提示词，选中的几个渠道各画一张；没有图可反推，所以
@@ -652,7 +689,8 @@ def _parse_batch(body):
             return None, "写一句提示词再开跑", 400
         if not rows:
             return None, "至少选一个渠道", 400
-        rows = [{"image": "", "prompt": prompt, "skill": r["skill"]}
+        rows = [{"image": "", "prompt": prompt, "skill": r["skill"],
+                 "ratio": ratio}
                 for r in rows]
     else:
         # 五图各画：一格一张图，**不要求每格都传**（传几张跑几张），但每张
@@ -872,7 +910,7 @@ def api_cover(name):
 
 # ─── 后台出图 ────────────────────────────────────────────
 
-def _run(tag, k, parsed, kind, name, prompt, image=""):
+def _run(tag, k, parsed, kind, name, prompt, image="", ratio=""):
     """绑定线程上下文 → 按 kind 出图 → 结果自动推回 QQ。"""
     target, target_id = parsed
     try:
@@ -883,11 +921,13 @@ def _run(tag, k, parsed, kind, name, prompt, image=""):
         qq_api.bind_context(
             "%s_%s" % (target, target_id), target, target_id, user_text=prompt)
         if kind == "preset":
+            # 预设（随心配）自带画布：底模/LoRA 是按那张画布调的，比例不掺进来，
+            # 免得「预设 5 张抽卡」里混进一张比例不同的。
             text = _run_preset(prompt, name)
         elif kind == "raw":
-            text = _run_raw(prompt, name)
+            text = _run_raw(prompt, name, ratio=ratio)
         else:
-            text = _run_channel(prompt, name, image)
+            text = _run_channel(prompt, name, image, ratio=ratio)
         # text 是回执：失败都以「错误」开头（错误: / 错误：），成功（入队成功、
         # 回执、甚至「重复图已在队列」）都不带这个前缀。用「不以错误开头」当
         # 成功判据，比「以 RECEIPT_SENT_MARK 开头」更稳——回执没直发成功时
@@ -921,6 +961,7 @@ def _batch_add_job(bid, tag, k, item):
     with _JOBS_LOCK:
         _JOBS[tag] = {"token": k, "kind": "channel", "name": item["skill"],
                       "prompt": item["prompt"], "image": item["image"],
+                      "ratio": item.get("ratio") or "",
                       "state": "queued", "error": "", "ts": time.time(),
                       "batch": bid}
 
@@ -972,7 +1013,8 @@ def _run_batch(bid, k, parsed, mode, rows):
                     if mode == "each":
                         per_tags = _recall_once(item["image"])
                     text = _run_channel(item["prompt"], item["skill"],
-                                        image=item["image"], tags=per_tags)
+                                        image=item["image"], tags=per_tags,
+                                        ratio=item.get("ratio") or "")
                 except Exception as e:      # 单张炸了不掐整批
                     log.warning("跑图台批量 %s：%s 那张失败", bid, item["skill"],
                                 exc_info=True)
@@ -1089,7 +1131,7 @@ def _run_preset(prompt, preset):
     return str(result or "").strip()
 
 
-def _run_raw(prompt, skill):
+def _run_raw(prompt, skill, ratio=""):
     """随机抽卡直达出图：prompt 已是成品英文，跳过 `_translate` 直接入队。
 
     和官方渠道只差一步——不经模型转译。抽卡的价值就是跳过模型（用户拍板），
@@ -1099,7 +1141,8 @@ def _run_raw(prompt, skill):
     # prompt_fix=True：**只有这条路**开 AI 补正（2026-12-02 用户拍板）。
     # QQ 点名渠道、已有 AI 辅助的渠道一律不碰——所以这个开关由本函数显式给，
     # 不能写进公共默认值。
-    out = dg._enqueue(skill, prompt, prompt, skip_dup=True, prompt_fix=True)
+    out = dg._enqueue(skill, prompt, prompt, skip_dup=True, prompt_fix=True,
+                      ratio=ratio)
     # 拒收（在途满 / 队列满）返回的是不带前缀的人话，`_run` 会当成功打勾，
     # 和 `_run_channel` 同一道兜底。
     if out and not out.startswith("错误") and "已经排着" in out:
@@ -1107,7 +1150,7 @@ def _run_raw(prompt, skill):
     return out or ""
 
 
-def _run_channel(prompt, skill, image="", tags=None):
+def _run_channel(prompt, skill, image="", tags=None, ratio=""):
     """官方渠道出图：复用网页工作台那份轻模板，**一次调用**出词。
 
     2026-12-03 用户拍板：跑图台跟网页工作台本质相同——渠道由界面定死，
@@ -1158,7 +1201,8 @@ def _run_channel(prompt, skill, image="", tags=None):
         return "错误: 提示词转译结果看不懂，再试一次。"
     # skip_dup=True：跑图台连排 5 张同渠道同提示词（种子各不同）是抽卡，
     # 不是模型的重复误提交——查重守卫只管 QQ 对话那条路（2026-11-26）。
-    out = dg._enqueue(skill, out_prompt, text, skip_dup=True)
+    # ratio：这一台选的宽高比，保面积换画布，耗时不变（2026-12-17）。
+    out = dg._enqueue(skill, out_prompt, text, skip_dup=True, ratio=ratio)
     # enqueue 的拒收（在途满 / 队列满 / 重渠道满）返回的是不带前缀人话，
     # _enqueue 只在「错误：」开头时才认失败——原样返回会被 _run_batch 当成
     # 入队成功、打假绿勾、回执报「都排上了」。这里翻成带前缀的一句，让批量

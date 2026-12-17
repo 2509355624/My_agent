@@ -71,12 +71,14 @@ MIMO_MODEL = os.getenv("MIMO_MODEL", "mimo-v2.6-flash")
 #   中转站不走付费余额，官方 key 只在中转站真的挂掉时才轮到。
 #   2026-11-29 反转：中转站换版，`-1017` 路由已下线（404 model_not_found），
 #   改回标准名 `deepseek-v4.1-flash`（当日实测 2.4 秒返回，可用）。
+#   2026-12-16 又一次换版：标准名也 404 了，现役名 `deepseek-v4.1-flash-1214`
+#   （与 `persona.py` 的默认同步改，别让两条链分叉）。
 # 2026-11-30 用户拍板：链只留中转站 + DeepSeek 官方。mimo 与全部火山条目删掉
 # ——火山账号 2105871505 达用量上限、模型被「安全体验模式」整体暂停（四项全 429），
 # mimo 402 欠费，留着只会让每轮白撞 5 次重试、把单群一轮拖到 30 秒以上。
 LLM_FALLBACK_CHAIN = os.getenv(
     "LLM_FALLBACK_CHAIN",
-    "cx_a1b2c3d4:deepseek-v4.1-flash,"
+    "cx_a1b2c3d4:deepseek-v4.1-flash-1214,"
     "deepseek:deepseek-flash")
 
 # 单次尝试的超时。流式下这是「两块数据之间的最大间隔」而不是总时长——

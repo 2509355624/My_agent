@@ -4222,6 +4222,11 @@ class ModelChooseTest(unittest.TestCase):
     截图里是 HF 中转的 `deepseek-v4.1-flash-1017`。所以默认模型带上了中转站
     的日期后缀，v4p 从白名单里撤掉——同一家中转站不认那个名字，留着它就是一
     个点下去必然报错的按钮。
+
+    2026-12-16 中转站又换版：`-1017` 早已下线，标准名 `deepseek-v4.1-flash`
+    也变成 404 `model_not_found`，现役名是 `deepseek-v4.1-flash-1214`。
+    旧名两代（`-1017`、`deepseek-v4.1-flash`）现在都算退役 id，玩家浏览器里
+    存着的会静默回落默认。
     """
 
     def test_default_is_public_relay_not_paid_official(self):
@@ -4229,8 +4234,8 @@ class ModelChooseTest(unittest.TestCase):
         # 12-02 曾把默认设成 DeepSeek 官方，结果没自选模型的人每轮都在烧
         # 站主的 key，一天网页扮演 1.92 元、398 次调用全在官方。
         from app import config
-        self.assertEqual(config.PERSONA_MODEL_DEFAULT, "deepseek-v4.1-flash")
-        self.assertEqual(config.PERSONA_MODEL, "deepseek-v4.1-flash")
+        self.assertEqual(config.PERSONA_MODEL_DEFAULT, "deepseek-v4.1-flash-1214")
+        self.assertEqual(config.PERSONA_MODEL, "deepseek-v4.1-flash-1214")
         default = config.persona_model_of(config.PERSONA_MODEL_DEFAULT)
         self.assertFalse(default.get("paid"), "默认模型不许是站主付费的那条")
 
@@ -4242,7 +4247,7 @@ class ModelChooseTest(unittest.TestCase):
     def test_whitelist_drops_retired_v4_pro(self):
         from app import config
         ids = config.persona_model_ids()
-        self.assertIn("deepseek-v4.1-flash", ids)
+        self.assertIn("deepseek-v4.1-flash-1214", ids)
         self.assertNotIn("deepseek-v4-pro", ids)
         # 免费中转站必须排第一：前端拿 models[0] / default 画默认按钮。
         self.assertEqual(config.PERSONA_MODELS[0]["provider"], "cx_a1b2c3d4")
@@ -4264,16 +4269,16 @@ class ModelChooseTest(unittest.TestCase):
     def test_override_switches_and_falls_back(self):
         from app.features.persona import service as persona
         try:
-            persona.set_model_override("deepseek-v4.1-flash")
+            persona.set_model_override("deepseek-v4.1-flash-1214")
             self.assertEqual(persona.current_model()["id"],
-                             "deepseek-v4.1-flash")
+                             "deepseek-v4.1-flash-1214")
             # 玩家浏览器里可能还存着已经下线的 v4p，必须静默回落默认
             persona.set_model_override("deepseek-v4-pro")
             self.assertEqual(persona.current_model()["id"],
-                             "deepseek-v4.1-flash", "退役模型要回落默认")
+                             "deepseek-v4.1-flash-1214", "退役模型要回落默认")
             persona.set_model_override("")
             self.assertEqual(persona.current_model()["id"],
-                             "deepseek-v4.1-flash")
+                             "deepseek-v4.1-flash-1214")
         finally:
             persona.set_model_override("")
 
@@ -4286,7 +4291,7 @@ class ModelChooseTest(unittest.TestCase):
             billing.paid_enabled = lambda: False
             persona.set_model_override("deepseek-flash")
             self.assertEqual(persona.current_model()["id"],
-                             "deepseek-v4.1-flash")
+                             "deepseek-v4.1-flash-1214")
         finally:
             billing.paid_enabled = orig
             persona.set_model_override("")

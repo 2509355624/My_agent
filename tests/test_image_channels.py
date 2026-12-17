@@ -1192,9 +1192,41 @@ KREA2_CHANNELS = [
 # krea2 族唯一的 i2i 渠道，denoise 高一点才有「按提示词重画」的力度），
 # 这次只把其余五条从 2 步 / 0.3 提到 4 步 / 0.35，不动它们。
 KREA2_STAGE2_DENOISE = {
-    "krea2-jiguang": 0.42,
+    # 2026-12-15 四点扫描（0.30 / 0.42 / 0.55 / 0.70，同 seed）后用户拍板：
+    # 「我感觉二段 0.7 的效果会好一些，我肉眼看上去是观感最好的」。梯度实测
+    # 0.42 与 0.55 是锐度峰值（15.63 / 15.68），0.70 降到 15.11——细发丝被洗掉、
+    # 只剩大块明暗，观感上更「重」但也更整体，用户按观感选了 0.70。
+    "krea2-jiguang": 0.7,
     "krea2-shanliang": 0.42,
     "krea2-xianshi": 0.42,
+}
+
+# 每条渠道的 LoRA 层数（表里没写的按单层 = 极光旧梦）。
+# 2026-12-15 用户拍板「直接挂载这个 hina 到极光，包括极光的图生图，闪亮也挂，
+# 要 1.0 的」：极光 t2i/i2i 与闪亮的 t2i 各多一层
+# `hina_krea2Turbo_lora_tqd_v4.0.safetensors` @1.0。闪亮原有 Melancholy v2，
+# 所以是 3 层。权衡记录见 `skills/krea2-jiguang/skill.md` 的 LoRA 段。
+KREA2_LORA_LAYERS = {
+    "krea2-jiguang": 2,
+    "krea2-shanliang": 3,
+    "krea2-xianshi": 2,
+}
+
+# 潜空间放大倍率（表里没写的按 1.5）。
+# 2026-12-15 用户拍板把极光 / 闪亮两条从 1.5 降到 **1.2**：「不要 1.5 倍的放大了，
+# 改成 1.2 的放大，这个会好一些」。动因是动漫档在 1.5× bislerp 插值 + 二段只有
+# 4 步 / 0.42 的情况下，轮廓会留一圈盖不掉的硬边；1.2 的插值幅度更小、更好盖。
+KREA2_LATENT_SCALE = {
+    "krea2-jiguang": 1.2,
+    "krea2-shanliang": 1.2,
+}
+
+# 成品尺寸 = round(画布/8 × 倍率) × 8（末尾 4x 已被全局旁路）。
+# 1.5 是整数友好档：104×1.5=156、152×1.5=228 → 1248×1824，无取整误差。
+# 1.2 不是：104×1.2=124.8→125、152×1.2=182.4→182 → **1000×1456**。
+KREA2_FINAL_SIZE = {
+    "krea2-jiguang": (1000, 1456),
+    "krea2-shanliang": (1000, 1456),
 }
 
 # 2026-12-10 用户拍板封存四条（30 天用量 ≤10 次）：米山舞 / 柔光 / 写实 / 鬼针草。
@@ -1279,20 +1311,25 @@ class Krea2ChannelTest(unittest.TestCase):
             # krea2 的底模是 GGUF，走 UnetLoaderGGUF（不是 UNETLoader）
             self.assertEqual(len(_all(wf, "UnetLoaderGGUF")), 1, name)
             self.assertEqual(len(_all(wf, "CLIPLoader")), 1, name)
-            # 铭鬼是双 LoRA 串链，其余每条恰好一个
-            self.assertIn(len(_all(wf, "LoraLoaderModelOnly")), (1, 2), name)
+            # LoRA 层数按渠道钉：默认单层（极光旧梦）；
+            # 2026-12-15 用户把 `hina_krea2Turbo_lora_tqd_v4.0`（亚洲真人 LoRA）
+            # 以 1.0 直接挂进极光 / 闪亮（闪亮本来就有 Melancholy，于是 3 层）。
+            self.assertEqual(len(_all(wf, "LoraLoaderModelOnly")),
+                             KREA2_LORA_LAYERS.get(name, 1), name)
             # 末尾那道像素放大：装载器 1 + 应用 1
             self.assertEqual(len(_all(wf, "UpscaleModelLoader")), 1, name)
             self.assertEqual(len(_all(wf, "ImageUpscaleWithModel")), 1, name)
 
-    def test_latent_upscale_is_1_5x_and_sits_between_the_two_passes(self):
+    def test_latent_upscale_sits_between_the_two_passes(self):
         """链路必须是一段 → LatentUpscaleBy → 二段 → 解码。
 
         解码**吃错一段**就等于第二遍白加（图还是 1.01 MP 的真实细节），
         所以这里逐个连线钉住，而不只是数节点个数。
 
         倍率演进：2.0（2026-10-09 加第二遍扩散时）→ **1.2**（2026-11-15 降口径）
-        → **1.5**（2026-11-16 用户拍板「一次采样之后 1.5x 放大，然后二次采样」）。
+        → **1.5**（2026-11-16 用户拍板「一次采样之后 1.5x 放大，然后二次采样」）
+        → **1.2**（2026-12-15 只回极光 / 闪亮两条，治动漫档的边缘线条感，
+        见 `KREA2_LATENT_SCALE`；其余六条仍是 1.5）。
 
         插值 **2026-12-15 从 `nearest-exact` 换成 `bislerp`**：1.5 不是整数倍，
         最近邻会按 1/2/1/2 复制行列，把 8px 的潜空间单元拉成 8/16px 不等的硬块；
@@ -1305,7 +1342,8 @@ class Krea2ChannelTest(unittest.TestCase):
             s1, s2 = _stage1(wf), _stage2(wf)
             self.assertEqual(wf[up]["inputs"]["samples"][0], s1, name)
             self.assertEqual(wf[up]["inputs"]["upscale_method"], "bislerp", name)
-            self.assertEqual(wf[up]["inputs"]["scale_by"], 1.5, name)
+            self.assertEqual(wf[up]["inputs"]["scale_by"],
+                             KREA2_LATENT_SCALE.get(name, 1.5), name)
             self.assertEqual(wf[s2]["inputs"]["latent_image"][0], up, name)
             self.assertEqual(wf[s2]["inputs"]["denoise"],
                              KREA2_STAGE2_DENOISE.get(name, 0.35), name)
@@ -1399,29 +1437,30 @@ class Krea2ChannelTest(unittest.TestCase):
             self.assertEqual(wf[_one(wf, "SaveImage")]["inputs"]["images"],
                              [halve, 0], name)
 
-    def test_final_size_is_1248x1824(self):
-        """最终尺寸 = 画布 × latent 倍率（末尾 4x 已被全局旁路）。
+    def test_final_size_matches_the_latent_scale(self):
+        """最终尺寸 = round(画布/8 × 倍率) × 8（末尾 4x 已被全局旁路）。
 
         演进：4x 时代 3328×4864（真实细节只有 1.01 MP）→ 插第二遍扩散后仍
         3328×4864（2.0× latent）→ 2026-11-15 降成 1.2× 出 2000×2912 →
         2026-11-16 用户拍板 1.5×：832×1216 → 二段 1248×1824 →（当时末尾还有
-        2x）2496×3648 → **2026-12-15 末尾放大整条撤掉，直出 1248×1824**。
+        2x）2496×3648 → 2026-12-15 末尾放大整条撤掉，直出 1248×1824 →
+        **同日极光 / 闪亮回 1.2×，直出 1000×1456**（`KREA2_FINAL_SIZE`）。
 
         末尾那道放大在生产里已经被 `state/image_upscale_policy.json` 旁路
-        （`keep_upscale` 里不再有 `krea2-`），所以**用户拿到的就是 1248×1824**；
-        `workflow.json` 里仍留着 4x + 0.5 的节点，只在关掉旁路时才回到 2496×3648。
+        （`keep_upscale` 里不再有 `krea2-`），所以**用户拿到的就是这里算的数**；
+        `workflow.json` 里仍留着 4x + 0.5 的节点，只在关掉旁路时才回到 2x 尺寸。
 
-        注意这里按「画布 × 倍率」直算，不带 ComfyUI 那层 8 对齐取整；
-        832/8=104、1216/8=152，乘 1.5 后是 156 / 228，全是整数，无取整误差。
+        按 ComfyUI 的真实取整算（latent 先 /8 再乘倍率、`round()` 到整格、再 ×8），
+        1.5 是整数友好档（156 / 228，无误差），1.2 不是（124.8→125 / 182.4→182）。
         """
         for name in KREA2_CHANNELS:
             wf = _load(name)
             lat = wf[_one(wf, "EmptyLatentImage")]["inputs"]
             scale = wf[_upscale(wf)]["inputs"]["scale_by"]
-            fw = lat["width"] * scale
-            fh = lat["height"] * scale
-            self.assertEqual((fw, fh), (1248.0, 1824.0),
-                             "%s 最终尺寸算出来是 %gx%g" % (name, fw, fh))
+            fw = round(lat["width"] / 8 * scale) * 8
+            fh = round(lat["height"] / 8 * scale) * 8
+            self.assertEqual((fw, fh), KREA2_FINAL_SIZE.get(name, (1248, 1824)),
+                             "%s 最终尺寸算出来是 %dx%d" % (name, fw, fh))
             # 竖屏：高 > 宽（横屏由 image_jobs.landscape_workflow 对调宽高）
             self.assertGreater(lat["height"], lat["width"], name)
 
@@ -2269,9 +2308,10 @@ class AnimaLoraChannelTest(unittest.TestCase):
 
     ## 为什么是独立渠道，不是第 5、6 个画风
 
-    跟 `hd_3_*` 那一族**不是同一套配方**：一段堆 **4 条 LoRA**（2026-12-13 用户
-    拍板删掉 `star cat-000022` 0.35 与 `reina_v1_epoch14` 0.8——两条角色 LoRA 把
-    体型往成熟丰满拉，纤细/幼态角色对不上）、二段换
+    跟 `hd_3_*` 那一族**不是同一套配方**：一段堆 **6 条 LoRA**（2026-12-13 曾删掉
+    `star cat-000022` 0.35 与 `reina_v1_epoch14` 0.8——两条角色 LoRA 把体型往
+    成熟丰满拉，纤细/幼态角色对不上；**2026-12-16 站主按成品图
+    `Anima_00090_.png` 让原样恢复**，见 `test_shape_is_the_four_lora_recipe`）、二段换
     `silvermoonmix` turbo 底模（**裸接**）、euler 10 + 15 步 cfg 1、latent 只
     放大 1.2×，输出 2456×3686（那一族是 er_sde 20 步 cfg 5 / latent 1.5× /
     3072×4608）。所以名字用**连字符** `anima-line` 而不是 `anima_line`——后者会被
@@ -2302,8 +2342,10 @@ class AnimaLoraChannelTest(unittest.TestCase):
                 data = load_skill(name)
                 self.assertIsNotNone(data, name)
                 self.assertEqual(data["kind"], "生图", name)
-                # 20 = 删两条 LoRA 前的节点数；现在 18（2026-12-13 统一删两条）
-                self.assertEqual(len(data["workflow"]), 18, name)
+                # 2026-12-16：anima-line 按站主给的成品图恢复成 6 条 LoRA（+2 节点 = 20）；
+                # anima-real 仍是 12-13 那版 4 条（18）。
+                want = 20 if name == "anima-line" else 18
+                self.assertEqual(len(data["workflow"]), want, name)
 
     def test_qq_can_see_and_use_them(self):
         """白名单（`allows_skill`）与 `_allowed_skills()` 都得放行。
@@ -2321,19 +2363,24 @@ class AnimaLoraChannelTest(unittest.TestCase):
                 self.assertIn(name, allowed)
 
     def test_shape_is_the_four_lora_recipe(self):
-        """两段采样 + latent 1.2× + 4 条 LoRA + 裸接的 silvermoonmix 二段。
+        """两段采样 + latent 1.2× + LoRA 链 + 裸接的 silvermoonmix 二段。
 
-        2026-12-13 用户拍板删掉 `star cat-000022`（触发词 @starcat，训练集 87 张
-        有 73 张打了 breasts）和 `reina_v1_epoch14`（0.8，角色 LoRA）——实测这两条
-        把纤细/幼态角色顶成成熟体型。剩 4 条：双 detailer + MODARE 0.3 + cowani 0.8。
+        **anima-line 2026-12-16 恢复成 6 条**：站主翻出成品图 `Anima_00090_.png`
+        让按图里的链原样恢复——detailer 0.35 → star cat 0.35 → MODARE 0.3 →
+        cowani 0.8 → detailer 0.8 → reina 0.8（即 12-13 删掉 star cat / reina
+        之前的那一套，首条 detailer 也从 0.15 回到 0.35）。代价已知：双 detailer
+        会把轮廓/袜口/膝盖拉出硬描边，star cat 与 reina 会把体型往成熟丰满顶。
+        **anima-real 仍是 12-13 那版 4 条**（detailer 0.35 → MODARE 0.3 →
+        cowani 0.8 → detailer 0.8），没跟着改。
         """
+        want_chain = {"anima-line": 6, "anima-real": 4}
         for name in self.NAMES:
             with self.subTest(name=name):
                 wf = _load(name)
                 self.assertEqual(len(_all(wf, "KSampler")), 2, name)
                 self.assertEqual(wf[_upscale(wf)]["inputs"]["scale_by"], 1.2, name)
                 _, chain = _lora_chain(wf)
-                self.assertEqual(len(chain), 4, name)
+                self.assertEqual(len(chain), want_chain[name], name)
                 # 二段底模**裸接**：model 直接来自 UNETLoader，中间没有 LoRA
                 ref = wf[_stage2(wf)]["inputs"]["model"]
                 self.assertEqual(wf[ref[0]]["class_type"], "UNETLoader", name)
@@ -2461,25 +2508,25 @@ class Anima2sChannelTest(unittest.TestCase):
         self.assertEqual(wf[_stage2(wf)]["inputs"]["sampler_name"], "er_sde")
 
     def test_skeleton_is_unchanged_from_anima_line(self):
-        """4 条 LoRA（同序同强度）+ 1.2× latent + 2x 像素放大 + 同一串提示词。
+        """1.2× latent + 2x 像素放大 + 同一串负向；LoRA 链写死比对。
 
-        2026-11-22 起两边的**末条**（离采样器最近那条）故意不同：用户拿 ComfyUI
-        里更早那份 `anima线条早期.json` 对比后认为它更好看，anima-line 用 detailer
-        0.8（双 detailer）；本渠道仍挂 `Anima_in_real` 0.8。
-        2026-12-13 统一删掉 star cat / reina 后链只剩 4 条，该分叉点变成
-        **从采样器数的第 1 个**。除这一条外必须逐项同。
+        这个渠道 2026-11-09 从 anima-line 派生，2026-12-13 两边一起删掉
+        star cat / reina。**2026-12-16 anima-line 按站主成品图恢复成 6 条后，
+        本渠道没跟着改**（仍是 4 条：双 detailer + MODARE 0.3 + cowani 0.8，
+        末条是 `Anima_in_real` 0.8，与 anima-line 的分叉点）。所以不再拿
+        anima-line 的链当基准，改成本渠道自己的固定清单。
         """
         mine, theirs = _load(self.NAME), _load("anima-line")
         _, chain = _lora_chain(mine)
-        _, ref_chain = _lora_chain(theirs)
-        self.assertEqual(len(chain), len(ref_chain), self.NAME)
-        for i, ((_, f1, s1), (_, f2, s2)) in enumerate(zip(chain, ref_chain)):
-            if i == 0:                       # 从采样器那端数第 1 个 = 末条
-                self.assertEqual(s1, s2, "分叉只许换文件，强度仍要一致")
-                self.assertEqual(f1, "Anima_in_real_update_v2_epoch_20.safetensors")
-                self.assertEqual(f2, "anima_context_detailer_base10.safetensors")
-                continue
-            self.assertEqual((f1, s1), (f2, s2), self.NAME)
+        want = [
+            ("Anima_in_real_update_v2_epoch_20.safetensors", 0.8),
+            ("_cowani_epoch_10.safetensors", 0.8),
+            ("ANIMA_MODARE_V2.safetensors", 0.3),
+            ("anima_context_detailer_base10.safetensors", 0.35),
+        ]                                   # 从采样器那端往回数
+        self.assertEqual(len(chain), len(want), self.NAME)
+        for i, ((_, f, s), (wf_name, wf_s)) in enumerate(zip(chain, want)):
+            self.assertEqual((f, s), (wf_name, wf_s), "第 %d 条 LoRA 不符" % (i + 1))
         self.assertEqual(mine[_upscale(mine)]["inputs"]["scale_by"], 1.2)
         up = _all(mine, "UpscaleModelLoader")
         self.assertEqual(len(up), 1, self.NAME)
@@ -2582,14 +2629,22 @@ class Anima2nChannelTest(unittest.TestCase):
         self.assertEqual(s2["denoise"], 0.25)
 
     def test_skeleton_is_identical_to_anima_line(self):
-        """4 条 LoRA 同序同强度（连双 detailer 都一致）。"""
+        """4 条 LoRA（连双 detailer 都一致），写死比对。
+
+        2026-12-16 anima-line 按站主成品图恢复成 6 条（多了 star cat / reina、
+        首条 detailer 回 0.35），**本渠道没跟着改**，仍是 12-13 这版 4 条。
+        """
         mine, theirs = _load(self.NAME), _load("anima-line")
         _, chain = _lora_chain(mine)
-        _, ref_chain = _lora_chain(theirs)
+        want = [
+            ("anima_context_detailer_base10.safetensors", 0.8),
+            ("_cowani_epoch_10.safetensors", 0.8),
+            ("ANIMA_MODARE_V2.safetensors", 0.3),
+            ("anima_context_detailer_base10.safetensors", 0.35),
+        ]                                   # 从采样器那端往回数
         self.assertEqual(len(chain), 4, self.NAME)
-        self.assertEqual(len(chain), len(ref_chain), self.NAME)
-        for i, ((_, f1, s1), (_, f2, s2)) in enumerate(zip(chain, ref_chain)):
-            self.assertEqual((f1, s1), (f2, s2), "第 %d 条 LoRA 应与 anima-line 同" % (i + 1))
+        for i, ((_, f, s), (wf_name, wf_s)) in enumerate(zip(chain, want)):
+            self.assertEqual((f, s), (wf_name, wf_s), "第 %d 条 LoRA 不符" % (i + 1))
         self.assertEqual(mine[_upscale(mine)]["inputs"]["scale_by"], 1.2)
         self.assertEqual(mine["8"]["inputs"]["text"],
                          theirs["8"]["inputs"]["text"])

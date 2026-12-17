@@ -101,6 +101,26 @@
   .tab.on{color:var(--text);border-bottom-color:var(--accent);}
   .tab .cnt{font-size:11px;color:var(--mute);margin-left:4px;font-weight:400;}
 
+  /* ── 分组标签条（2026-12-17）：顶部横滑，按底模族过滤渠道 ──
+     手机 QQ 内置浏览器（X5）不支持 flex `gap`、不支持 `color-mix`，所以间距用
+     margin、配色给静态值；横滑用原生 overflow-x，不上 scroll-snap（老内核不吃）。
+     只有一组时整条隐藏（`hidden`），没得切就别占地方。 */
+  .gchips{display:flex;align-items:center;overflow-x:auto;overflow-y:hidden;
+    margin:0 0 14px;padding:2px 0 6px;-webkit-overflow-scrolling:touch;
+    scrollbar-width:none;}
+  .gchips::-webkit-scrollbar{display:none;}
+  .gchip{flex:0 0 auto;display:flex;align-items:center;
+    margin-right:8px;padding:7px 13px;border-radius:99px;
+    border:1px solid var(--border);background:var(--input);
+    color:var(--dim);font-size:13px;font-weight:600;font-family:inherit;
+    white-space:nowrap;cursor:pointer;transition:.15s;}
+  .gchip:last-child{margin-right:0;}
+  .gchip .gc{margin-left:6px;font-size:11px;font-weight:400;color:var(--mute);}
+  .gchip.on{border-color:var(--accent);color:var(--text);
+    background:rgba(192,132,252,.16);}
+  .gchip.on .gc{color:var(--accent);}
+  html[data-theme="light"] .gchip.on{background:rgba(124,58,237,.12);}
+
   /* 卡片网格 */
   .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));
     gap:14px;}
@@ -517,6 +537,10 @@
     <button class="tab hidden" data-tab="batch">连续多图</button>
   </div>
 
+  <!-- 分组标签条（2026-12-17）：横滑小标签，点哪个就只显示哪一组的渠道。
+       没有「全部」那一层——想要哪个渠道自己点。内容由 renderChannels() 填。 -->
+  <div class="gchips hidden" id="gChips"></div>
+
   <div class="grid" id="channelGrid"></div>
 
   <!-- ── 随机抽卡面板 ───────────────────────────────── -->
@@ -535,6 +559,8 @@
       <button type="button" class="rolebtn" id="cRoleBtn">角色：<b>随机</b> ▾</button>
     </div>
     <div class="cfeed" id="cFeed" role="region" aria-label="提示词卡"><div class="cloading">正在装填卡池…</div></div>
+    <!-- 出图比例（2026-12-17）：抽卡也是出图，同一排选择，同样默认「按渠道」。 -->
+    <div class="gchips" id="cRatios"></div>
     <div class="cbar">
       <button type="button" class="ghost" id="cCopy">复制</button>
       <button type="button" class="roll" id="btnRoll">✦ 抽卡</button>
@@ -568,6 +594,7 @@
       <a class="back" href="javascript:void(0)" id="chanClose">完成</a>
     </header>
     <p class="sub">点一张卡就用它出图，之后抽到的卡都跑这个渠道。</p>
+    <div class="gchips hidden" id="chanChips"></div>
     <div class="grid" id="chanGrid"></div>
   </div>
 
@@ -596,6 +623,10 @@
     </button>
 
     <div class="slots" id="slots"></div>
+
+    <!-- 出图比例（2026-12-17 站主拍板）：整批共用一个。只给比例不给像素，
+         换算按渠道自己的画布面积算，所以这里不需要知道是哪个渠道。 -->
+    <div class="gchips" id="bRatios"></div>
 
     <!-- 需求框**只有文生图五连才有**（2026-11-25 用户拍板）：
          - 一图多风：本身就是「反推图片、跑 5 个不同渠道」，不需要写字，删掉。
@@ -634,6 +665,8 @@
     </div>
     <div class="pbar"><button type="button" id="btnPaste">粘贴</button></div>
     <textarea id="dPrompt" placeholder="写一句你想画的内容…"></textarea>
+    <!-- 出图比例（2026-12-17）：横滑一排胶囊，默认「按渠道」= 跟以前完全一样。 -->
+    <div class="gchips" id="dRatios"></div>
     <div class="ok-bar" id="okBar"></div>
     <div class="acts">
       <button class="btn ghost" id="dCancel">取消</button>
@@ -681,13 +714,98 @@
     return '<div class="ph"><b>'+esc(name)+'</b>'+esc(sub)+'</div>';
   }
 
-  function renderChannels(list){
+  // ── 分组（2026-12-17）：顶部横滑标签，按底模族过滤 ──────────────
+  // 后端 `/api/runbench/check` 会给 `groups`（只含有渠道的组，顺序已定）。
+  // 浏览器可能还拿着 5 分钟内的老缓存（没有 group / groups 字段）——那种情况
+  // 一律按「其他」归组、不崩，只是分组会粗一点，刷新一次就恢复。
+  var GKEY = "runbench.group:" + (K ? K.slice(-12) : "anon");
+  var GROUPS = [];
+  var curGroup = "";
+
+  function gLoadGroup(){ try{ return localStorage.getItem(GKEY) || ""; }catch(_){ return ""; } }
+  function gSaveGroup(v){ try{ localStorage.setItem(GKEY, v); }catch(_){} }
+  function groupOf(c){ return (c && c.group) ? String(c.group) : "other"; }
+
+  function buildGroups(list, groups){
+    var cnt = {}, order = [];
+    (list || []).forEach(function(c){
+      var k = groupOf(c);
+      if(!cnt[k]){ cnt[k] = 0; order.push(k); }
+      cnt[k]++;
+    });
+    var out = (groups && groups.length)
+      ? groups.map(function(g){ return {key:g.key, label:g.label || g.key}; })
+      : order.map(function(k){ return {key:k, label:k}; });
+    // 只留真有渠道的组（空组点进去一片空白，比没有这个标签更糟）
+    return out.filter(function(g){ return cnt[g.key]; })
+              .map(function(g){ return {key:g.key, label:g.label, count:cnt[g.key]}; });
+  }
+
+  function renderChips(boxId, onPick){
+    var box = $(boxId); if(!box) return;
+    box.innerHTML = "";
+    if(!GROUPS || GROUPS.length < 2){ box.className = "gchips hidden"; return; }
+    box.className = "gchips";
+    GROUPS.forEach(function(g){
+      var b = document.createElement("button");
+      b.type = "button";
+      b.className = "gchip" + (g.key === curGroup ? " on" : "");
+      b.setAttribute("data-g", g.key);
+      b.innerHTML = '<span class="gl"></span><span class="gc"></span>';
+      b.querySelector(".gl").textContent = g.label;
+      b.querySelector(".gc").textContent = g.count;
+      b.addEventListener("click", function(){ onPick(g.key); });
+      box.appendChild(b);
+    });
+  }
+
+  // 只切高亮、不重建按钮：重建会把横滑位置弹回最左，选右边的组还得再滑一次。
+  function markChips(boxId, cur){
+    var box = $(boxId); if(!box) return;
+    var bs = box.querySelectorAll(".gchip");
+    for(var i = 0; i < bs.length; i++){
+      var on = bs[i].getAttribute("data-g") === cur;
+      bs[i].className = "gchip" + (on ? " on" : "");
+    }
+  }
+
+  function rowsOfGroup(){
+    return (allChannels || []).filter(function(c){
+      return !curGroup || groupOf(c) === curGroup;
+    });
+  }
+
+  function setGroup(k){
+    if(k === curGroup) return;
+    curGroup = k; gSaveGroup(k);
+    markChips("gChips", k); markChips("chanChips", k);
+    paintGrid();
+  }
+
+  function renderChannels(list, groups){
+    allChannels = list || [];
+    GROUPS = buildGroups(allChannels, groups);
+    // 没有「全部」这一层：进来必须落在某一组上。优先上次的组，它不在了就落第一组。
+    var saved = curGroup || gLoadGroup();
+    var hit = GROUPS.some(function(g){ return g.key === saved; });
+    curGroup = hit ? saved : (GROUPS[0] ? GROUPS[0].key : "");
+    if(curGroup && !hit) gSaveGroup(curGroup);
+    renderChips("gChips", setGroup);
+    paintGrid();
+  }
+
+  function paintGrid(){
     var g = $("channelGrid"); g.innerHTML = "";
-    if(!list || !list.length){
+    if(!allChannels.length){
       g.innerHTML = '<div class="empty">还没有可用的生图渠道。<br><b>检查 ComfyUI 是否在线。</b></div>';
       return;
     }
-    list.forEach(function(c){
+    var rows = rowsOfGroup();
+    if(!rows.length){
+      g.innerHTML = '<div class="empty">这一组还没有渠道。<br><b>换个标签看看。</b></div>';
+      return;
+    }
+    rows.forEach(function(c){
       var el = document.createElement("div");
       el.className = "card";
       el.innerHTML =
@@ -905,6 +1023,49 @@
     $("bPrompt").placeholder = "写一句你想画的内容，几个渠道各画一张…（必填）";
   }
 
+  // ── 出图比例（2026-12-17 站主拍板：只给比例，不给手填像素）─────────
+  // 换算在后端按**渠道自己的画布面积**保面积算（`gen_params.ratio_size`），
+  // 所以前端不需要知道 anima 是 896×1344、moss 是 1088×1920。放大链全是倍率，
+  // 不改比例；末尾那级 2x/4x 默认已被 `skills.bypass_image_upscale` 摘掉。
+  //
+  // 「按渠道」= 空串 = 完全不碰模板，跟从前一模一样——不选就没有任何行为变化。
+  var RATIO_LIST = [["", "按渠道"], ["1:1", "1:1"], ["4:5", "4:5"],
+                    ["3:4", "3:4"], ["2:3", "2:3"], ["9:16", "9:16"],
+                    ["16:9", "16:9"]];
+  var RATIO_KEY = "rb.ratio";
+  var curRatio = "";
+  try{ curRatio = localStorage.getItem(RATIO_KEY) || ""; }catch(_){ curRatio = ""; }
+  function paintRatios(){
+    var ids = ["dRatios", "bRatios", "cRatios"];
+    for(var b=0; b<ids.length; b++){
+      var el = $(ids[b]);
+      if(!el) continue;
+      var h = "";
+      for(var i=0; i<RATIO_LIST.length; i++){
+        var v = RATIO_LIST[i][0], t = RATIO_LIST[i][1];
+        h += '<button type="button" class="gchip' +
+             (v === curRatio ? ' on' : '') + '" data-ratio="' + v + '">' +
+             t + '</button>';
+      }
+      el.innerHTML = h;
+    }
+  }
+  function setRatio(v){
+    curRatio = v || "";
+    try{ localStorage.setItem(RATIO_KEY, curRatio); }catch(_){}
+    paintRatios();
+  }
+  // 一次委托绑在 document 上：弹窗和批量两条都走这里，不用各绑一遍。
+  // 不用 `closest`（QQ 内置浏览器老内核上偶发不吃）：胶囊是光秃秃的 button，
+  // 点到的一定是它自己。
+  document.addEventListener("click", function(e){
+    var t = e.target;
+    var v = t && t.getAttribute ? t.getAttribute("data-ratio") : null;
+    if(v === null) return;
+    setRatio(v);
+  });
+  paintRatios();
+
   // ── 弹框 ──────────────────────────────
   function openDlg(kind, name, label, sub){
     curPick = {kind:kind, name:name, label:label};
@@ -1058,7 +1219,7 @@
       return fetch("/api/runbench/gen", {
         method:"POST", headers:{"Content-Type":"application/json"},
         body:JSON.stringify({k:K, kind:curPick.kind, name:curPick.name,
-                             prompt:prompt, image:curImage})
+                             prompt:prompt, image:curImage, ratio:curRatio})
       })
         .then(function(r){ return asJson(r, "提交没成功，请再点一次"); })
         .then(function(j){
@@ -1265,7 +1426,8 @@
 
     fetch("/api/runbench/gen-many", {
       method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({ k:K, mode:bMode, prompt:prompt, items:items })
+      body:JSON.stringify({ k:K, mode:bMode, prompt:prompt, items:items,
+                            ratio:curRatio })
     })
       .then(function(r){ return asJson(r, "提交没成功，请重试"); })
       .then(function(j){
@@ -1685,7 +1847,7 @@
         return;
       }
       return fetch("/api/runbench/gen", { method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ k: K, kind: "raw", name: gChan, prompt: c.dataset.en }) })
+        body: JSON.stringify({ k: K, kind: "raw", name: gChan, prompt: c.dataset.en, ratio: curRatio }) })
         .then(function(r){ return asJson(r, "提交没成功"); })
         .then(function(j){ if(!j.ok) throw new Error(j.error || "提交失败");
           cToast("✅ 已提交 " + j.tag + "，出图发回 QQ");
@@ -1953,9 +2115,16 @@
   cApplyTheme();
 
   // 渠道全屏层（跟官方渠道同一套卡片，点一张即定默认）
+  // 2026-12-17：这一层跟主网格共用同一个分组，标签条也照抄一份——
+  // 否则抽卡时选渠道照样要滑八九屏，分组就白做了。
   function renderPick(){
     var g = $("chanGrid"); g.innerHTML = "";
-    (allChannels || []).forEach(function(c){
+    renderChips("chanChips", function(k){
+      curGroup = k; gSaveGroup(k);
+      markChips("gChips", k); paintGrid();
+      renderPick();
+    });
+    rowsOfGroup().forEach(function(c){
       var el = document.createElement("div");
       el.className = "card";
       el.innerHTML = '<div class="thumb">' + (c.cloud ? '<span class="cloud">云端</span>' : '') +
@@ -1980,7 +2149,7 @@
       if(!j.ok){ say(j.error || "链接无效，回 QQ 再发一次 /跑图台", "err"); return; }
       allChannels = j.channels || [];
       isPrivate = (j.target === "private"); applyPrivateGate();
-      renderChannels(j.channels);
+      renderChannels(j.channels, j.groups);
       // renderPresets(j.presets);   // 我的预设已下线（2026-11-25）
       $("cntChannel").textContent = (j.channels||[]).length;
       // 抽卡默认渠道要等渠道列表回来才能定

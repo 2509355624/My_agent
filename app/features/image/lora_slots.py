@@ -36,7 +36,9 @@ TOGGLE_CLASS = "MOSSLoRAToggle"
 DEFAULT_SKILL = "moss-qunyou"
 # 2026-12-13：20 → 32，跟自定义节点 `moss-lora-toggle` 的 SLOTS 同步。用户要
 # 「moss 渠道把 LoRA 全平铺」，当前能挂 MOSS 的 LoRA 有 31 个，20 槽装不下。
-SLOT_MAX = 33
+# 2026-12-17：33 → 34，同步节点新加的 @cineatmo-moss（34 号槽）。
+# 2026-12-17：34 → 35，同步节点新加的 detail LoRA（moss_context_detaile_tweaker，35 号槽）。
+SLOT_MAX = 35
 STRENGTH_RANGE = (0.0, 2.0)
 
 # 模板里空槽写成 `"None"`（字符串），别当成真文件名

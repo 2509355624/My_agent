@@ -24,6 +24,9 @@ dict，绝不 json.dump 回写**——模板里有 `__SEED__` / `__MULTI_PROMPTS
 会参与构图诱导）。所以用户填的内容一律**追加在模板负向后面**，不覆盖。
 """
 
+import math
+import re
+
 CFG_RANGE = (0.0, 20.0)
 NEG_MAX = 2000
 NEG_SEP = ", "
@@ -319,3 +322,116 @@ def apply_size(wf, width, height):
         if ins.get("enable_hires") and "hires_width" in ins:
             ins["hires_width"], ins["hires_height"] = w, h
     return n
+
+
+# ─── 比例（2026-12-17 站主拍板：跑图台只给「比例」，不给手填像素）──────────
+#
+# 为什么不让用户填死像素：各渠道画布面积本来就不一样（anima 896×1344、
+# moss 1088×1920、qwen 1024×1536、krea2 832×1248）。填 1024×1536 在 anima 上
+# 等于把画布缩一圈、在 moss 上又缩一圈，速度还被偷偷改了；用户真正要的是
+# 「要竖图 / 要横图」。比例是**相对**的：保面积换宽高比，耗时不变，成品比例
+# 就是选的那个。
+#
+# 放大链会不会把比例搞坏？不会。`LatentUpscaleBy` / `ImageUpscaleWithModel` 全是
+# **倍率**（只改大小、不改宽高比）；而且 `skills.bypass_image_upscale`
+# 从 2026-11-29 起默认就把末尾那级摘掉了（krea2 族白名单除外）。所以这里只动
+# 画布节点、不管后面怎么放大。
+RATIOS = ("1:1", "4:5", "3:4", "2:3", "9:16", "16:9")
+# 宽高比上限：超过 3:1 的极端比例在 8 对齐后会明显偏，也容易出怪图。
+RATIO_MAX_ASPECT = 3.0
+
+# 口语别名（前端只会发 `w:h`，这里是给手搓请求 / 以后接自然语言留的口子）
+_RATIO_ALIAS = {
+    "square": "1:1", "方图": "1:1", "正方形": "1:1", "方形": "1:1",
+    "portrait": "3:4", "竖图": "3:4", "竖版": "3:4", "竖屏": "9:16",
+    "landscape": "16:9", "横图": "16:9", "横版": "16:9",
+    "横屏": "16:9", "story": "9:16", "手机壁纸": "9:16",
+}
+_RATIO_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*[:：/x×]\s*(\d+(?:\.\d+)?)\s*$")
+
+
+def _ratio_pair(ratio):
+    """`"2:3"` → `(2.0, 3.0)`。认不出返回 None。"""
+    pair = str(ratio or "").strip().lower()
+    if not pair:
+        return None
+    pair = _RATIO_ALIAS.get(pair, pair)
+    m = _RATIO_RE.match(pair)
+    if not m:
+        return None
+    aw, ah = float(m.group(1)), float(m.group(2))
+    if aw <= 0 or ah <= 0:
+        return None
+    if max(aw / ah, ah / aw) > RATIO_MAX_ASPECT:
+        return None
+    return aw, ah
+
+
+def normalize_ratio(value):
+    """把前端传来的比例规整成 `"w:h"`。
+
+    返回 `(比例 | None, 错误)`：空值 / None → `(None, None)` 表示「不覆盖，
+    按模板」；非法或超出宽高比上限 → `(None, 错误话术)`，调用方据此 400。
+    """
+    if value is None:
+        return None, None
+    s = str(value).strip()
+    if not s:
+        return None, None
+    pair = _ratio_pair(s)
+    if not pair:
+        return None, "比例要写成「2:3」这种，且宽高比不能超过 3:1（收到 %r）" % s
+    aw, ah = pair
+    # 归一化成整数写法：4:6 → 2:3，前端手搓的也能对上台账
+    g = math.gcd(int(round(aw * 100)), int(round(ah * 100)))
+    a, b = int(round(aw * 100)) // g, int(round(ah * 100)) // g
+    return "%d:%d" % (a, b), None
+
+
+def ratio_size(w0, h0, ratio):
+    """保面积把 `w0×h0` 换成目标比例，返回 `(w, h)`；认不出返回 None。
+
+    - **面积不变**：像素总数决定采样耗时，换比例不该让这张变慢或变快；
+    - **8 对齐**：ComfyUI 的 latent 本来就是 //8 截断，按真正会跑的尺寸记下来，
+      比返回一个填不进工作流的数有用；
+    - 越界钳进 `SIZE_RANGE`（和手填尺寸同一套边界，两处口径一致）。
+    """
+    pair = _ratio_pair(ratio)
+    if not pair:
+        return None
+    if not w0 or not h0 or w0 <= 0 or h0 <= 0:
+        return None
+    aw, ah = pair
+    area = float(w0) * float(h0)
+    w = math.sqrt(area * aw / ah)
+    h = math.sqrt(area * ah / aw)
+    lo, hi = SIZE_RANGE
+    w = min(max(int(round(w / SIZE_ALIGN)) * SIZE_ALIGN, lo), hi)
+    h = min(max(int(round(h / SIZE_ALIGN)) * SIZE_ALIGN, lo), hi)
+    return w, h
+
+
+def apply_ratio(wf, ratio):
+    """把画布节点改成目标比例，返回 `(改了节点数, (w, h) | None)`。
+
+    基准面积取**模板当前画布**（`read_size`），所以同一条渠道每次选同一比例
+    得到的尺寸一致，换渠道也符合各自的原生面积档。`hires_width` 一并改，
+    理由同 `apply_size`。
+    """
+    pair = normalize_ratio(ratio)[0]
+    if not pair:
+        return 0, None
+    w0, h0 = read_size(wf)
+    size = ratio_size(w0, h0, pair)
+    if not size:
+        return 0, None
+    w, h = size
+    n = 0
+    for nid in size_hosts(wf):
+        ins = wf[nid]["inputs"]
+        if (ins.get("width"), ins.get("height")) != (w, h):
+            ins["width"], ins["height"] = w, h
+            n += 1
+        if ins.get("enable_hires") and "hires_width" in ins:
+            ins["hires_width"], ins["hires_height"] = w, h
+    return n, size

@@ -372,7 +372,7 @@ class BatchReceiptTest(unittest.TestCase):
         self.receipts = []
         self.sent = []
 
-        def fake_channel(prompt, skill, image="", tags=None):
+        def fake_channel(prompt, skill, image="", tags=None, ratio=""):
             self.calls.append((skill, tags))
             return ""
 
@@ -438,7 +438,7 @@ class BatchReceiptTest(unittest.TestCase):
     def test_rejected_slot_not_counted_as_sent(self):
         # 2026-11-26：某格被转译判「不用画」（reply 分支）时，必须以「错误」
         # 开头返回，_run_batch 才不会打绿勾、sent 才不会 +1。
-        def fake(prompt, skill, image="", tags=None):
+        def fake(prompt, skill, image="", tags=None, ratio=""):
             self.calls.append((skill, tags))
             return "错误: 这一格没排上——模型判断不用画" if skill == self.ids[1] else ""
         rb._run_channel = fake
@@ -452,7 +452,7 @@ class BatchReceiptTest(unittest.TestCase):
 
     def test_receipt_lists_only_queued_skills(self):
         # 回执列真正入队的渠道，不列用户点的 rows（2026-11-26）。
-        def fake(prompt, skill, image="", tags=None):
+        def fake(prompt, skill, image="", tags=None, ratio=""):
             self.calls.append((skill, tags))
             return "" if skill != self.ids[2] else "错误: 拒绝"
         rb._run_channel = fake

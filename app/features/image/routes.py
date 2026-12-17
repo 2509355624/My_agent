@@ -299,6 +299,81 @@ def _size_editable(skill):
     return str(skill or "").startswith("moss")
 
 
+# ─── 渠道分组（2026-12-17，站主拍板）─────────────────────────────
+#
+# QQ 跑图台原来把四十多个渠道一屏铺完，手机上要滑八九屏。改成顶部一条横滑标签，
+# 按**底模族**分组，点哪个标签只显示那一组（站主明确不要「全部」那一层）。
+#
+# 分组口径写在渠道自己身上：`skills/<id>/skill.md` 的 frontmatter 写
+# `group: anima` 就归到 anima；没写的走下面的前缀兜底——四十多个目录不用挨个补，
+# 以后新建渠道（比如 anima-yinbai / anima-pingtu）也只要写一行就自动归位。
+# 兜不到的统一进「其他」，绝不出现「查无此组」的空白页。
+#
+# 顺序 = 标签条从左到右的顺序；前端只按这个顺序渲染，不自己排。
+_CHANNEL_GROUPS = (
+    ("anima", "anima"),
+    ("moss", "moss"),
+    ("krea2", "krea2"),
+    ("sty", "画风"),
+    ("hd", "高清"),
+    ("other", "其他"),
+)
+
+# 前缀兜底（按顺序匹配，先中先算）。`rs29` 是 Realskin 2.9B，底模属 anima 族，
+# 所以放在 anima 那几条里而不是靠 `hd` 前缀。
+_GROUP_PREFIX = (
+    ("anima", "anima"),
+    ("_anima", "anima"),
+    ("rs29", "anima"),
+    ("moss", "moss"),
+    ("krea2", "krea2"),
+    ("k2-", "krea2"),
+    ("sty-", "sty"),
+    ("hd_", "hd"),
+    ("silver", "hd"),
+    ("miao", "hd"),
+    ("sf", "hd"),
+    ("image_gen_v1", "hd"),
+    ("cunny", "other"),
+    ("nffa", "other"),
+    ("qwen", "other"),
+    ("nai", "other"),
+)
+_GROUP_KEYS = {k for k, _ in _CHANNEL_GROUPS}
+
+
+def _group_of(cid, declared=""):
+    """渠道 id → 分组 key。`declared` 是 skill.md frontmatter 里的 `group`。
+
+    写了且合法就用它（渠道自己说了算）；没写/写错就走前缀兜底；都不中 → other。
+    """
+    g = str(declared or "").strip().lower()
+    if g in _GROUP_KEYS:
+        return g
+    s = str(cid or "").strip().lower()
+    for pre, key in _GROUP_PREFIX:
+        if s.startswith(pre):
+            return key
+    return "other"
+
+
+def group_table(rows):
+    """渠道行 → 标签条要用的 `[{key,label,count}]`，只给**有渠道**的组。
+
+    空组不渲染标签（点进去一片空白比没有这个标签更糟）。前端按这个顺序排，
+    自己不再另立顺序。
+    """
+    cnt = {}
+    for r in rows or []:
+        k = r.get("group") or "other"
+        cnt[k] = cnt.get(k, 0) + 1
+    out = []
+    for key, label in _CHANNEL_GROUPS:
+        if cnt.get(key):
+            out.append({"key": key, "label": label, "count": cnt[key]})
+    return out
+
+
 def channels():
     """跑图台可见渠道 = QQ 可点名渠道中的 ComfyUI 文生图渠道 + NAI 云端渠道。
 
@@ -323,7 +398,10 @@ def channels():
             out.append({"id": sk,
                         "summary": ("NovelAI 云端 · 竖版" if sk == "nai"
                                     else "NovelAI 云端 · 横版"),
-                        "cloud": True})
+                        "cloud": True,
+                        # 云端渠道没有 skill.md，自然也没有 frontmatter 的
+                        # `group`，走前缀兜底（nai → 其他）。
+                        "group": _group_of(sk)})
             continue
         try:
             sd = load_skill(sk)
@@ -336,6 +414,8 @@ def channels():
                     # 展示名（2026-10-29）：渠道 id 是目录名（ASCII），界面上
                     # 想显示中文时由 skill.md 的 `label` 提供。没有就用 id。
                     "label": sd.get("label") or sk,
+                    # 分组（2026-12-17）：优先 skill.md 的 `group:`，没写走前缀兜底。
+                    "group": _group_of(sk, sd.get("group")),
                     "summary": skill_summary(sd.get("skill_md") or ""),
                     "cloud": False,
                     # 模板当前步数（"30" / "8+12"）：界面拿它当输入框 placeholder，
@@ -890,7 +970,10 @@ def page():
 
 @bp.route("/api/gen/channels")
 def api_channels():
-    return jsonify({"ok": True, "channels": channels()})
+    rows = channels()
+    # `groups`（2026-12-17）：标签条直接照它渲染，前端不用自己数、自己排。
+    return jsonify({"ok": True, "channels": rows,
+                    "groups": group_table(rows)})
 
 
 @bp.route("/api/gen/loras")
