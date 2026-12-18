@@ -148,6 +148,19 @@
     } catch (e) { M.toast(e.message, 'err'); }
   }
 
+  // 复制预设：这张图的底模 + LoRA 组合直接套到下面输入栏，不用先存成画风。
+  // 跟从整页画布选一个画风效果一样，区别只是预设从图片里来、也不进画风库。
+  function applyPreset(c) {
+    if (!c.base) { M.toast('这张图没记底模，套不了预设', 'err'); return; }
+    cur = null;                       // 临时套用，不算画风库里已选中的画风
+    setBase(c.base);                  // 先切底模（那一排 LoRA 槽随底模重画）
+    lora.setEnabled(c.loras);         // 再把这张图的 LoRA 连强度一起点亮
+    lora.open();
+    paintStyles();
+    M.toast('已套用这张图的预设 · ' +
+      (c.loras && c.loras.length ? c.loras.length + ' 个 LoRA，可继续调强度' : '这张图没开 LoRA'));
+  }
+
   function upsert(c) {
     const i = cards.findIndex((x) => x.no === c.no);
     if (i >= 0) cards[i] = c; else cards.push(c);
@@ -174,7 +187,10 @@
           Math.max(0, list.findIndex((c) => c.no === no)),
           { onCmp: saveCmp, bases: bases });
       },
-      extra: (c) => [M.el('button', { class: 'btn primary', type: 'button',
+      extra: (c) => [M.el('button', { class: 'btn', type: 'button', text: '复制预设',
+        title: '把这张图的底模 + LoRA 组合直接套到下面输入栏，不用先存画风',
+        onclick: () => applyPreset(c) }),
+      M.el('button', { class: 'btn primary', type: 'button',
         text: '存为画风', onclick: () => saveStyle(c) })],
       emptyText: '生图页还是空的 · 在下面写提示词，点「生图」',
     });
