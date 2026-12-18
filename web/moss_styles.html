@@ -179,6 +179,7 @@
   function render() {
     M.renderCards(cardsBox, 'pad', cards, {
       onCard: upsert,
+      onDrop: (no) => { cards = cards.filter((c) => c.no !== no); render(); },
       onZoom: (no) => {
         const list = cards.filter((c) => c.img);
         M.lightbox().open(

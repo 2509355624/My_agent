@@ -215,6 +215,7 @@
   function render() {
     M.renderCards(box, cid, cards, {
       onCard: upsert,
+      onDrop: (no) => { cards = cards.filter((c) => c.no !== no); render(); },
       // 扩展出来的空页没有画风组合，跑的时候用输入栏当前这套（画风 + 参数）
       styleOf: () => (style ? Object.assign(
         { base: style.base, loras: style.loras }, comp.params.get()) : null),

@@ -647,20 +647,22 @@ def api_col_del(cid):
 
 @bp.route("/api/mosspad/col/<cid>/card/<int:no>", methods=["DELETE"])
 def api_card_del(cid, no):
-    """真删除：只删这一格的图片，编号 / 提示词 / 画风组合留着（空位可重跑）。"""
+    """删掉这一格（卡）：图、提示词、画风组合、对比图一起删，不留空位。
+
+    2026-12-18 站主要：删完留一张「空位·可以重跑」的壳太乱了，删除就该是删卡。
+    编号不重排（`_next_no` 取 max+1），所以剩下的卡号会留空档，不会串页。
+    """
     with _LOCK:
         col = _load_col(cid)
         card = _find_card(col, no) if col else None
         if not card:
             return jsonify({"ok": False, "error": "没有这一格"}), 404
         path = _card_path(cid, no)
-        if os.path.isfile(path):
+        if path and os.path.isfile(path):
             os.remove(path)
-        card.update(file="", state="empty", error="", job="", secs=None,
-                    rev=(card.get("rev") or 0) + 1)
+        col["cards"] = [c for c in col["cards"] if (c.get("no") or 0) != no]
         _save_col(cid, col)
-        pub = _pub_card(cid, card)
-    return jsonify({"ok": True, "card": pub})
+    return jsonify({"ok": True, "removed": no})
 
 
 @bp.route("/api/mosspad/col/<cid>/card/<int:no>/cmp", methods=["PATCH"])

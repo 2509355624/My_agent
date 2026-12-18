@@ -159,13 +159,13 @@
       if (!panel.hidden) ta.focus();
     };
     btnDel.onclick = async () => {
-      const ok = await confirmDlg('删除这一格的图片？',
-        '编号、提示词和画风组合都留着，之后可以按原编号重跑。', '删除');
+      const ok = await confirmDlg('删掉这一格？',
+        '图、提示词和画风组合都一起删，删完不留空位（编号不会重排）。', '删除');
       if (!ok) return;
       try {
-        const d = await api('/api/mosspad/col/' + encodeURIComponent(cid) + '/card/' + c.no,
+        await api('/api/mosspad/col/' + encodeURIComponent(cid) + '/card/' + c.no,
           { method: 'DELETE' });
-        hooks.onCard && hooks.onCard(d.card);
+        hooks.onDrop && hooks.onDrop(c.no);
       } catch (e) { toast(e.message, 'err'); }
     };
     return root;
