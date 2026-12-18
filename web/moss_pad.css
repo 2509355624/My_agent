@@ -199,6 +199,8 @@ dialog.confirm input { background: var(--input); border: 1px solid var(--line); 
 /* 选画风：铺满整页的画布（图要够大才看得清线条 / 上色） */
 dialog.picker[open] { width: min(1600px, 96vw); height: 92vh; max-height: 92vh; padding: 0;
   overflow: hidden; display: grid; grid-template-rows: auto auto minmax(0, 1fr); }
+dialog.picker[open].withsub { grid-template-rows: auto auto auto minmax(0, 1fr); }
+dialog.picker .chips[hidden] { display: none; }
 dialog.picker header { display: flex; align-items: center; gap: 12px; padding: 14px 18px;
   border-bottom: 1px solid var(--line-soft); }
 dialog.picker header .ct { font-size: 12px; color: var(--mute); }

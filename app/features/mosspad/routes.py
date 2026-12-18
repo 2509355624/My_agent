@@ -667,9 +667,10 @@ def api_card_del(cid, no):
 
 @bp.route("/api/mosspad/col/<cid>/card/<int:no>/cmp", methods=["PATCH"])
 def api_card_cmp(cid, no):
-    """这一格的对比图：最多 3 个，可以是画风库的画风，也可以是本集里已有的卡片。
+    """这一格的对比图：最多 3 个，可以是画风库的画风，也可以是任何作品集里的一页。
 
-    存的是带前缀的引用 `sty:<id>` / `card:<编号>`（老数据里的裸画风 id 也认），
+    存的是带前缀的引用：`sty:<画风id>` / `card:<编号>`（本集） / `p:<作品集id>/<编号>`
+    （可以跨作品集，比如拿作品二第 10 格来跟作品一的第 10 格比）。老数据里的裸画风 id 也认。
     纯展示、不重跑；存进 collection.json 是为了下次打开大图还在。
     """
     ids = (request.get_json(silent=True) or {}).get("styles")
@@ -684,6 +685,16 @@ def api_card_cmp(cid, no):
         pics = {c.get("no") for c in (col.get("cards") or [])
                 if (c.get("no") or 0) != no and _has_img(cid, c)}
         keep = []
+
+        def _page_ok(cid2, n):
+            if n == no and cid2 == cid:
+                return False                     # 别拿自己跟自己比
+            other = _load_col(cid2)
+            if not other:
+                return False
+            oc = _find_card(other, n)
+            return bool(oc) and _has_img(cid2, oc)
+
         for ref in ids:
             ref = str(ref or "").strip()
             head, _, val = ref.partition(":")
@@ -694,6 +705,17 @@ def api_card_cmp(cid, no):
                     continue
                 ref = "card:%d" % n
                 if n in pics and ref not in keep:
+                    keep.append(ref)
+            elif head == "p":
+                cid2, sep, nstr = val.rpartition("/")
+                if not sep or not cid2:
+                    continue
+                try:
+                    n = int(nstr)
+                except (TypeError, ValueError):
+                    continue
+                ref = "p:%s/%d" % (cid2, n)
+                if ref not in keep and _page_ok(cid2, n):
                     keep.append(ref)
             elif head == "sty":
                 if val in known and ref not in keep:

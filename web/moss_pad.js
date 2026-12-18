@@ -272,15 +272,13 @@
   /** 画风选择弹窗：点「选择该画风」选中并自动退出。 */
   // 选画风：铺满整页的画布，图够大才看得清线条和上色；顶部可按底模筛。
   // opts.onDel：给了才在每张图上带一个删除按钮（画风库页面用）。
-  // opts.cards + opts.onPickCard：再多一个「本集卡片」来源（大图对比用）。
   function stylePicker(current, onPick, baseLabel, bases, opts) {
     opts = opts || {};
-    const pickCards = !!(opts.cards && opts.onPickCard);
     const grid = el('div', { class: 'grid' });
     const chips = el('div', { class: 'chips' });
     const count = el('span', { class: 'ct' });
-    const dlg = el('dialog', { class: 'picker', 'aria-label': pickCards ? '选对比图' : '选画风' },
-      el('header', null, el('h3', { text: pickCards ? '加一张对比图' : '选一个画风' }), count,
+    const dlg = el('dialog', { class: 'picker', 'aria-label': '选画风' },
+      el('header', null, el('h3', { text: '选一个画风' }), count,
         el('span', { class: 'spacer' }),
         el('button', { class: 'btn ghost', type: 'button', text: '关闭', onclick: () => dlg.close() })),
       chips, grid);
@@ -291,25 +289,6 @@
     let only = 'all';
 
     function paint() {
-      if (pickCards && only === 'cards') {
-        const list = opts.cards;
-        count.textContent = list.length + ' 张';
-        grid.replaceChildren();
-        if (!list.length) {
-          grid.append(el('p', { class: 'hint', text: '本集没有别的卡片可以对比' }));
-          return;
-        }
-        list.forEach((c) => {
-          grid.append(el('div', { class: 'item' },
-            el('button', {
-              class: 'pick', type: 'button', title: c.prompt || '',
-              onclick: () => { opts.onPickCard(c); dlg.close(); } },
-            el('img', { src: c.src, alt: '', loading: 'lazy' }),
-            el('span', { class: 'nm', text: (c.label || '') + ' · ' + (c.style || '') }),
-            el('span', { class: 'cta', text: '点这张选它' }))));
-        });
-        return;
-      }
       const list = all.filter((s) => only === 'all' || s.base === only);
       count.textContent = list.length + ' 个';
       grid.replaceChildren();
@@ -360,6 +339,131 @@
     }).catch((e) => grid.append(el('p', { class: 'hint', text: e.message })));
   }
 
+  // ─── 加对比图：三个来源 —— 本集卡片 / 画风库 / 任意作品集的某一页 ───
+  // o: { cid, ownNo, ownCards, bases, baseLabel, onStyle(s), onCard({cid,no}) }
+  function comparePicker(o) {
+    o = o || {};
+    const grid = el('div', { class: 'grid' });
+    const srcChips = el('div', { class: 'chips' });
+    const subChips = el('div', { class: 'chips' });
+    const count = el('span', { class: 'ct' });
+    const dlg = el('dialog', { class: 'picker withsub', 'aria-label': '加一张对比图' },
+      el('header', null, el('h3', { text: '加一张对比图' }), count, el('span', { class: 'spacer' }),
+        el('button', { class: 'btn ghost', type: 'button', text: '关闭', onclick: () => dlg.close() })),
+      srcChips, subChips, grid);
+    dlg.addEventListener('close', () => dlg.remove());
+    openDlg(dlg);
+
+    let source = 'cards';                // cards / style / cols
+    let baseOnly = 'all';
+    let colId = '';
+    let styles = [];
+    let cols = [];                       // [{id, name, count}]
+    let cards = {};                      // colId -> 卡片
+
+    const tile = (img, cap, pick, title) => el('div', { class: 'item' },
+      el('button', { class: 'pick', type: 'button', title: title || '',
+        onclick: () => { pick(); dlg.close(); } },
+      el('img', { src: img, alt: '', loading: 'lazy' }),
+      el('span', { class: 'nm', text: cap }),
+      el('span', { class: 'cta', text: '点这张选它' })));
+
+    const loadCol = (id) => {
+      if (cards[id]) return Promise.resolve(cards[id]);
+      return api('/api/mosspad/col/' + encodeURIComponent(id)).then((d) => {
+        cards[id] = d.cards || [];
+        return cards[id];
+      });
+    };
+    const colName = (id) => (cols.find((c) => c.id === id) || {}).name || id;
+    const imgOf = (id, no, rev) => '/api/mosspad/img/' + encodeURIComponent(id) + '/' + no +
+      (rev ? '?v=' + rev : '');
+
+    function paintChips() {
+      srcChips.replaceChildren();
+      [['cards', '本集卡片 · ' + (o.ownCards || []).length],
+       ['style', '画风库'], ['cols', '作品集 · 页']].forEach(([id, label]) =>
+        srcChips.append(el('button', {
+          class: 'chip' + (source === id ? ' on' : ''), type: 'button', text: label,
+          onclick: () => { source = id; paint(); } })));
+      subChips.replaceChildren();
+      subChips.hidden = source === 'cards';
+      if (source === 'style') {
+        [{ id: 'all', label: '画风库全部' }].concat(
+          (o.bases || []).map((b) => ({ id: b.id, label: o.baseLabel ? o.baseLabel(b.id) : b.id })))
+          .forEach((c) => subChips.append(el('button', {
+            class: 'chip' + (baseOnly === c.id ? ' on' : ''), type: 'button', text: c.label,
+            onclick: () => { baseOnly = c.id; paint(); } })));
+      } else if (source === 'cols') {
+        cols.forEach((c) => subChips.append(el('button', {
+          class: 'chip' + (colId === c.id ? ' on' : ''), type: 'button',
+          text: c.name + (c.count ? ' · ' + c.count + ' 页' : ''),
+          onclick: () => { colId = c.id; paint(); } })));
+      }
+    }
+
+    function paint() {
+      paintChips();
+      grid.replaceChildren();
+      if (source === 'cards') {
+        const list = o.ownCards || [];
+        count.textContent = list.length + ' 张';
+        if (!list.length) {
+          grid.append(el('p', { class: 'hint', text: '本集没有别的卡片可以对比' }));
+          return;
+        }
+        list.forEach((c) => grid.append(tile(c.src,
+          '第 ' + pad2(c.no) + ' 格 · ' + (c.style || ''), () => o.onCard(c), c.prompt)));
+        return;
+      }
+      if (source === 'style') {
+        const list = styles.filter((s) => baseOnly === 'all' || s.base === baseOnly);
+        count.textContent = list.length + ' 个';
+        if (!list.length) {
+          grid.append(el('p', { class: 'hint', text: '画风库还是空的，先去画风库存一个' }));
+          return;
+        }
+        list.forEach((s) => grid.append(tile(s.cover,
+          (o.baseLabel ? o.baseLabel(s.base) + ' · ' : '') + s.name, () => o.onStyle(s),
+          loraTitle(s.loras))));
+        return;
+      }
+      // 作品集 · 页：先挑作品集，再挑它里面某一页
+      if (!cols.length) {
+        count.textContent = '';
+        grid.append(el('p', { class: 'hint', text: '还没有别的作品集' }));
+        return;
+      }
+      if (!colId) colId = cols[0].id;
+      loadCol(colId).then(() => {
+        if (source !== 'cols' || !dlg.open) return;
+        const list = (cards[colId] || []).filter((c) => c.img &&
+          !(colId === o.cid && c.no === o.ownNo));
+        count.textContent = list.length + ' 张';
+        grid.replaceChildren();
+        if (!list.length) {
+          grid.append(el('p', { class: 'hint', text: '这个作品集还没有出过图' }));
+          return;
+        }
+        const cn = colName(colId);
+        list.forEach((c) => grid.append(tile(imgOf(colId, c.no, c.rev),
+          cn + ' · 第 ' + pad2(c.no) + ' 格',
+          () => o.onCard({ cid: colId, no: c.no }), c.prompt)));
+      }).catch((e) => toast(e.message, 'err'));
+    }
+
+    api('/api/mosspad/styles').then((d) => {
+      styles = (d.styles || []).slice().reverse();
+      paint();
+    }).catch(() => {});
+    api('/api/mosspad/cols').then((d) => {
+      cols = (d.cols || []).filter((c) => c.count);
+      if (!colId && cols.length) colId = cols[0].id;
+      paint();
+    }).catch(() => {});
+    paint();
+  }
+
   // ─── 大图：可开「对比」，左边原图 + 右边最多 3 张已有画风封面（纯展示）──
   let lb = null;
   function lightbox() {
@@ -407,13 +511,37 @@
       });
     }
 
-    // 对比图引用：`sty:<画风id>` / `card:<编号>`，老数据里的裸画风 id 也认
+    // 对比图引用：
+    //   `sty:<画风id>`        画风库的封面
+    //   `card:<编号>`         本集（当前打开的这个作品集）里的某一页
+    //   `p:<作品集id>/<编号>` 任意作品集（含别的作品集）里的某一页
+    // 老数据里的裸画风 id 也认。
     const parseRef = (ref) => {
       const s = String(ref || '');
       if (s.slice(0, 5) === 'card:') return { kind: 'card', no: parseInt(s.slice(5), 10) };
+      if (s.slice(0, 2) === 'p:') {
+        const body = s.slice(2);
+        const cut = body.lastIndexOf('/');
+        return { kind: 'page', cid: body.slice(0, cut), no: parseInt(body.slice(cut + 1), 10) };
+      }
       return { kind: 'sty', id: s.slice(0, 4) === 'sty:' ? s.slice(4) : s };
     };
     const cardByNo = (n) => (st.cards || []).find((c) => c.no === n);
+    const colName = (cid) => {
+      const c = (st.cols || []).find((x) => x.id === cid);
+      return c ? c.name : cid;
+    };
+    const imgOf = (cid, no, rev) => '/api/mosspad/img/' + encodeURIComponent(cid) + '/' + no +
+      (rev ? '?v=' + rev : '');
+
+    // 作品集列表只为对比图上的名字，读不到就退回用集 id 当名字
+    function loadCols() {
+      if (st.cols) return Promise.resolve(st.cols);
+      return api('/api/mosspad/cols').then((d) => {
+        st.cols = d.cols || [];
+        return st.cols;
+      });
+    }
 
     // 统一解析成一张图的地址 + 说明；一律用原图，不用缩略图
     function refView(ref) {
@@ -422,6 +550,10 @@
         const c = cardByNo(r.no);
         if (!c || !c.img) return null;
         return { src: c.img, cap: '第 ' + pad2(c.no) + ' 格 · ' + (c.style || '') };
+      }
+      if (r.kind === 'page') {
+        if (!r.cid || !r.no) return null;
+        return { src: imgOf(r.cid, r.no), cap: colName(r.cid) + ' · 第 ' + pad2(r.no) + ' 格' };
       }
       const s = styleById(r.id);
       if (!s) return null;
@@ -442,27 +574,33 @@
     }
 
     function addSlot() {
-      Promise.all([loadStyles(), loadCards()]).then(() => {
+      Promise.all([loadStyles(), loadCards(), loadCols()]).then(() => {
         const ids = curCmp();
         const it = st.items[st.i] || {};
-        // 卡片来源：本集里已经出图、不是当前这张、也没加过的
+        // 本集卡片来源：已经出图、不是当前这张、也没加过的
         const cand = (st.cards || [])
           .filter((c) => c.img && c.no !== it.no && ids.indexOf('card:' + c.no) < 0)
-          .map((c) => ({ no: c.no, src: c.img, label: '第 ' + pad2(c.no) + ' 格',
-            style: c.style, prompt: c.prompt }));
-        stylePicker(null, (s) => {
-          const now = curCmp();
-          if (now.indexOf('sty:' + s.id) >= 0 || now.indexOf(s.id) >= 0) {
-            toast('这张已经在对比里了');
-            return;
-          }
-          saveCmp(now.concat('sty:' + s.id));
-        }, baseLabel, st.bases, {
-          cards: cand,
-          onPickCard: (c) => {
+          .map((c) => ({ cid: st.cid, no: c.no, src: c.img, style: c.style, prompt: c.prompt }));
+        comparePicker({
+          cid: st.cid,
+          ownNo: it.no,
+          ownCards: cand,
+          bases: st.bases,
+          baseLabel,
+          onStyle: (s) => {
             const now = curCmp();
-            if (now.indexOf('card:' + c.no) >= 0) { toast('这张卡片已经在对比里了'); return; }
-            saveCmp(now.concat('card:' + c.no));
+            if (now.indexOf('sty:' + s.id) >= 0 || now.indexOf(s.id) >= 0) {
+              toast('这张已经在对比里了');
+              return;
+            }
+            saveCmp(now.concat('sty:' + s.id));
+          },
+          onCard: (c) => {
+            // 同一个作品集用短引用，别的作品集用 p: 带上集名
+            const ref = c.cid === st.cid ? 'card:' + c.no : 'p:' + c.cid + '/' + c.no;
+            const now = curCmp();
+            if (now.indexOf(ref) >= 0) { toast('这一页已经在对比里了'); return; }
+            saveCmp(now.concat(ref));
           },
         });
       }).catch((e) => toast(e.message, 'err'));
@@ -516,6 +654,7 @@
       if (st.cmp) {
         loadStyles().then(paint).catch(() => paint());
         loadCards().then(paint).catch(() => {});
+        loadCols().then(paint).catch(() => {});
       } else paint();
     };
     dlg.addEventListener('keydown', (e) => {
@@ -533,6 +672,7 @@
         st.onCmp = opts.onCmp || null;
         st.bases = opts.bases || null;
         st.cid = opts.cid || null;
+        st.cols = null;
         st.cmp = !!opts.cmp;
         if (opts.cmp === undefined) {
           try { st.cmp = localStorage.getItem('mosspad.cmp') === '1'; } catch (e) { st.cmp = false; }
