@@ -272,13 +272,15 @@
   /** 画风选择弹窗：点「选择该画风」选中并自动退出。 */
   // 选画风：铺满整页的画布，图够大才看得清线条和上色；顶部可按底模筛。
   // opts.onDel：给了才在每张图上带一个删除按钮（画风库页面用）。
+  // opts.cards + opts.onPickCard：再多一个「本集卡片」来源（大图对比用）。
   function stylePicker(current, onPick, baseLabel, bases, opts) {
     opts = opts || {};
+    const pickCards = !!(opts.cards && opts.onPickCard);
     const grid = el('div', { class: 'grid' });
     const chips = el('div', { class: 'chips' });
     const count = el('span', { class: 'ct' });
-    const dlg = el('dialog', { class: 'picker', 'aria-label': '选画风' },
-      el('header', null, el('h3', { text: '选一个画风' }), count,
+    const dlg = el('dialog', { class: 'picker', 'aria-label': pickCards ? '选对比图' : '选画风' },
+      el('header', null, el('h3', { text: pickCards ? '加一张对比图' : '选一个画风' }), count,
         el('span', { class: 'spacer' }),
         el('button', { class: 'btn ghost', type: 'button', text: '关闭', onclick: () => dlg.close() })),
       chips, grid);
@@ -289,6 +291,25 @@
     let only = 'all';
 
     function paint() {
+      if (pickCards && only === 'cards') {
+        const list = opts.cards;
+        count.textContent = list.length + ' 张';
+        grid.replaceChildren();
+        if (!list.length) {
+          grid.append(el('p', { class: 'hint', text: '本集没有别的卡片可以对比' }));
+          return;
+        }
+        list.forEach((c) => {
+          grid.append(el('div', { class: 'item' },
+            el('button', {
+              class: 'pick', type: 'button', title: c.prompt || '',
+              onclick: () => { opts.onPickCard(c); dlg.close(); } },
+            el('img', { src: c.src, alt: '', loading: 'lazy' }),
+            el('span', { class: 'nm', text: (c.label || '') + ' · ' + (c.style || '') }),
+            el('span', { class: 'cta', text: '点这张选它' }))));
+        });
+        return;
+      }
       const list = all.filter((s) => only === 'all' || s.base === only);
       count.textContent = list.length + ' 个';
       grid.replaceChildren();
@@ -301,7 +322,7 @@
         item.append(el('button', {
           class: 'pick', type: 'button', title: loraTitle(s.loras),
           onclick: () => { onPick(s); dlg.close(); } },
-        el('img', { src: s.cover + '?w=480', alt: '', loading: 'lazy' }),
+        el('img', { src: s.cover, alt: '', loading: 'lazy' }),
         el('span', { class: 'nm', text: (baseLabel ? baseLabel(s.base) + ' · ' : '') + s.name }),
         el('span', { class: 'cta', text: '点这张选它' })));
         if (opts.onDel) {
@@ -322,10 +343,12 @@
     }
 
     function paintChips() {
-      const opts = [{ id: 'all', label: '全部' }].concat(
-        (bases || []).map((b) => ({ id: b.id, label: baseLabel ? baseLabel(b.id) : b.id })));
+      const arr = [];
+      if (pickCards) arr.push({ id: 'cards', label: '本集卡片 · ' + opts.cards.length });
+      arr.push({ id: 'all', label: '画风库全部' });
+      (bases || []).forEach((b) => arr.push({ id: b.id, label: baseLabel ? baseLabel(b.id) : b.id }));
       chips.replaceChildren();
-      opts.forEach((o) => chips.append(el('button', {
+      arr.forEach((o) => chips.append(el('button', {
         class: 'chip' + (only === o.id ? ' on' : ''), type: 'button', text: o.label,
         onclick: () => { only = o.id; paintChips(); paint(); } })));
     }
@@ -341,7 +364,8 @@
   let lb = null;
   function lightbox() {
     if (lb) return lb;
-    const st = { items: [], i: 0, cmp: false, styles: null, onCmp: null, bases: null };
+    const st = { items: [], i: 0, cmp: false, styles: null, onCmp: null, bases: null,
+      cards: null, cid: null };
 
     const mainImg = el('img', { alt: '' });
     const mainCap = el('span', { class: 'cap' });
@@ -373,6 +397,37 @@
       });
     }
 
+    // 本集的卡片：对比图可以直接拿之前跑出来的那张图，不靠画风库封面
+    function loadCards() {
+      if (!st.cid) return Promise.resolve([]);
+      if (st.cards) return Promise.resolve(st.cards);
+      return api('/api/mosspad/col/' + encodeURIComponent(st.cid)).then((d) => {
+        st.cards = d.cards || [];
+        return st.cards;
+      });
+    }
+
+    // 对比图引用：`sty:<画风id>` / `card:<编号>`，老数据里的裸画风 id 也认
+    const parseRef = (ref) => {
+      const s = String(ref || '');
+      if (s.slice(0, 5) === 'card:') return { kind: 'card', no: parseInt(s.slice(5), 10) };
+      return { kind: 'sty', id: s.slice(0, 4) === 'sty:' ? s.slice(4) : s };
+    };
+    const cardByNo = (n) => (st.cards || []).find((c) => c.no === n);
+
+    // 统一解析成一张图的地址 + 说明；一律用原图，不用缩略图
+    function refView(ref) {
+      const r = parseRef(ref);
+      if (r.kind === 'card') {
+        const c = cardByNo(r.no);
+        if (!c || !c.img) return null;
+        return { src: c.img, cap: '第 ' + pad2(c.no) + ' 格 · ' + (c.style || '') };
+      }
+      const s = styleById(r.id);
+      if (!s) return null;
+      return { src: s.cover, cap: (baseLabel(s.base) || '') + ' · ' + s.name };
+    }
+
     const curCmp = () => (st.items[st.i] && st.items[st.i].cmp) || [];
 
     async function saveCmp(ids) {
@@ -387,12 +442,29 @@
     }
 
     function addSlot() {
-      loadStyles().then(() => {
+      Promise.all([loadStyles(), loadCards()]).then(() => {
+        const ids = curCmp();
+        const it = st.items[st.i] || {};
+        // 卡片来源：本集里已经出图、不是当前这张、也没加过的
+        const cand = (st.cards || [])
+          .filter((c) => c.img && c.no !== it.no && ids.indexOf('card:' + c.no) < 0)
+          .map((c) => ({ no: c.no, src: c.img, label: '第 ' + pad2(c.no) + ' 格',
+            style: c.style, prompt: c.prompt }));
         stylePicker(null, (s) => {
-          const ids = curCmp();
-          if (ids.indexOf(s.id) >= 0) { toast('这张已经在对比里了'); return; }
-          saveCmp(ids.concat(s.id));
-        }, baseLabel, st.bases);
+          const now = curCmp();
+          if (now.indexOf('sty:' + s.id) >= 0 || now.indexOf(s.id) >= 0) {
+            toast('这张已经在对比里了');
+            return;
+          }
+          saveCmp(now.concat('sty:' + s.id));
+        }, baseLabel, st.bases, {
+          cards: cand,
+          onPickCard: (c) => {
+            const now = curCmp();
+            if (now.indexOf('card:' + c.no) >= 0) { toast('这张卡片已经在对比里了'); return; }
+            saveCmp(now.concat('card:' + c.no));
+          },
+        });
       }).catch((e) => toast(e.message, 'err'));
     }
 
@@ -400,20 +472,22 @@
       slots.replaceChildren();
       if (!st.cmp) return;
       const ids = curCmp();
-      ids.forEach((sid) => {
-        const s = styleById(sid);
-        if (!s) return;                                  // 画风被删了就跳过
+      let shown = 0;
+      ids.forEach((ref) => {
+        const v = refView(ref);                           // 画风删了 / 卡片删了 → 跳过
+        if (!v) return;
+        shown++;
         slots.append(el('figure', { class: 'slot' },
-          el('img', { src: s.cover + '?w=480', alt: '' }),
-          el('span', { class: 'cap', text: baseLabel(s.base) + ' · ' + s.name }),
+          el('img', { src: v.src, alt: '' }),
+          el('span', { class: 'cap', text: v.cap }),
           el('button', { class: 'drop', type: 'button', 'aria-label': '去掉这张对比图', text: '✕',
             title: '去掉这张对比图',
-            onclick: () => saveCmp(curCmp().filter((x) => x !== sid)) })));
+            onclick: () => saveCmp(curCmp().filter((x) => x !== ref)) })));
       });
-      if (ids.filter((sid) => styleById(sid)).length < 3) {
+      if (shown < 3) {
         slots.append(el('button', { class: 'slot add', type: 'button', onclick: addSlot },
           el('span', { class: 'plus', text: '＋' }),
-          el('span', { text: '添加画风对比图' })));
+          el('span', { text: '添加对比图' })));
       }
     }
 
@@ -439,8 +513,10 @@
       st.cmp = toggle.checked;
       // 记住上次开没开对比，下次点开大图直接是这个状态
       try { localStorage.setItem('mosspad.cmp', st.cmp ? '1' : '0'); } catch (e) { /* 隐私模式 */ }
-      if (st.cmp) loadStyles().then(paint).catch(() => paint());
-      else paint();
+      if (st.cmp) {
+        loadStyles().then(paint).catch(() => paint());
+        loadCards().then(paint).catch(() => {});
+      } else paint();
     };
     dlg.addEventListener('keydown', (e) => {
       if (e.key === 'ArrowLeft') { e.preventDefault(); show(st.i - 1); }
@@ -456,13 +532,15 @@
         opts = opts || {};
         st.onCmp = opts.onCmp || null;
         st.bases = opts.bases || null;
+        st.cid = opts.cid || null;
         st.cmp = !!opts.cmp;
         if (opts.cmp === undefined) {
           try { st.cmp = localStorage.getItem('mosspad.cmp') === '1'; } catch (e) { st.cmp = false; }
         }
         toggle.checked = st.cmp;
-        // 画风列表是异步的：读到再画一次，否则打开就是空的对比槽
+        // 画风 / 卡片列表都是异步的：读到再画一次，否则打开就是空的对比槽
         loadStyles().then(paint).catch(() => {});
+        loadCards().then(paint).catch(() => {});
         paint();
         if (!dlg.open) dlg.showModal();
       },

@@ -667,10 +667,10 @@ def api_card_del(cid, no):
 
 @bp.route("/api/mosspad/col/<cid>/card/<int:no>/cmp", methods=["PATCH"])
 def api_card_cmp(cid, no):
-    """这一格的对比图：只记画风 id（最多 3 个）。
+    """这一格的对比图：最多 3 个，可以是画风库的画风，也可以是本集里已有的卡片。
 
-    对比图就是画风库里那张已有的封面，纯展示、不重跑；存进 collection.json 是为了
-    下次打开大图还在。
+    存的是带前缀的引用 `sty:<id>` / `card:<编号>`（老数据里的裸画风 id 也认），
+    纯展示、不重跑；存进 collection.json 是为了下次打开大图还在。
     """
     ids = (request.get_json(silent=True) or {}).get("styles")
     if not isinstance(ids, list):
@@ -681,11 +681,27 @@ def api_card_cmp(cid, no):
         if not card:
             return jsonify({"ok": False, "error": "没有这一格"}), 404
         known = {s.get("id") for s in _load_styles()}
+        pics = {c.get("no") for c in (col.get("cards") or [])
+                if (c.get("no") or 0) != no and _has_img(cid, c)}
         keep = []
-        for sid in ids:
-            sid = str(sid or "")
-            if sid in known and sid not in keep:
-                keep.append(sid)
+        for ref in ids:
+            ref = str(ref or "").strip()
+            head, _, val = ref.partition(":")
+            if head == "card":
+                try:
+                    n = int(val)
+                except (TypeError, ValueError):
+                    continue
+                ref = "card:%d" % n
+                if n in pics and ref not in keep:
+                    keep.append(ref)
+            elif head == "sty":
+                if val in known and ref not in keep:
+                    keep.append(ref)
+            elif ref in known:                        # 老格式：裸画风 id
+                ref = "sty:" + ref
+                if ref not in keep:
+                    keep.append(ref)
         if len(keep) > 3:
             return jsonify({"ok": False, "error": "最多 3 个对比图"}), 400
         card["cmp"] = keep
