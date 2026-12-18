@@ -159,17 +159,100 @@ def _pub_work(cid, col, w):
     cover = ("/api/mosspad/img/%s/%d?v=%s&w=480"
              % (cid, int(imgs[-1]["no"]), imgs[-1].get("rev") or 0)) if imgs else ""
     return {"id": w["id"], "name": w.get("name") or w["id"],
+            "dir": w.get("dir") or "",
             "created": w.get("created") or 0,
             "pages": len(cards), "imgs": len(imgs), "cover": cover}
 
 
-def _card_path(cid, no):
+def _card_path(cid, card):
+    """这一格的图在哪。
+
+    `card["file"]` 存的是**相对作品集根目录的路径**：
+    作品集里是 `<作品文件夹>/<页序号>.png`（页序号按作品从 01 数，2026-12-18 站主
+    要求「新作品从 01 重新计数」+ 磁盘上按作品分文件夹）；生图页没有作品概念，
+    还是根目录下的 `<编号>.png`。
+
+    老数据（还没迁移的）`file` 是扁平名或者空，按编号回退，读得出来。
+    """
+    d = _col_dir(cid)
+    if not d:
+        return ""
+    if isinstance(card, dict):
+        ref = str(card.get("file") or "")
+        if not ref and card.get("no"):
+            ref = "%02d.png" % int(card["no"])
+        return os.path.join(d, ref) if ref else ""
+    if card is None:
+        return ""
+    return os.path.join(d, "%02d.png" % int(card))
+
+
+def _legacy_path(cid, no):
+    """迁移过渡期：老扁平布局的那张（`<编号>.png` 直接躺在作品集根目录）。"""
     d = _col_dir(cid)
     return os.path.join(d, "%02d.png" % int(no)) if d else ""
 
 
 def _has_img(cid, card):
-    return bool(card.get("file")) and os.path.isfile(_card_path(cid, card["no"]))
+    if not card.get("file"):
+        return False
+    path = _card_path(cid, card)
+    if path and os.path.isfile(path):
+        return True
+    return os.path.isfile(_legacy_path(cid, card.get("no") or 0))
+
+
+# ─── 作品文件夹（2026-12-18）───────────────────────────────
+# 站主要能在资源管理器里直接按作品翻图：一个作品 = 一个文件夹，
+# 里面的页从 01 数（不是整个作品集一排全局编号）。
+# `no` 仍是**集合内全局唯一**的内部编号（对比引用 card:<no> / p:<cid>/<no> 都靠它），
+# 只是不再拿来当文件名；文件用 `idx`。
+
+_DIR_BAD = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+def _safe_dir(name, fallback):
+    """作品名 → 能当 Windows 文件夹名的字符串。"""
+    s = _DIR_BAD.sub("_", str(name or "")).strip().strip(".")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:48] or fallback
+
+
+def _work_dir_unique(col, name, fallback, exclude=None):
+    """在同一个作品集里挑一个不撞车的文件夹名（名字被占就补 _2、_3）。"""
+    used = {(w.get("dir") or "") for w in (col.get("works") or [])
+            if w.get("id") != exclude}
+    base = _safe_dir(name, fallback)
+    cand, i = base, 2
+    while cand in used:
+        cand = "%s_%d" % (base, i)
+        i += 1
+    return cand
+
+
+def _work_dir_path(cid, w):
+    """某个作品对应的真实目录（不存在就建好，空作品也先有个文件夹）。"""
+    d = _col_dir(cid)
+    if not d or not isinstance(w, dict):
+        return ""
+    sub = w.get("dir") or _safe_dir(w.get("name"), w.get("id") or "作品")
+    path = os.path.join(d, sub)
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        return ""
+    return path
+
+
+def _next_idx(col, wid):
+    """这个作品里的下一页序号（新作品从 01 开始）。"""
+    return max([int(c.get("idx") or 0) for c in col["cards"]
+                if (c.get("work") or "") == wid] or [0]) + 1
+
+
+def _rel_file(w, idx):
+    return "%s/%02d.png" % (w.get("dir") or _safe_dir(w.get("name"), w.get("id") or "作品"),
+                            int(idx))
 
 
 # ─── 画风名（LoRA 组合自动命名）────────────────────────────
@@ -255,22 +338,29 @@ def _norm_seed(raw):
 
 
 def _finish(cid, card, file_ref, seed, secs):
-    """图跑完了：把 output 里那张复制成这一格的 `<编号>.png`（覆盖旧图）。"""
+    """图跑完了：把 output 里那张复制成这一格的图（覆盖旧图）。
+
+    落在 `card["file"]` 指的位置——作品集里是 `<作品文件夹>/<页序号>.png`，
+    生图页是根目录 `<编号>.png`。
+    """
     src = gen_api._local_file(file_ref)
-    dst = _card_path(cid, card["no"])
+    if not card.get("file"):
+        card["file"] = "%02d.png" % int(card.get("no") or 0)
+    dst = _card_path(cid, dict(card))
     if not src or not dst:
         card["state"] = "error"
         card["error"] = "图跑完了，但文件找不到"
         card["job"] = ""
         return
     try:
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copyfile(src, dst)
     except OSError as e:
         card["state"] = "error"
         card["error"] = "存图失败：%s" % e
         card["job"] = ""
         return
-    card.update(state="done", file="%02d.png" % int(card["no"]), seed=seed,
+    card.update(state="done", seed=seed,
                 secs=secs, error="", job="", ts=time.time(),
                 rev=(card.get("rev") or 0) + 1)
 
@@ -330,8 +420,9 @@ def _reconcile(cid, col):
 
 def _pub_card(cid, c):
     no = int(c.get("no") or 0)
+    idx = int(c.get("idx") or no or 0)
     has = _has_img(cid, c)
-    return {"no": no, "work": c.get("work") or "",
+    return {"no": no, "idx": idx, "work": c.get("work") or "",
             "prompt": c.get("prompt") or "", "base": c.get("base") or "",
             "loras": c.get("loras") or [], "style": _combo_name(c.get("loras")),
             "width": c.get("width"), "height": c.get("height"),
@@ -460,7 +551,8 @@ def api_style_create():
             return jsonify({"ok": False, "error": "LoRA 槽位不对"}), 400
         sid = _new_style_id()
         _ensure_dirs()
-        shutil.copyfile(_card_path(cid, no), os.path.join(COVER_DIR, sid + ".png"))
+        shutil.copyfile(_card_path(cid, dict(card)),
+                        os.path.join(COVER_DIR, sid + ".png"))
         style = {"id": sid, "base": base, "loras": loras,
                  "name": _combo_name(loras), "cover": sid + ".png",
                  "created": time.time()}
@@ -553,8 +645,10 @@ def api_work_create(cid):
             name = "作品_%02d" % (len(col["works"]) + 1)
         if any((w.get("name") or "") == name for w in col["works"]):
             return jsonify({"ok": False, "error": "这个作品集里已经有一个叫这个名字的作品了"}), 400
-        w = {"id": _new_work_id(), "name": name, "created": time.time()}
+        w = {"id": _new_work_id(), "name": name, "created": time.time(),
+             "dir": _work_dir_unique(col, name, "作品")}
         col["works"].append(w)
+        _work_dir_path(cid, w)          # 空作品也先把文件夹建好，盘上一眼能看到位
         _save_col(cid, col)
         pub = _pub_work(cid, col, w)
     return jsonify({"ok": True, "work": pub})
@@ -575,7 +669,27 @@ def api_work_rename(cid, wid):
         if any((x.get("name") or "") == name and x.get("id") != wid
                for x in col["works"]):
             return jsonify({"ok": False, "error": "这个名字已经被别的作品用了"}), 400
+        old_dir = w.get("dir") or ""
+        new_dir = _work_dir_unique(col, name, "作品", exclude=wid)
         w["name"] = name
+        w["dir"] = new_dir
+        # 磁盘上的文件夹跟着改名；这一档的卡片 `file` 前缀一起换。
+        root = _col_dir(cid) or ""
+        old_path = os.path.join(root, old_dir) if old_dir else ""
+        new_path = os.path.join(root, new_dir) if new_dir else ""
+        if old_path and new_path and old_dir != new_dir and os.path.isdir(old_path) \
+                and not os.path.isdir(new_path):
+            try:
+                os.rename(old_path, new_path)
+            except OSError as e:
+                return jsonify({"ok": False, "error": "改文件夹名失败：%s" % e}), 500
+        for c in col["cards"]:
+            if (c.get("work") or "") != wid:
+                continue
+            f = str(c.get("file") or "")
+            if old_dir and f.startswith(old_dir + "/"):
+                c["file"] = new_dir + "/" + f[len(old_dir) + 1:]
+        _work_dir_path(cid, w)
         _save_col(cid, col)
         pub = _pub_work(cid, col, w)
     return jsonify({"ok": True, "work": pub})
@@ -590,9 +704,20 @@ def api_work_del(cid, wid):
         if not w:
             return jsonify({"ok": False, "error": "没有这个作品"}), 404
         for c in [c for c in col["cards"] if (c.get("work") or "") == wid]:
-            path = _card_path(cid, c.get("no") or 0)
+            path = _card_path(cid, dict(c))
             if path and os.path.isfile(path):
                 os.remove(path)
+            legacy = _legacy_path(cid, c.get("no") or 0)
+            if legacy and os.path.isfile(legacy):
+                os.remove(legacy)
+        # 这一档的文件夹整个删掉（里面的图已经跟着上面删干净了）
+        d = _col_dir(cid)
+        sub = w.get("dir") or ""
+        if d and sub and os.path.isdir(os.path.join(d, sub)):
+            try:
+                shutil.rmtree(os.path.join(d, sub))
+            except OSError:
+                log.warning("MOSS 跑图台：删作品目录失败 %s", sub, exc_info=True)
         col["cards"] = [c for c in col["cards"] if (c.get("work") or "") != wid]
         col["works"] = [x for x in col["works"] if x.get("id") != wid]
         _save_col(cid, col)
@@ -621,12 +746,15 @@ def api_work_clone(cid, wid):
                      key=lambda c: int(c.get("no") or 0))
         if not src:
             return jsonify({"ok": False, "error": "这一档还没有页，没东西可扩展"}), 400
-        nw = {"id": _new_work_id(), "name": name, "created": time.time()}
+        nw = {"id": _new_work_id(), "name": name, "created": time.time(),
+              "dir": _work_dir_unique(col, name, "作品")}
         col["works"].append(nw)
+        _work_dir_path(cid, nw)
         no = _next_no(col)
         for i, c in enumerate(src):
-            col["cards"].append({"no": no + i, "work": nw["id"], "rev": 0,
-                                 "file": "", "state": "empty",
+            col["cards"].append({"no": no + i, "idx": i + 1, "work": nw["id"],
+                                 "rev": 0, "file": _rel_file(nw, i + 1),
+                                 "state": "empty",
                                  "prompt": c.get("prompt") or ""})
         _save_col(cid, col)
         pub = _pub_work(cid, col, nw)
@@ -657,7 +785,7 @@ def api_card_del(cid, no):
         card = _find_card(col, no) if col else None
         if not card:
             return jsonify({"ok": False, "error": "没有这一格"}), 404
-        path = _card_path(cid, no)
+        path = _card_path(cid, dict(card))
         if path and os.path.isfile(path):
             os.remove(path)
         col["cards"] = [c for c in col["cards"] if (c.get("no") or 0) != no]
@@ -771,13 +899,21 @@ def api_gen():
             return jsonify({"ok": False, "error": "没有这个作品集"}), 404
         created = data.get("no") is None
         work = str(data.get("work") or "").strip()
+        w = _find_work(col, work) if work else None
         if created:
             # 作品集（非生图页）里新页必须落在某一档作品里：作品集内页只列作品，
             # 没有归属的页在界面上根本没地方显示。
-            if cid != PAD_ID and not _find_work(col, work):
+            if cid != PAD_ID and not w:
                 return jsonify({"ok": False, "error": "先新建一个作品，再往里面跑"}), 400
             no = _next_no(col)
-            card = {"no": no, "work": work, "rev": 0, "file": "", "state": "empty"}
+            if cid == PAD_ID:
+                idx, rel = no, "%02d.png" % no
+            else:
+                idx = _next_idx(col, work)
+                _work_dir_path(cid, w)
+                rel = _rel_file(w, idx)
+            card = {"no": no, "idx": idx, "work": work, "rev": 0,
+                    "file": rel, "state": "empty"}
             col["cards"].append(card)
             before = None
         else:
@@ -785,6 +921,12 @@ def api_gen():
             card = _find_card(col, no)
             if not card:
                 return jsonify({"ok": False, "error": "没有这一格"}), 404
+            # 老卡补字段：不是生图页、有作品、但还没页序号/文件路径的
+            if cid != PAD_ID and card.get("work") and not card.get("idx"):
+                cw = _find_work(col, card.get("work"))
+                if cw:
+                    card["idx"] = _next_idx(col, card["work"])
+                    card["file"] = _rel_file(cw, card["idx"])
             # 没名额就原样退回：别把没跑成的词盖在旧图上。
             before = dict(card)
         card.update(prompt=prompt, base=base, loras=enabled, steps=steps,
@@ -843,7 +985,13 @@ def _send_img(path):
 
 @bp.route("/api/mosspad/img/<cid>/<int:no>")
 def api_img(cid, no):
-    return _send_img(_card_path(cid, no))
+    """按集合内全局编号取图；真实路径由卡片上的 `file` 决定（作品文件夹里的页）。"""
+    col = _load_col(cid)
+    card = _find_card(col, no) if col else None
+    path = _card_path(cid, dict(card)) if card else ""
+    if not path or not os.path.isfile(path):
+        path = _legacy_path(cid, no)        # 还没迁移的扁平老数据
+    return _send_img(path)
 
 
 @bp.route("/api/mosspad/cover/<sid>")

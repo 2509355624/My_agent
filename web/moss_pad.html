@@ -222,8 +222,8 @@
       onZoom: (no) => {
         const list = cards.filter((c) => c.img);
         M.lightbox().open(
-          list.map((c) => ({ src: c.img, no: c.no, cmp: c.cmp || [],
-            label: M.pad2(c.no) + ' · ' + c.style })),
+          list.map((c) => ({ src: c.img, no: c.no, idx: c.idx || c.no, cmp: c.cmp || [],
+            label: M.pad2(c.idx || c.no) + ' · ' + c.style })),
           Math.max(0, list.findIndex((c) => c.no === no)),
           { onCmp: saveCmp, bases: bases, cid: cid });
       },

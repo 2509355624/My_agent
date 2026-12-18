@@ -76,7 +76,7 @@
     root._sig = sigOf(c);
 
     const head = el('header', null,
-      el('span', { class: 'no', text: pad2(c.no) }),
+      el('span', { class: 'no', text: pad2(c.idx || c.no) }),
       el('span', { class: 'badge s-' + st, text: STATE_TXT[st] || st }),
       el('span', { class: 'seed', text: c.seed === null || c.seed === undefined ? '' : 'seed ' + c.seed }),
       el('span', { class: 'secs', text: fmtSecs(c.secs) }));
@@ -412,7 +412,7 @@
           return;
         }
         list.forEach((c) => grid.append(tile(c.src,
-          '第 ' + pad2(c.no) + ' 格 · ' + (c.style || ''), () => o.onCard(c), c.prompt)));
+          '第 ' + pad2(c.idx || c.no) + ' 格 · ' + (c.style || ''), () => o.onCard(c), c.prompt)));
         return;
       }
       if (source === 'style') {
@@ -446,8 +446,8 @@
         }
         const cn = colName(colId);
         list.forEach((c) => grid.append(tile(imgOf(colId, c.no, c.rev),
-          cn + ' · 第 ' + pad2(c.no) + ' 格',
-          () => o.onCard({ cid: colId, no: c.no }), c.prompt)));
+          cn + ' · 第 ' + pad2(c.idx || c.no) + ' 格',
+          () => o.onCard({ cid: colId, no: c.no, idx: c.idx || c.no }), c.prompt)));
       }).catch((e) => toast(e.message, 'err'));
     }
 
@@ -526,6 +526,20 @@
       return { kind: 'sty', id: s.slice(0, 4) === 'sty:' ? s.slice(4) : s };
     };
     const cardByNo = (n) => (st.cards || []).find((c) => c.no === n);
+    // 别的作品集那一页的页序号（按作品从 01 数），要读一次那个集才知道；
+    // 读回来之前先用内部编号顶着，读到后 paint() 会重画。
+    function pageIdxOf(cid, no) {
+      st.pageCards = st.pageCards || {};
+      if (st.pageCards[cid]) {
+        const c = st.pageCards[cid].find((x) => x.no === no);
+        return c ? (c.idx || c.no) : no;
+      }
+      api('/api/mosspad/col/' + encodeURIComponent(cid)).then((d) => {
+        st.pageCards[cid] = d.cards || [];
+        paint();
+      }).catch(() => { st.pageCards[cid] = []; });
+      return no;
+    }
     const colName = (cid) => {
       const c = (st.cols || []).find((x) => x.id === cid);
       return c ? c.name : cid;
@@ -548,11 +562,12 @@
       if (r.kind === 'card') {
         const c = cardByNo(r.no);
         if (!c || !c.img) return null;
-        return { src: c.img, cap: '第 ' + pad2(c.no) + ' 格 · ' + (c.style || '') };
+        return { src: c.img, cap: '第 ' + pad2(c.idx || c.no) + ' 格 · ' + (c.style || '') };
       }
       if (r.kind === 'page') {
         if (!r.cid || !r.no) return null;
-        return { src: imgOf(r.cid, r.no), cap: colName(r.cid) + ' · 第 ' + pad2(r.no) + ' 格' };
+        return { src: imgOf(r.cid, r.no),
+                 cap: colName(r.cid) + ' · 第 ' + pad2(pageIdxOf(r.cid, r.no)) + ' 格' };
       }
       const s = styleById(r.id);
       if (!s) return null;
@@ -579,12 +594,12 @@
         // 本集卡片来源：已经出图、不是当前这张、也没加过的
         const cand = (st.cards || [])
           .filter((c) => c.img && c.no !== it.no && ids.indexOf('card:' + c.no) < 0)
-          .map((c) => ({ cid: st.cid, no: c.no, src: c.img, style: c.style, prompt: c.prompt }));
+          .map((c) => ({ cid: st.cid, no: c.no, idx: c.idx || c.no, src: c.img,
+                         style: c.style, prompt: c.prompt }));
         comparePicker({
           cid: st.cid,
           ownNo: it.no,
-          ownCards: cand,
-          bases: st.bases,
+          ownCards: cand,          bases: st.bases,
           baseLabel,
           onStyle: (s) => {
             const now = curCmp();
@@ -633,7 +648,7 @@
       if (!it) return;
       mainImg.src = it.src;
       mainCap.textContent = it.label || '';
-      title.textContent = it.no ? '第 ' + pad2(it.no) + ' 格' : '大图';
+      title.textContent = it.no ? '第 ' + pad2(it.idx || it.no) + ' 格' : '大图';
       dlg.classList.toggle('cmp', !!st.cmp);
       slots.hidden = !st.cmp;
       paintSlots();
