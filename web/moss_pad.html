@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MOSS 跑图台 · 作品集</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='12' fill='%237c5cff'/></svg>">
+<link rel="stylesheet" href="/moss_pad.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <h1>MOSS 跑图台</h1>
+    <a class="tab on" href="/moss_pad">作品集</a>
+    <a class="tab" href="/moss_styles">画风库</a>
+    <span class="spacer"></span>
+    <a class="link" href="/gen">跑图台</a>
+  </header>
+  <main id="main"></main>
+</div>
+<script src="/moss_pad.js"></script>
+<script>
+(function () {
+  'use strict';
+  const M = window.MossPad;
+  const main = document.getElementById('main');
+  let bases = [], cid = null, wid = null, cards = [], works = [], style = null;
+  let box = null, styleBar = null, comp = null;
+  const poll = M.poller(() => cards, refresh);
+
+  const baseLabel = (id) => {
+    const b = bases.find((x) => x.id === id);
+    return b ? b.label : id;
+  };
+
+  // ── 首页：作品集列表 ────────────────────────────────
+  async function showList() {
+    cid = null;
+    wid = null;
+    poll.stop();
+    const d = await M.api('/api/mosspad/cols');
+    const grid = M.el('div', { class: 'cols scroll' });
+    grid.append(M.el('button', { class: 'col new', type: 'button', onclick: newCol },
+      M.el('span', { class: 'plus', text: '＋' }),
+      M.el('span', { class: 'nm', text: '新建作品集' })));
+    d.cols.forEach((c) => {
+      grid.append(M.el('button', { class: 'col', type: 'button', onclick: () => open(c.id) },
+        c.cover ? M.el('img', { src: c.cover, alt: '', loading: 'lazy' })
+          : M.el('div', { class: 'ph', text: '还没有图' }),
+        M.el('span', { class: 'nm', text: c.name, title: c.name }),
+        M.el('span', { class: 'ct', text: c.count + ' 张' })));
+    });
+    main.replaceChildren(grid);
+  }
+
+  async function newCol() {
+    const now = new Date();
+    const def = '作品集_C' + now.getFullYear() + M.pad2(now.getMonth() + 1) +
+      M.pad2(now.getDate()) + '-01_';
+    const name = await M.nameDlg('新建作品集', def, '创建');
+    if (name === null) return;
+    try {
+      const d = await M.api('/api/mosspad/cols', { method: 'POST', body: { name: name } });
+      open(d.col.id);
+    } catch (e) { M.toast(e.message, 'err'); }
+  }
+
+  // ── 作品集内页：作品格子（点进去才是页）─────────────
+  async function open(id) {
+    const d = await M.api('/api/mosspad/col/' + encodeURIComponent(id));
+    cid = id;
+    wid = null;
+    works = d.works || [];
+    cards = d.cards || [];
+    poll.stop();
+    const grid = M.el('div', { class: 'cols scroll' });
+    grid.append(M.el('button', { class: 'col new', type: 'button', onclick: newWork },
+      M.el('span', { class: 'plus', text: '＋' }),
+      M.el('span', { class: 'nm', text: '新建作品' })));
+    works.forEach((w) => grid.append(workTile(w)));
+    const del = M.el('button', { class: 'btn danger ghost', type: 'button',
+      text: '删除作品集', onclick: delCol });
+    main.replaceChildren(M.el('div', { class: 'page' },
+      M.el('div', { class: 'subbar' },
+        M.el('button', { class: 'btn ghost', type: 'button', text: '← 返回', onclick: showList }),
+        M.el('h2', { text: d.name, title: d.name }),
+        M.el('span', { class: 'spacer' }), del),
+      grid));
+  }
+
+  function workTile(w) {
+    return M.el('article', { class: 'col work' },
+      M.el('button', { class: 'pick', type: 'button', title: w.name,
+        onclick: () => openWork(w.id) },
+      w.cover ? M.el('img', { src: w.cover, alt: '', loading: 'lazy' })
+        : M.el('div', { class: 'ph', text: '还没图' }),
+      M.el('span', { class: 'nm', text: w.name, title: w.name }),
+      M.el('span', { class: 'ct', text: w.pages + ' 页 · ' + w.imgs + ' 张图' })),
+      M.el('footer', null,
+        M.el('button', { class: 'btn', type: 'button', text: '扩展',
+          title: '复制这一档的提示词，建一个同页数、没有图的新作品', onclick: () => cloneWork(w) }),
+        M.el('button', { class: 'btn', type: 'button', text: '改名',
+          onclick: () => renameWork(w) }),
+        M.el('button', { class: 'btn danger ghost', type: 'button', text: '删除',
+          onclick: () => delWork(w) })));
+  }
+
+  async function newWork() {
+    const def = '作品_' + M.pad2(works.length + 1);
+    const name = await M.nameDlg('新建作品', def, '创建');
+    if (name === null) return;
+    try {
+      const d = await M.api('/api/mosspad/col/' + encodeURIComponent(cid) + '/works',
+        { method: 'POST', body: { name: name } });
+      openWork(d.work.id);
+    } catch (e) { M.toast(e.message, 'err'); }
+  }
+
+  async function cloneWork(w) {
+    const name = await M.nameDlg('扩展成一个新作品', w.name + '_副本', '创建');
+    if (name === null) return;
+    try {
+      const d = await M.api('/api/mosspad/col/' + encodeURIComponent(cid) +
+        '/work/' + w.id + '/clone', { method: 'POST', body: { name: name } });
+      M.toast('已扩展出 ' + d.work.pages + ' 页，进去换画风一页页跑');
+      openWork(d.work.id);
+    } catch (e) { M.toast(e.message, 'err'); }
+  }
+
+  async function renameWork(w) {
+    const name = await M.nameDlg('改个名字', w.name, '保存');
+    if (name === null) return;
+    try {
+      await M.api('/api/mosspad/col/' + encodeURIComponent(cid) + '/work/' + w.id,
+        { method: 'PATCH', body: { name: name } });
+      open(cid);
+    } catch (e) { M.toast(e.message, 'err'); }
+  }
+
+  async function delWork(w) {
+    const ok = await M.confirmDlg('删除「' + w.name + '」？',
+      '这一档的 ' + w.pages + ' 页连图带提示词一起删，删了找不回来。', '删除');
+    if (!ok) return;
+    try {
+      await M.api('/api/mosspad/col/' + encodeURIComponent(cid) + '/work/' + w.id,
+        { method: 'DELETE' });
+      M.toast('已删除「' + w.name + '」');
+      open(cid);
+    } catch (e) { M.toast(e.message, 'err'); }
+  }
+
+  // ── 作品内页：一格一格跑 ─────────────────────────────
+  async function openWork(id) {
+    const d = await M.api('/api/mosspad/col/' + encodeURIComponent(cid));
+    const w = (d.works || []).find((x) => x.id === id);
+    if (!w) { open(cid); return; }
+    wid = id;
+    works = d.works || [];
+    cards = (d.cards || []).filter((c) => c.work === id);
+    box = M.el('div', { class: 'cards scroll' });
+    styleBar = M.el('button', { class: 'stylebar', type: 'button', onclick: pickStyle },
+      M.el('span', { class: 'tag', text: '画风' }),
+      M.el('span', { class: 'sum' }),
+      M.el('span', { class: 'more', text: '换画风' }));
+    comp = M.composer(styleBar, gen);
+    main.replaceChildren(M.el('div', { class: 'page' },
+      M.el('div', { class: 'subbar' },
+        M.el('button', { class: 'btn ghost', type: 'button', text: '← 作品集',
+          onclick: () => open(cid) }),
+        M.el('h2', { text: w.name, title: w.name }),
+        M.el('span', { class: 'spacer' }),
+        M.el('span', { class: 'ct', text: w.pages + ' 页 · ' + w.imgs + ' 张图' })),
+      box, comp.root));
+    paintStyle();
+    render();
+    poll.kick();
+  }
+
+  function paintStyle() {
+    const sum = styleBar.querySelector('.sum');
+    if (!style) { sum.textContent = '点这里选一个画风'; return; }
+    sum.textContent = baseLabel(style.base) + ' · ' + style.name;
+    const b = bases.find((x) => x.id === style.base);
+    if (b) comp.params.set(b);
+    try { localStorage.setItem('mosspad.style', style.id); } catch (e) { /* 隐私模式 */ }
+  }
+
+  function pickStyle() {
+    M.stylePicker(style, (s) => { style = s; paintStyle(); }, baseLabel);
+  }
+
+  async function gen(body) {
+    if (!style) { pickStyle(); throw new Error('先选一个画风'); }
+    const d = await M.api('/api/mosspad/gen', { method: 'POST',
+      body: Object.assign({ col: cid, work: wid, base: style.base, loras: style.loras },
+        body) });
+    upsert(d.card);
+  }
+
+  function upsert(c) {
+    const i = cards.findIndex((x) => x.no === c.no);
+    if (i >= 0) cards[i] = c; else cards.push(c);
+    render();
+    poll.kick();
+  }
+
+  function render() {
+    M.renderCards(box, cid, cards, {
+      onCard: upsert,
+      // 扩展出来的空页没有画风组合，跑的时候用输入栏当前这套（画风 + 参数）
+      styleOf: () => (style ? Object.assign(
+        { base: style.base, loras: style.loras }, comp.params.get()) : null),
+      onZoom: (no) => {
+        const list = cards.filter((c) => c.img);
+        M.lightbox().open(
+          list.map((c) => ({ src: c.img, label: M.pad2(c.no) + ' · ' + c.style })),
+          list.findIndex((c) => c.no === no));
+      },
+      emptyText: '还没有页 · 在下面写提示词，点「生图」',
+    });
+    const ct = main.querySelector('.subbar .ct');
+    if (ct) {
+      ct.textContent = cards.length + ' 页 · ' +
+        cards.filter((c) => c.img).length + ' 张图';
+    }
+  }
+
+  async function refresh() {
+    if (!cid || !wid) return;
+    const d = await M.api('/api/mosspad/col/' + encodeURIComponent(cid));
+    cards = (d.cards || []).filter((c) => c.work === wid);
+    render();
+  }
+
+  async function delCol() {
+    const ok = await M.confirmDlg('删除整个作品集？',
+      '里面的图和提示词会一起删掉，删了找不回来。', '删除');
+    if (!ok) return;
+    try {
+      await M.api('/api/mosspad/col/' + encodeURIComponent(cid), { method: 'DELETE' });
+      showList();
+    } catch (e) { M.toast(e.message, 'err'); }
+  }
+
+  (async function init() {
+    try {
+      bases = (await M.api('/api/mosspad/bases')).bases || [];
+      let saved = null;
+      try { saved = localStorage.getItem('mosspad.style'); } catch (e) { /* 隐私模式 */ }
+      if (saved) {
+        const d = await M.api('/api/mosspad/styles');
+        style = (d.styles || []).find((s) => s.id === saved) || null;
+      }
+    } catch (e) { M.toast(e.message, 'err'); }
+    showList().catch((e) => M.toast(e.message, 'err'));
+  })();
+})();
+</script>
+</body>
+</html>

@@ -1985,8 +1985,11 @@ def _enqueue_job(spec, owner, user_text="", lowres_on=False, src="workspace"):
                # 之后才建的），所以写档时还会退回按任务号认，见 chat.routes.write_back。
                "rec": str(spec.get("rec") or ""),
                "skill": skill, "prompt": spec["prompt"],
+               # 固定种子（2026-12-18，MOSS 跑图台）：`spec["seed"]` 给了就照它跑，
+               # 不给照旧随机。跑图台 / 工作台都不传这个键，行为一个字节不变。
                "seed": (None if skill in image_jobs.NAI_SKILLS
-                        else random.randint(0, 2 ** 31 - 1)),
+                        else (int(spec["seed"]) if spec.get("seed") is not None
+                              else random.randint(0, 2 ** 31 - 1))),
                "loras": spec.get("loras") or [],
                "steps": spec.get("steps"), "steps_label": "",
                "cfg": spec.get("cfg"), "negative": spec.get("negative"),

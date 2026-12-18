@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MOSS 跑图台 · 画风库</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='12' fill='%237c5cff'/></svg>">
+<link rel="stylesheet" href="/moss_pad.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <h1>MOSS 跑图台</h1>
+    <a class="tab" href="/moss_pad">作品集</a>
+    <a class="tab on" href="/moss_styles">画风库</a>
+    <span class="spacer"></span>
+    <a class="link" href="/gen">跑图台</a>
+  </header>
+  <div class="lib">
+    <aside class="side left" id="left">
+      <div class="head">
+        <span class="ttl">底模</span>
+        <button class="toggle" type="button" aria-label="收起或展开底模栏"></button>
+      </div>
+      <div class="body scroll" id="bases"></div>
+    </aside>
+    <section class="mid" id="mid">
+      <div class="cards scroll" id="cards"></div>
+    </section>
+    <aside class="side right" id="right">
+      <div class="head">
+        <span class="ttl">现有画风</span>
+        <button class="toggle" type="button" aria-label="收起或展开画风栏"></button>
+      </div>
+      <div class="body scroll" id="styles"></div>
+    </aside>
+  </div>
+</div>
+<script src="/moss_pad.js"></script>
+<script>
+(function () {
+  'use strict';
+  const M = window.MossPad;
+  const basesBox = document.getElementById('bases');
+  const stylesBox = document.getElementById('styles');
+  const cardsBox = document.getElementById('cards');
+  let bases = [], styles = [], base = null, cards = [], cur = null;
+
+  const lora = M.loraPanel();
+  const comp = M.composer(lora.root, gen);
+  document.getElementById('mid').append(comp.root);
+  const poll = M.poller(() => cards, refresh);
+
+  // ── 左：底模 ────────────────────────────────────────
+  function setBase(id, enabled) {
+    base = bases.find((b) => b.id === id) || bases[0];
+    if (!base) return;
+    lora.setSlots(base.slots);
+    if (enabled) lora.setEnabled(enabled);
+    comp.params.set(base);
+    try { localStorage.setItem('mosspad.base', base.id); } catch (e) { /* 隐私模式 */ }
+    paintBases();
+  }
+
+  function paintBases() {
+    basesBox.replaceChildren(...bases.map((b) => M.el('button', {
+      class: 'base' + (base && base.id === b.id ? ' on' : ''), type: 'button',
+      onclick: () => { cur = null; setBase(b.id); paintStyles(); } },
+    M.el('span', { text: b.label }),
+    M.el('small', { text: b.width + '×' + b.height + ' · ' + b.steps + ' 步 · CFG ' + b.cfg }))));
+  }
+
+  // ── 右：现有画风 ────────────────────────────────────
+  function paintStyles() {
+    if (!styles.length) {
+      stylesBox.replaceChildren(M.el('p', { class: 'hint', text: '还没有画风 · 生图页跑一张，点卡片上的「存为画风」' }));
+      return;
+    }
+    stylesBox.replaceChildren(...styles.map((s) => {
+      const pick = M.el('button', { class: 'pick', type: 'button', title: M.loraTitle(s.loras),
+        onclick: () => loadStyle(s) },
+      M.el('img', { src: s.cover + '?w=240', alt: '', loading: 'lazy' }),
+      M.el('span', { class: 'nm', text: s.name }));
+      const del = M.el('button', { class: 'del', type: 'button', title: '删除这个画风', text: '✕',
+        onclick: () => delStyle(s) });
+      return M.el('div', { class: 'sty' + (cur && cur.id === s.id ? ' on' : '') }, pick, del);
+    }));
+  }
+
+  function loadStyle(s) {
+    cur = s;
+    setBase(s.base, s.loras);
+    lora.open();                      // 点了画风就把那一排 LoRA 亮出来
+    paintStyles();
+  }
+
+  async function loadStyles() {
+    styles = ((await M.api('/api/mosspad/styles')).styles || []).slice().reverse();   // 新的在上
+  }
+
+  async function delStyle(s) {
+    const ok = await M.confirmDlg('删除这个画风？',
+      '只删画风库里的登记和封面，已经存下来的图不受影响。', '删除');
+    if (!ok) return;
+    try {
+      await M.api('/api/mosspad/styles/' + s.id, { method: 'DELETE' });
+      if (cur && cur.id === s.id) cur = null;
+      await loadStyles();
+      paintStyles();
+    } catch (e) { M.toast(e.message, 'err'); }
+  }
+
+  // ── 中：生图页 ──────────────────────────────────────
+  async function gen(body) {
+    const d = await M.api('/api/mosspad/gen', { method: 'POST',
+      body: Object.assign({ col: 'pad', base: base.id, loras: lora.get() }, body) });
+    upsert(d.card);
+  }
+
+  async function saveStyle(c) {
+    try {
+      await M.api('/api/mosspad/styles', { method: 'POST',
+        body: { base: c.base, loras: c.loras, col: 'pad', no: c.no } });
+      M.toast('已存为新画风');
+      await loadStyles();
+      paintStyles();
+    } catch (e) { M.toast(e.message, 'err'); }
+  }
+
+  function upsert(c) {
+    const i = cards.findIndex((x) => x.no === c.no);
+    if (i >= 0) cards[i] = c; else cards.push(c);
+    render();
+    poll.kick();
+  }
+
+  function render() {
+    M.renderCards(cardsBox, 'pad', cards, {
+      onCard: upsert,
+      onZoom: (no) => {
+        const list = cards.filter((c) => c.img);
+        M.lightbox().open(
+          list.map((c) => ({ src: c.img, label: M.pad2(c.no) + ' · ' + c.style })),
+          list.findIndex((c) => c.no === no));
+      },
+      extra: (c) => [M.el('button', { class: 'btn primary', type: 'button',
+        text: '存为画风', onclick: () => saveStyle(c) })],
+      emptyText: '生图页还是空的 · 在下面写提示词，点「生图」',
+    });
+  }
+
+  async function refresh() {
+    const d = await M.api('/api/mosspad/col/pad');
+    cards = d.cards;
+    render();
+  }
+
+  // ── 两栏可收起 ──────────────────────────────────────
+  function bindToggle(id, key, openArrow, closedArrow) {
+    const side = document.getElementById(id);
+    const btn = side.querySelector('.toggle');
+    let closed = false;
+    try { closed = localStorage.getItem(key) === '1'; } catch (e) { /* 隐私模式 */ }
+    const apply = () => {
+      side.classList.toggle('closed', closed);
+      btn.textContent = closed ? closedArrow : openArrow;
+    };
+    apply();
+    btn.onclick = () => {
+      closed = !closed;
+      apply();
+      try { localStorage.setItem(key, closed ? '1' : '0'); } catch (e) { /* 隐私模式 */ }
+    };
+  }
+  bindToggle('left', 'mosspad.left', '‹', '›');
+  bindToggle('right', 'mosspad.right', '›', '‹');
+
+  (async function init() {
+    try {
+      bases = (await M.api('/api/mosspad/bases')).bases || [];
+      await loadStyles();
+      cards = (await M.api('/api/mosspad/col/pad')).cards;
+      let saved = null;
+      try { saved = localStorage.getItem('mosspad.base'); } catch (e) { /* 隐私模式 */ }
+      setBase(saved || 'moss-rs');      // 默认 RS-MOSS，初始那 30 个画风都是它
+      paintStyles();
+      render();
+      poll.kick();
+    } catch (e) { M.toast(e.message, 'err'); }
+  })();
+})();
+</script>
+</body>
+</html>

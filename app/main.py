@@ -167,6 +167,11 @@ app.register_blueprint(persona_admin_api.bp)
 # 手动跑图台 API（独立 Blueprint，见 app/gen_api.py）：无 AI 的文生图页面
 app.register_blueprint(gen_api.bp)
 
+# MOSS 跑图台（2026-12-18，站主自用）：作品集 + 画风库。
+# 只挂 5174；5175 群友网关没有登记 `/api/mosspad/*` 的反代，公网拿不到。
+from app.features.mosspad import routes as mosspad_api                    # noqa: E402
+app.register_blueprint(mosspad_api.bp)
+
 # 群友生图页的内核（独立 Blueprint，见 app/friend_api.py）。**不对公网**：
 # 只有 5175（friend_app.py）带 X-Friend-Token 转发进来时才认。
 app.register_blueprint(friend_api.bp)

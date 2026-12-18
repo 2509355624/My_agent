@@ -93,6 +93,18 @@ def comic_works_page():
 def moss_comic_page():
     """moss 漫画台（原始页，2026-11-23 改回）。"""
     return send_from_directory(WEB_DIR, "moss_studio.html")
+
+
+@bp.route("/moss_pad")
+def moss_pad_page():
+    """MOSS 跑图台 · 作品集（2026-12-18，站主自用，只在 5174）。"""
+    return send_from_directory(WEB_DIR, "moss_pad.html")
+
+
+@bp.route("/moss_styles")
+def moss_styles_page():
+    """MOSS 跑图台 · 画风库（同上）。"""
+    return send_from_directory(WEB_DIR, "moss_styles.html")
 @bp.route("/persona")
 def persona_page():
     """网页端角色扮演（2026-11-03）。
