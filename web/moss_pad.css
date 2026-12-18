@@ -149,6 +149,12 @@ input:focus-visible, textarea:focus-visible, summary:focus-visible {
 .side { width: 210px; background: var(--elev); display: flex; flex-direction: column;
   min-height: 0; }
 .side.left { border-right: 1px solid var(--line-soft); }
+.stybig { display: grid; gap: 2px; width: 100%; text-align: left; background: var(--input);
+  border: 1px dashed var(--line); border-radius: var(--rs); padding: 10px 12px; color: var(--text); }
+.stybig:hover { border-color: var(--accent); }
+.stybig .plus { font-size: 20px; color: var(--accent); line-height: 1; }
+.stybig .ttl2 { font-size: 13px; }
+.stybig small { color: var(--mute); font-size: 11px; }
 .side.right { width: 236px; border-left: 1px solid var(--line-soft); }
 .side.left.closed, .side.right.closed { width: 44px; }
 .side.closed .body, .side.closed .ttl { display: none; }
@@ -202,15 +208,22 @@ dialog.picker .chips { display: flex; gap: 8px; flex-wrap: wrap; padding: 12px 1
 .chip.on { border-color: var(--accent); color: var(--text); }
 dialog.picker .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
   gap: 16px; padding: 14px 18px 18px; overflow: auto; align-content: start; }
-dialog.picker .item { background: var(--input); border: 1px solid var(--line-soft);
-  border-radius: var(--rs); padding: 8px; display: grid; gap: 6px; text-align: left; }
+dialog.picker .item { position: relative; background: var(--input); border: 1px solid var(--line-soft);
+  border-radius: var(--rs); padding: 8px; }
 dialog.picker .item:hover { border-color: var(--accent); }
 dialog.picker .item.on { border-color: var(--accent); }
-dialog.picker .item img { width: 100%; aspect-ratio: 2 / 3; object-fit: cover;
+dialog.picker .pick { display: grid; gap: 6px; width: 100%; text-align: left; background: none;
+  border: 0; padding: 0; color: inherit; }
+dialog.picker .pick img { width: 100%; aspect-ratio: 2 / 3; object-fit: cover;
   border-radius: 6px; background: #000; }
-dialog.picker .nm { font-size: 13px; color: var(--dim); overflow: hidden;
+dialog.picker .pick .nm { font-size: 13px; color: var(--dim); overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; }
-dialog.picker .pick { font-size: 13px; color: var(--accent); }
+dialog.picker .pick .cta { font-size: 13px; color: var(--accent); }
+dialog.picker .item .del { position: absolute; top: 12px; right: 12px; width: 26px; height: 26px;
+  border-radius: 50%; border: 1px solid var(--line); background: rgba(10, 10, 15, .82);
+  color: var(--dim); font-size: 12px; line-height: 1; opacity: 0; }
+dialog.picker .item:hover .del, dialog.picker .item .del:focus-visible { opacity: 1; }
+dialog.picker .item .del:hover { color: var(--err); border-color: var(--err); }
 .clip { position: fixed; left: -9999px; top: 0; opacity: 0; }
 
 /* 大图：默认单张居中；打开「对比」后左原图 + 右最多 3 张画风封面 */

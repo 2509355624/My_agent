@@ -271,7 +271,9 @@
 
   /** 画风选择弹窗：点「选择该画风」选中并自动退出。 */
   // 选画风：铺满整页的画布，图够大才看得清线条和上色；顶部可按底模筛。
-  function stylePicker(current, onPick, baseLabel, bases) {
+  // opts.onDel：给了才在每张图上带一个删除按钮（画风库页面用）。
+  function stylePicker(current, onPick, baseLabel, bases, opts) {
+    opts = opts || {};
     const grid = el('div', { class: 'grid' });
     const chips = el('div', { class: 'chips' });
     const count = el('span', { class: 'ct' });
@@ -295,13 +297,27 @@
         return;
       }
       list.forEach((s) => {
-        grid.append(el('button', {
-          class: 'item' + (current && current.id === s.id ? ' on' : ''), type: 'button',
-          title: loraTitle(s.loras),
+        const item = el('div', { class: 'item' + (current && current.id === s.id ? ' on' : '') });
+        item.append(el('button', {
+          class: 'pick', type: 'button', title: loraTitle(s.loras),
           onclick: () => { onPick(s); dlg.close(); } },
         el('img', { src: s.cover + '?w=480', alt: '', loading: 'lazy' }),
         el('span', { class: 'nm', text: (baseLabel ? baseLabel(s.base) + ' · ' : '') + s.name }),
-        el('span', { class: 'pick', text: '选择该画风' })));
+        el('span', { class: 'cta', text: '点这张选它' })));
+        if (opts.onDel) {
+          item.append(el('button', { class: 'del', type: 'button', title: '删除这个画风', text: '✕',
+            onclick: async () => {
+              const ok = await confirmDlg('删除这个画风？',
+                '只删画风库里的登记和封面，已经存下来的图不受影响。', '删除');
+              if (!ok) return;
+              try {
+                await opts.onDel(s);
+                all = all.filter((x) => x.id !== s.id);
+                paint();
+              } catch (e) { toast(e.message, 'err'); }
+            } }));
+        }
+        grid.append(item);
       });
     }
 

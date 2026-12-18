@@ -71,20 +71,41 @@
   }
 
   // ── 右：现有画风 ────────────────────────────────────
+  // 右栏太窄看不清图，所以右栏只放在「入口 + 当前画风」，选画风点开整页画布。
+  function baseLabel(id) {
+    const b = bases.find((x) => x.id === id);
+    return b ? b.label : id;
+  }
+
+  function openPicker() {
+    M.stylePicker(cur, (s) => loadStyle(s), baseLabel, bases, {
+      onDel: async (s) => {
+        await M.api('/api/mosspad/styles/' + s.id, { method: 'DELETE' });
+        if (cur && cur.id === s.id) cur = null;
+        await loadStyles();
+        paintStyles();
+      },
+    });
+  }
+
   function paintStyles() {
-    if (!styles.length) {
-      stylesBox.replaceChildren(M.el('p', { class: 'hint', text: '还没有画风 · 生图页跑一张，点卡片上的「存为画风」' }));
+    const open = M.el('button', { class: 'stybig', type: 'button', onclick: openPicker },
+      M.el('span', { class: 'plus', text: '＋' }),
+      M.el('span', { class: 'ttl2', text: '整页选画风' }),
+      M.el('small', { text: styles.length ? styles.length + ' 个 · 点开看大图挑' : '画风库还是空的' }));
+    if (!cur) {
+      stylesBox.replaceChildren(open,
+        M.el('p', { class: 'hint', text: '还没选画风 · 点上面进画布挑一个' }));
       return;
     }
-    stylesBox.replaceChildren(...styles.map((s) => {
-      const pick = M.el('button', { class: 'pick', type: 'button', title: M.loraTitle(s.loras),
-        onclick: () => loadStyle(s) },
-      M.el('img', { src: s.cover + '?w=240', alt: '', loading: 'lazy' }),
-      M.el('span', { class: 'nm', text: s.name }));
-      const del = M.el('button', { class: 'del', type: 'button', title: '删除这个画风', text: '✕',
-        onclick: () => delStyle(s) });
-      return M.el('div', { class: 'sty' + (cur && cur.id === s.id ? ' on' : '') }, pick, del);
-    }));
+    stylesBox.replaceChildren(open,
+      M.el('div', { class: 'sty on' },
+        M.el('button', { class: 'pick', type: 'button', title: M.loraTitle(cur.loras),
+          onclick: openPicker },
+        M.el('img', { src: cur.cover + '?w=480', alt: '' }),
+        M.el('span', { class: 'nm', text: cur.name })),
+        M.el('button', { class: 'del', type: 'button', title: '删除这个画风', text: '✕',
+          onclick: () => delStyle(cur) })));
   }
 
   function loadStyle(s) {
