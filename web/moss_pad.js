@@ -323,7 +323,6 @@
 
     function paintChips() {
       const arr = [];
-      if (pickCards) arr.push({ id: 'cards', label: '本集卡片 · ' + opts.cards.length });
       arr.push({ id: 'all', label: '画风库全部' });
       (bases || []).forEach((b) => arr.push({ id: b.id, label: baseLabel ? baseLabel(b.id) : b.id }));
       chips.replaceChildren();
