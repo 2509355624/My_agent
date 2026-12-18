@@ -134,14 +134,24 @@
     poll.kick();
   }
 
+  // 对比图只记画风 id（生图页也能存）
+  async function saveCmp(no, ids) {
+    const d = await M.api('/api/mosspad/col/pad/card/' + no + '/cmp',
+      { method: 'PATCH', body: { styles: ids } });
+    const card = cards.find((c) => c.no === no);
+    if (card) card.cmp = d.card.cmp;
+  }
+
   function render() {
     M.renderCards(cardsBox, 'pad', cards, {
       onCard: upsert,
       onZoom: (no) => {
         const list = cards.filter((c) => c.img);
         M.lightbox().open(
-          list.map((c) => ({ src: c.img, label: M.pad2(c.no) + ' · ' + c.style })),
-          list.findIndex((c) => c.no === no));
+          list.map((c) => ({ src: c.img, no: c.no, cmp: c.cmp || [],
+            label: M.pad2(c.no) + ' · ' + c.style })),
+          Math.max(0, list.findIndex((c) => c.no === no)),
+          { onCmp: saveCmp, bases: bases });
       },
       extra: (c) => [M.el('button', { class: 'btn primary', type: 'button',
         text: '存为画风', onclick: () => saveStyle(c) })],

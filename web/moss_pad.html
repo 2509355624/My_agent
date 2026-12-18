@@ -186,7 +186,7 @@
   }
 
   function pickStyle() {
-    M.stylePicker(style, (s) => { style = s; paintStyle(); }, baseLabel);
+    M.stylePicker(style, (s) => { style = s; paintStyle(); }, baseLabel, bases);
   }
 
   async function gen(body) {
@@ -204,6 +204,14 @@
     poll.kick();
   }
 
+  // 对比图：只存画风 id，图用画风库那张已有封面，不重跑
+  async function saveCmp(no, ids) {
+    const d = await M.api('/api/mosspad/col/' + encodeURIComponent(cid) +
+      '/card/' + no + '/cmp', { method: 'PATCH', body: { styles: ids } });
+    const card = cards.find((c) => c.no === no);
+    if (card) card.cmp = d.card.cmp;
+  }
+
   function render() {
     M.renderCards(box, cid, cards, {
       onCard: upsert,
@@ -213,8 +221,10 @@
       onZoom: (no) => {
         const list = cards.filter((c) => c.img);
         M.lightbox().open(
-          list.map((c) => ({ src: c.img, label: M.pad2(c.no) + ' · ' + c.style })),
-          list.findIndex((c) => c.no === no));
+          list.map((c) => ({ src: c.img, no: c.no, cmp: c.cmp || [],
+            label: M.pad2(c.no) + ' · ' + c.style })),
+          Math.max(0, list.findIndex((c) => c.no === no)),
+          { onCmp: saveCmp, bases: bases });
       },
       emptyText: '还没有页 · 在下面写提示词，点「生图」',
     });

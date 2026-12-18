@@ -339,6 +339,8 @@ def _pub_card(cid, c):
             "state": c.get("state") or ("done" if has else "empty"),
             "error": c.get("error") or "", "secs": c.get("secs"),
             "rev": c.get("rev") or 0,
+            # 对比图只是「画风库里那张已有封面」的 id，不重跑、不占图位（最多 3 个）
+            "cmp": c.get("cmp") or [],
             "img": ("/api/mosspad/img/%s/%d?v=%s"
                     % (cid, no, c.get("rev") or 0)) if has else ""}
 
@@ -656,6 +658,35 @@ def api_card_del(cid, no):
             os.remove(path)
         card.update(file="", state="empty", error="", job="", secs=None,
                     rev=(card.get("rev") or 0) + 1)
+        _save_col(cid, col)
+        pub = _pub_card(cid, card)
+    return jsonify({"ok": True, "card": pub})
+
+
+@bp.route("/api/mosspad/col/<cid>/card/<int:no>/cmp", methods=["PATCH"])
+def api_card_cmp(cid, no):
+    """这一格的对比图：只记画风 id（最多 3 个）。
+
+    对比图就是画风库里那张已有的封面，纯展示、不重跑；存进 collection.json 是为了
+    下次打开大图还在。
+    """
+    ids = (request.get_json(silent=True) or {}).get("styles")
+    if not isinstance(ids, list):
+        return jsonify({"ok": False, "error": "styles 要是数组"}), 400
+    with _LOCK:
+        col = _load_col(cid)
+        card = _find_card(col, no) if col else None
+        if not card:
+            return jsonify({"ok": False, "error": "没有这一格"}), 404
+        known = {s.get("id") for s in _load_styles()}
+        keep = []
+        for sid in ids:
+            sid = str(sid or "")
+            if sid in known and sid not in keep:
+                keep.append(sid)
+        if len(keep) > 3:
+            return jsonify({"ok": False, "error": "最多 3 个对比图"}), 400
+        card["cmp"] = keep
         _save_col(cid, col)
         pub = _pub_card(cid, card)
     return jsonify({"ok": True, "card": pub})

@@ -92,8 +92,10 @@
     const btnRerun = el('button', { class: 'btn', type: 'button',
       text: c.base ? '换种子重跑' : '跑这张' });
     const btnEdit = el('button', { class: 'btn', type: 'button', text: '改画面词' });
+    const btnCopy = el('button', { class: 'btn', type: 'button', text: '复制词',
+      title: '复制这一格的提示词' });
     const btnDel = el('button', { class: 'btn danger', type: 'button', text: '删除' });
-    const foot = el('footer', null, btnRerun, btnEdit,
+    const foot = el('footer', null, btnRerun, btnEdit, btnCopy,
       hooks.extra ? hooks.extra(c) : null, btnDel);
 
     const ta = el('textarea', { rows: 4, placeholder: '这一格的画面提示词', spellcheck: false });
@@ -129,6 +131,23 @@
     }
 
     btnRerun.onclick = () => run(c.prompt || '', null);
+    btnCopy.onclick = async () => {
+      const txt = c.prompt || '';
+      if (!txt) { toast('这一格还没有提示词', 'err'); return; }
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(txt);
+        } else {                                     // 老内核（QQ 内置浏览器）没有剪贴板 API
+          const tmp = el('textarea', { class: 'clip' });
+          tmp.value = txt;
+          document.body.append(tmp);
+          tmp.select();
+          document.execCommand('copy');
+          tmp.remove();
+        }
+        toast('提示词已复制');
+      } catch (e) { toast('复制失败，手动选中吧', 'err'); }
+    };
     btnSave.onclick = () => {
       const p = ta.value.trim();
       if (!p) { toast('提示词是空的', 'err'); ta.focus(); return; }
@@ -251,21 +270,31 @@
   }
 
   /** 画风选择弹窗：点「选择该画风」选中并自动退出。 */
-  function stylePicker(current, onPick, baseLabel) {
+  // 选画风：铺满整页的画布，图够大才看得清线条和上色；顶部可按底模筛。
+  function stylePicker(current, onPick, baseLabel, bases) {
     const grid = el('div', { class: 'grid' });
+    const chips = el('div', { class: 'chips' });
+    const count = el('span', { class: 'ct' });
     const dlg = el('dialog', { class: 'picker', 'aria-label': '选画风' },
-      el('header', null, el('h3', { text: '选一个画风' }), el('span', { class: 'spacer' }),
+      el('header', null, el('h3', { text: '选一个画风' }), count,
+        el('span', { class: 'spacer' }),
         el('button', { class: 'btn ghost', type: 'button', text: '关闭', onclick: () => dlg.close() })),
-      grid);
+      chips, grid);
     dlg.addEventListener('close', () => dlg.remove());
     openDlg(dlg);
-    api('/api/mosspad/styles').then((d) => {
-      const styles = (d.styles || []).slice().reverse();      // 新的在上
-      if (!styles.length) {
+
+    let all = [];
+    let only = 'all';
+
+    function paint() {
+      const list = all.filter((s) => only === 'all' || s.base === only);
+      count.textContent = list.length + ' 个';
+      grid.replaceChildren();
+      if (!list.length) {
         grid.append(el('p', { class: 'hint', text: '画风库还是空的，先去画风库存一个' }));
         return;
       }
-      styles.forEach((s) => {
+      list.forEach((s) => {
         grid.append(el('button', {
           class: 'item' + (current && current.id === s.id ? ' on' : ''), type: 'button',
           title: loraTitle(s.loras),
@@ -274,27 +303,129 @@
         el('span', { class: 'nm', text: (baseLabel ? baseLabel(s.base) + ' · ' : '') + s.name }),
         el('span', { class: 'pick', text: '选择该画风' })));
       });
+    }
+
+    function paintChips() {
+      const opts = [{ id: 'all', label: '全部' }].concat(
+        (bases || []).map((b) => ({ id: b.id, label: baseLabel ? baseLabel(b.id) : b.id })));
+      chips.replaceChildren();
+      opts.forEach((o) => chips.append(el('button', {
+        class: 'chip' + (only === o.id ? ' on' : ''), type: 'button', text: o.label,
+        onclick: () => { only = o.id; paintChips(); paint(); } })));
+    }
+
+    api('/api/mosspad/styles').then((d) => {
+      all = (d.styles || []).slice().reverse();      // 新的在上
+      paintChips();
+      paint();
     }).catch((e) => grid.append(el('p', { class: 'hint', text: e.message })));
   }
 
-  // ─── 大图：左右切换，Esc / 点空白关闭（原生 dialog）──
+  // ─── 大图：可开「对比」，左边原图 + 右边最多 3 张已有画风封面（纯展示）──
   let lb = null;
   function lightbox() {
     if (lb) return lb;
-    const img = el('img', { alt: '' });
-    const cap = el('p', { class: 'cap' });
+    const st = { items: [], i: 0, cmp: false, styles: null, onCmp: null, bases: null };
+
+    const mainImg = el('img', { alt: '' });
+    const mainCap = el('span', { class: 'cap' });
+    const mainFig = el('figure', { class: 'main' }, mainImg, mainCap);
+    const slots = el('div', { class: 'slots' });
+    const body = el('div', { class: 'lbbody' }, mainFig, slots);
+    const title = el('h3');
+    const toggle = el('input', { type: 'checkbox' });
+    const toggleWrap = el('label', { class: 'lbtoggle' }, toggle,
+      el('span', { text: '对比' }));
     const prev = el('button', { class: 'nav prev', type: 'button', 'aria-label': '上一张', text: '‹' });
     const next = el('button', { class: 'nav next', type: 'button', 'aria-label': '下一张', text: '›' });
-    const dlg = el('dialog', { class: 'lightbox', 'aria-label': '大图' }, prev, img, next, cap);
-    const st = { items: [], i: 0 };
+    const dlg = el('dialog', { class: 'lightbox', 'aria-label': '大图' },
+      el('header', { class: 'lbhead' }, title, el('span', { class: 'spacer' }), toggleWrap,
+        el('button', { class: 'btn ghost', type: 'button', text: '关闭', onclick: () => dlg.close() })),
+      body, prev, next);
+
+    const baseLabel = (id) => {
+      const b = (st.bases || []).find((x) => x.id === id);
+      return b ? b.label : id;
+    };
+    const styleById = (sid) => (st.styles || []).find((s) => s.id === sid);
+
+    function loadStyles() {
+      if (st.styles) return Promise.resolve(st.styles);
+      return api('/api/mosspad/styles').then((d) => {
+        st.styles = d.styles || [];
+        return st.styles;
+      });
+    }
+
+    const curCmp = () => (st.items[st.i] && st.items[st.i].cmp) || [];
+
+    async function saveCmp(ids) {
+      const it = st.items[st.i];
+      if (!it || !it.no || !st.onCmp) return;
+      const next = ids.slice(0, 3);
+      try {
+        await st.onCmp(it.no, next);
+        it.cmp = next;
+        paint();
+      } catch (e) { toast(e.message, 'err'); }
+    }
+
+    function addSlot() {
+      loadStyles().then(() => {
+        stylePicker(null, (s) => {
+          const ids = curCmp();
+          if (ids.indexOf(s.id) >= 0) { toast('这张已经在对比里了'); return; }
+          saveCmp(ids.concat(s.id));
+        }, baseLabel, st.bases);
+      }).catch((e) => toast(e.message, 'err'));
+    }
+
+    function paintSlots() {
+      slots.replaceChildren();
+      if (!st.cmp) return;
+      const ids = curCmp();
+      ids.forEach((sid) => {
+        const s = styleById(sid);
+        if (!s) return;                                  // 画风被删了就跳过
+        slots.append(el('figure', { class: 'slot' },
+          el('img', { src: s.cover + '?w=480', alt: '' }),
+          el('span', { class: 'cap', text: baseLabel(s.base) + ' · ' + s.name }),
+          el('button', { class: 'drop', type: 'button', 'aria-label': '去掉这张对比图', text: '✕',
+            title: '去掉这张对比图',
+            onclick: () => saveCmp(curCmp().filter((x) => x !== sid)) })));
+      });
+      if (ids.filter((sid) => styleById(sid)).length < 3) {
+        slots.append(el('button', { class: 'slot add', type: 'button', onclick: addSlot },
+          el('span', { class: 'plus', text: '＋' }),
+          el('span', { text: '添加画风对比图' })));
+      }
+    }
+
+    function paint() {
+      const it = st.items[st.i];
+      if (!it) return;
+      mainImg.src = it.src;
+      mainCap.textContent = it.label || '';
+      title.textContent = it.no ? '第 ' + pad2(it.no) + ' 格' : '大图';
+      dlg.classList.toggle('cmp', !!st.cmp);
+      slots.hidden = !st.cmp;
+      paintSlots();
+    }
+
     const show = (i) => {
       if (!st.items.length) return;
       st.i = (i + st.items.length) % st.items.length;
-      img.src = st.items[st.i].src;
-      cap.textContent = st.items[st.i].label || '';
+      paint();
     };
     prev.onclick = () => show(st.i - 1);
     next.onclick = () => show(st.i + 1);
+    toggle.onchange = () => {
+      st.cmp = toggle.checked;
+      // 记住上次开没开对比，下次点开大图直接是这个状态
+      try { localStorage.setItem('mosspad.cmp', st.cmp ? '1' : '0'); } catch (e) { /* 隐私模式 */ }
+      if (st.cmp) loadStyles().then(paint).catch(() => paint());
+      else paint();
+    };
     dlg.addEventListener('keydown', (e) => {
       if (e.key === 'ArrowLeft') { e.preventDefault(); show(st.i - 1); }
       if (e.key === 'ArrowRight') { e.preventDefault(); show(st.i + 1); }
@@ -302,12 +433,23 @@
     document.body.append(dlg);
     setupDismiss(dlg);
     lb = {
-      open(items, i) {
-        st.items = items || [];
+      open(items, i, opts) {
+        st.items = (items || []).slice();
         if (!st.items.length) return;
-        show(i || 0);
+        st.i = i || 0;
+        opts = opts || {};
+        st.onCmp = opts.onCmp || null;
+        st.bases = opts.bases || null;
+        st.cmp = !!opts.cmp;
+        if (opts.cmp === undefined) {
+          try { st.cmp = localStorage.getItem('mosspad.cmp') === '1'; } catch (e) { st.cmp = false; }
+        }
+        toggle.checked = st.cmp;
+        loadStyles().catch(() => {});
+        paint();
         if (!dlg.open) dlg.showModal();
       },
+      close() { if (dlg.open) dlg.close(); },
     };
     return lb;
   }
