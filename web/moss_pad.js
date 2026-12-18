@@ -461,7 +461,8 @@
           try { st.cmp = localStorage.getItem('mosspad.cmp') === '1'; } catch (e) { st.cmp = false; }
         }
         toggle.checked = st.cmp;
-        loadStyles().catch(() => {});
+        // 画风列表是异步的：读到再画一次，否则打开就是空的对比槽
+        loadStyles().then(paint).catch(() => {});
         paint();
         if (!dlg.open) dlg.showModal();
       },

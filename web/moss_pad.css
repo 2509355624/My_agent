@@ -226,27 +226,29 @@ dialog.picker .item:hover .del, dialog.picker .item .del:focus-visible { opacity
 dialog.picker .item .del:hover { color: var(--err); border-color: var(--err); }
 .clip { position: fixed; left: -9999px; top: 0; opacity: 0; }
 
-/* 大图：默认单张居中；打开「对比」后左原图 + 右最多 3 张画风封面 */
+/* 大图：默认单张居中；打开「对比」后原图 + 最多 3 张画风封面并排、**同尺寸** */
 dialog.lightbox[open] { width: 96vw; height: 94vh; max-width: none; max-height: none; padding: 0;
   background: rgba(10, 10, 15, .96); display: flex; flex-direction: column; }
 dialog.lightbox .lbhead { display: flex; align-items: center; gap: 12px; padding: 10px 16px;
   border-bottom: 1px solid var(--line-soft); }
 dialog.lightbox .lbhead h3 { font-size: 14px; font-weight: 500; color: var(--dim); }
 .lbtoggle { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--dim); }
-dialog.lightbox .lbbody { position: relative; flex: 1; min-height: 0; display: grid; gap: 12px;
-  grid-template-columns: minmax(0, 1fr); padding: 10px 12px 12px; }
-dialog.lightbox.cmp .lbbody { grid-template-columns: minmax(0, 1.3fr) minmax(0, 2.7fr); }
-.lbbody figure { margin: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0;
-  min-height: 0; align-items: center; justify-content: center; }
-.lbbody img { max-width: 100%; max-height: calc(94vh - 120px); object-fit: contain; border-radius: 6px; }
-dialog.lightbox:not(.cmp) .main img { max-height: calc(94vh - 96px); }
+dialog.lightbox .lbbody { position: relative; flex: 1; min-height: 0; display: flex; gap: 12px;
+  padding: 10px 12px 12px; }
+.lbbody figure { margin: 0; flex: 1 1 0; min-width: 0; min-height: 0; display: flex;
+  flex-direction: column; gap: 6px; align-items: center; justify-content: center; }
+/* 原图和对比图都靠 flex 等分宽度 + contain 撑满，四张（1 原 + 3 对比）是同一个大小 */
+.lbbody img { flex: 1; min-width: 0; min-height: 0; width: 100%; object-fit: contain;
+  border-radius: 6px; }
 .lbbody .cap { font-size: 12px; color: var(--dim); text-align: center;
   max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.slots { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; min-height: 0; }
-.slots .slot { position: relative; }
+/* 对比槽直接参与外面那一行（display: contents），才能和原图等分等大 */
+.slots { display: contents; }
+.slots[hidden] { display: none; }
+.slots .slot { position: relative; flex: 1 1 0; min-width: 0; }
 .slots .slot.add { border: 1px dashed var(--line); border-radius: var(--rs); background: var(--input);
   color: var(--dim); display: grid; align-content: center; place-items: center; gap: 6px;
-  font-size: 13px; }
+  font-size: 13px; min-height: 0; }
 .slots .slot.add .plus { font-size: 28px; color: var(--mute); line-height: 1; }
 .slots .drop { position: absolute; top: 6px; right: 6px; width: 24px; height: 24px; border: 1px solid var(--line);
   border-radius: 999px; background: rgba(10, 10, 15, .8); color: var(--dim); font-size: 12px; }
@@ -257,9 +259,9 @@ dialog.lightbox .prev { left: 0; }
 dialog.lightbox .next { right: 0; }
 
 @media (max-width: 900px) {
-  dialog.lightbox.cmp .lbbody { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto;
-    overflow: auto; }
-  .slots { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  /* 窄屏一排放不下四张：横向滚动，每张固定同样的宽（不缩、不拉伸） */
+  dialog.lightbox .lbbody { flex-wrap: nowrap; overflow-x: auto; }
+  .lbbody figure, .slots .slot, .slots .slot.add { flex: 0 0 62%; min-height: 0; }
   dialog.picker .grid { grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); }
 }
 
