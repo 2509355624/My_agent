@@ -36,6 +36,7 @@ import requests
 from flask import (Flask, Response, g, jsonify, make_response, redirect, request,
                    send_from_directory, stream_with_context)
 
+from app import admin_auth
 from app import friend_auth
 from app import guest_view
 from app.config import WEB_DIR, WORKSHOP_HTML
@@ -45,6 +46,9 @@ log = logging.getLogger("friend_app")
 
 PORT = int(os.getenv("FRIEND_PORT", "5175"))
 BACKEND = os.getenv("FRIEND_BACKEND", "http://127.0.0.1:5174").rstrip("/")
+# 管理页网关上游（2026-12-24）：只有一条隧道指向 5175，5176 不再单独开隧道，
+# 由这里把白名单路径转过去；登录闸/限流/CF 头剔除仍在 5176。
+ADMIN_UPSTREAM = os.getenv("ADMIN_PROXY_UPSTREAM", "http://127.0.0.1:5176").rstrip("/")
 
 # 游客逛画廊（2026-11-04 用户要）：只读，没有「我的」和「自定义预设」，
 # 但能从这里转去角色扮演。标记放在 5175 自己的 cookie 里，不进 5174 的
@@ -232,7 +236,9 @@ def _gate():
                           "/login/send", "/login/verify",
                           "/char_intros.json", "/outfit", "/outfit.html",
                           "/runbench", "/runbench.html",
-                          "/showcase", "/showcase.html")):
+                          "/showcase", "/showcase.html")
+            # 管理白名单路径不进游客页锁：否则带 fr_solo 的浏览器会被弹回 /play。
+            and not _is_admin_path(p)):
         return redirect(SOLO_PATH)
     return None
 
@@ -996,6 +1002,166 @@ def proxy_persona(sub):
 def proxy_solo(sub):
     """独立游客页专用：一律游客，哪怕浏览器里带着登录 cookie。"""
     return _forward("/api/persona", sub, allow_guest=True, force_guest=True)
+
+
+# ─── 管理页反代（2026-12-24）────────────────────────────
+# 只有一条 Cloudflare 隧道（指向 5175）。管理页网关 5176 不再单独开隧道，
+# 这里把白名单内的页面/接口转发到本机 5176；登录闸、暴力破解限流、CF 头
+# 剔除都仍由 5176 的 admin_auth 把关。不在名单里的路径一律不转，公开群友
+# 路由一行不动。
+#
+# 注意：/comic、/novel、/persona 仍是群友公开页，不在管理白名单里。
+
+ADMIN_PAGE_PATHS = {
+    "/admin", "/status", "/comic_admin", "/comic_works", "/moss",
+    "/novel_admin", "/persona_admin", "/output", "/characters",
+    "/review", "/migrate", "/card", "/gen", "/login", "/login/check",
+}
+
+# 管理接口前缀。/api/comic/admin、/api/comic/works、/api/novel/admin/ 与公开
+# 群友接口重名，下面用显式路由单独放行；公开的 /api/comic/<path>、
+# /api/novel/<path> 通配不受影响。
+ADMIN_API_PREFIXES = (
+    "/api/usage", "/api/qq_bill", "/api/providers", "/api/agents",
+    "/api/models", "/api/history", "/api/chat", "/api/vision",
+    "/api/stop", "/api/clear", "/api/documents", "/api/skills",
+    "/api/characters", "/api/status", "/api/agent/", "/api/output/",
+    "/api/card/", "/api/gen/", "/api/lora/", "/api/persona_admin/",
+    "/api/novel/admin/", "/api/comic/admin", "/api/comic/works",
+    "/api/migrate/", "/api/review/", "/api/image_review/",
+    "/api/moss/write", "/api/moss/save", "/api/moss/render",
+    "/api/moss/loras", "/api/moss/status", "/api/moss/list",
+    "/api/image/", "/api/review/image/",
+)
+
+# 已由公开路由转发的图片目录，不能被管理前缀 `/api/image/` 兜住。
+_ADMIN_PUBLIC_IMG = ("/api/image/web/", "/api/image/角色扮演生图/")
+
+_ADMIN_STREAM_PREFIXES = (
+    "/api/output/", "/api/card/img", "/api/gen/img",
+    "/api/review/image/", "/api/image/",
+)
+
+
+def _is_admin_path(path):
+    p = (path or "").rstrip("/") or "/"
+    if p in ADMIN_PAGE_PATHS:
+        return True
+    if any(p.startswith(x) for x in _ADMIN_PUBLIC_IMG):
+        return False
+    return any(p.startswith(x) for x in ADMIN_API_PREFIXES)
+
+
+def _admin_logged_in():
+    return bool(admin_auth.check_cookie(
+        request.cookies.get(admin_auth.COOKIE_NAME)))
+
+
+def _admin_relay(sub):
+    """把白名单请求原样转给本机 5176 管理网关；不注入群友 qq。
+
+    登录闸在 5175 本地先过一道：没有有效 ad_sess 直接 401/跳登录，不把请求
+    送到上游；5176 那边的 admin_auth 是第二道，两道口径一致。
+    """
+    if sub not in ("login", "login/check") and not _admin_logged_in():
+        if request.method == "GET" and not request.path.startswith("/api/"):
+            return redirect("/login")
+        return jsonify({"ok": False, "error": "未登录"}), 401
+
+    url = ADMIN_UPSTREAM + "/" + sub
+    headers = {}
+    ad = request.cookies.get("ad_sess")
+    if ad:
+        headers["Cookie"] = "ad_sess=" + ad
+
+    sess = _new_session()
+    try:
+        files = None
+        form = None
+        body = None
+        if request.method not in ("GET", "HEAD"):
+            if request.mimetype == "multipart/form-data":
+                files = [(k, (f.filename, f.stream, f.mimetype))
+                         for k, f in request.files.items(multi=True)]
+                form = request.form.to_dict()
+            else:
+                body = request.get_json(silent=True)
+        streaming = request.method == "GET" and request.path.startswith(
+            _ADMIN_STREAM_PREFIXES)
+        r = sess.request(
+            request.method, url, params=dict(request.args),
+            json=body if isinstance(body, dict) else None,
+            data=form, files=files, headers=headers,
+            timeout=(10, 300), stream=streaming)
+    except requests.RequestException as e:
+        sess.close()
+        log.warning("管理网关转发失败 %s：%s", sub, e)
+        return jsonify({"ok": False, "error": "后台没响应，稍后再试"}), 502
+
+    ctype = r.headers.get("Content-Type") or "application/octet-stream"
+    keep = ("Content-Length", "Content-Range", "Accept-Ranges", "ETag",
+            "Last-Modified", "Cache-Control", "Content-Disposition")
+    if streaming and ctype.startswith(("image/", "video/", "application/pdf")):
+        def _pump():
+            try:
+                for chunk in r.iter_content(64 * 1024):
+                    if chunk:
+                        yield chunk
+            finally:
+                r.close()
+                sess.close()
+        resp = Response(stream_with_context(_pump()), status=r.status_code,
+                        content_type=ctype)
+        for h in keep:
+            if r.headers.get(h):
+                resp.headers[h] = r.headers[h]
+    else:
+        try:
+            content = r.content
+        except Exception:
+            sess.close()
+            return jsonify({"ok": False, "error": "后台返回看不懂"}), 502
+        sess.close()
+        resp = Response(content, status=r.status_code, content_type=ctype)
+        for h in keep:
+            if r.headers.get(h):
+                resp.headers[h] = r.headers[h]
+    # 把管理网关下发的登录 cookie（ad_sess）转回浏览器。
+    try:
+        val = r.cookies.get("ad_sess")
+    except Exception:
+        val = None
+    if val:
+        resp.set_cookie("ad_sess", val, max_age=7 * 86400, httponly=True,
+                        samesite="Lax", secure=_cookie_secure(), path="/")
+    return resp
+
+
+@app.route("/login", methods=["GET", "POST"])
+def admin_login_page():
+    return _admin_relay("login")
+
+
+@app.route("/api/comic/admin", methods=["GET", "POST", "DELETE"])
+def admin_proxy_comic_admin():
+    return _admin_relay("api/comic/admin")
+
+
+@app.route("/api/comic/works", methods=["GET"])
+def admin_proxy_comic_works():
+    return _admin_relay("api/comic/works")
+
+
+@app.route("/api/novel/admin/<path:sub>", methods=["GET", "POST", "DELETE"])
+def admin_proxy_novel_admin(sub):
+    return _admin_relay("api/novel/admin/" + sub)
+
+
+@app.route("/<path:sub>", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
+def admin_proxy(sub):
+    if not _is_admin_path("/" + sub):
+        return jsonify({"ok": False, "error": "not found"}), 404
+    return _admin_relay(sub)
 
 
 # ─── 角色扮演的漫画图（2026-11-03）──────────────────────

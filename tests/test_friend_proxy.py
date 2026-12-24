@@ -166,9 +166,13 @@ class StreamForwardTest(unittest.TestCase):
         rate.assert_any_call("showimg")
 
     def test_other_image_branches_are_not_exposed(self):
-        """`/api/image` 底下还有 QQ 私聊/群聊的图，只放 `web/` 这一支。"""
+        """`/api/image` 底下 QQ 私聊/群聊的图不进公开群友网关。
+
+        管理白名单走 5175 本地 admin_auth 闸：没有 ad_sess 直接 401，不把请求
+        送到上游；带群友 fr_sess 的访客拿不到图。
+        """
         r = self._client_for_qq().get("/api/image/qq/私聊_123/x.png")
-        self.assertEqual(r.status_code, 404)
+        self.assertEqual(r.status_code, 401)
 
     def _client_for_qq(self):
         c = friend_app.app.test_client()
