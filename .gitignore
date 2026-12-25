@@ -128,3 +128,12 @@ tools/_new_block.txt
 
 # 已归档的低频渠道（2026-11-30 搬家归档，不进仓库；见 state/channel_archive_20261130.txt）
 skills_archived/
+
+# 本地探针、备份和一次性调试产物（含密钥 / 临时出图，不入库）
+-w
+.tmp/
+_trash_channels_*/
+*.bak*
+tools/probe_*.py
+tools/renbu_*.py
+web/runbench_*pre*.html
