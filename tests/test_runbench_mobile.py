@@ -29,6 +29,37 @@ class RunbenchSimpleTest(unittest.TestCase):
         html = _html()
         self.assertIn(".dlg textarea { font-size: 16px; }", html)
 
+    def test_private_channel_favorites_are_wired(self):
+        # 2026-12-21：私聊跑图台加画风收藏。收藏存 localStorage（按稳定
+        # private.QQ 键），与抽卡提示词卡收藏和分组/抽卡渠道键分开，不互相覆盖。
+        html = _html()
+        self.assertIn("runbench.chanfav.v1:", html)
+        self.assertIn("♥ 我的收藏", html)
+        self.assertIn("function toggleChanFav", html)
+        self.assertIn("if(!isPrivate) return \"\";", html)
+        self.assertIn('var CHANKEY = "runbench.gacha.chan:" + KID;', html)
+        self.assertNotIn('var GKEY = "runbench.gacha.chan:"', html)
+
+    def test_private_token_persistence_is_wired(self):
+        # 2026-12-21：私聊本机长期令牌。device_k 存 localStorage，URL 失效时
+        # 换候选重试；群聊/非 private 键不读写。
+        html = _html()
+        self.assertIn("runbench.device.v1:", html)
+        self.assertIn("runbench.device.last", html)
+        self.assertIn("device_k", html)
+        self.assertIn("function loadDeviceToken", html)
+        self.assertIn("function loadCheck", html)
+        self.assertIn('kid.indexOf("private.") !== 0', html)
+
+    def test_prompt_clear_buttons_are_wired(self):
+        # 2026-12-22：提示词框加一键清空（单图弹窗 + 批量面板）。
+        html = _html()
+        self.assertIn('id="btnClear"', html)
+        self.assertIn('id="btnClearB"', html)
+        self.assertIn('$("btnClear").addEventListener("click"', html)
+        self.assertIn('$("btnClearB").addEventListener("click"', html)
+        self.assertIn('ta.value = "";', html)
+
     def test_ids_are_kept(self):
         html = _html()
         # cntPreset / presetGrid 已随「我的预设」一起下线（2026-11-25），

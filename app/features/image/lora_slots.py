@@ -38,7 +38,8 @@ DEFAULT_SKILL = "moss-qunyou"
 # 「moss 渠道把 LoRA 全平铺」，当前能挂 MOSS 的 LoRA 有 31 个，20 槽装不下。
 # 2026-12-17：33 → 34，同步节点新加的 @cineatmo-moss（34 号槽）。
 # 2026-12-17：34 → 35，同步节点新加的 detail LoRA（moss_context_detaile_tweaker，35 号槽）。
-SLOT_MAX = 35
+# 2026-12-19：35 → 40，同步节点新加的 36-40（SFT 六件套）。
+SLOT_MAX = 40
 STRENGTH_RANGE = (0.0, 2.0)
 
 # 模板里空槽写成 `"None"`（字符串），别当成真文件名

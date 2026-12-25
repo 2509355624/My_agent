@@ -165,6 +165,13 @@ _THUMB_EXT = ".thumb.jpg"    # 封面缩略图：JPEG，长边压到 480px。跑
 _THUMB_LONG = 480            # 缩略图长边像素。480 足够卡片显示，单张 ~30KB。
 _THUMB_QUALITY = 82          # JPEG 质量，够清晰又压得住体积。
 
+# 2026-12-20：QQ 跑图台小号缩略图（卡片手机宽 ~170px，480px 版在隧道上
+# 37 张要 1MB）。长边 320 / q75 单张 ~10~15KB，约 480 版的 1/3；按需懒生成
+# 到 `<name>.thumb_sm.jpg`，其他页面继续用 480 版。`/api/runbench/cover/<id>?s=sm`。
+_THUMB_SM_EXT = ".thumb_sm.jpg"
+_THUMB_SM_LONG = 320
+_THUMB_SM_QUALITY = 75
+
 
 def covers_dir():
     """封面目录。不缓存——state_path 测试进程会切临时目录。"""
@@ -202,10 +209,11 @@ def save_cover(name, src_abs):
 
 
 def delete_cover(name):
-    """删某 key 的封面。文件不在也当成功（幂等）。"""
+    """删某 key 的封面及缩略图缓存。文件不在也当成功（幂等）。"""
     try:
-        if os.path.isfile(cover_path(name)):
-            os.remove(cover_path(name))
+        for p in (cover_path(name), thumb_path(name), thumb_sm_path(name)):
+            if os.path.isfile(p):
+                os.remove(p)
         return True
     except OSError as exc:
         log.warning("删封面失败 %s：%s", name, exc)
@@ -222,33 +230,47 @@ def thumb_path(name):
     return os.path.join(covers_dir(), name + _THUMB_EXT)
 
 
-def ensure_thumb(name):
-    """懒生成封面缩略图。返回缩略图路径；生成失败/原图不在返回 ""。
+def thumb_sm_path(name):
+    """某 key 的小号封面缩略图绝对路径（2026-12-20，跑图台卡片专用）。"""
+    return os.path.join(covers_dir(), name + _THUMB_SM_EXT)
 
-    - 原图 PNG（`cover_path`）在 → 长边压到 `_THUMB_LONG` 存 `thumb_path`。
-    - 缩略图已存在且不比原图旧（mtime 不早于原图）→ 直接复用，不重压。
+
+def _ensure_thumb_at(name, dst, long_edge, quality):
+    """懒生成某档缩略图（纯实现，供 `ensure_thumb` / `ensure_thumb_sm` 复用）。
+
+    - 原图 PNG（`cover_path`）在 → 长边压到 `long_edge` 存 `dst`。
+    - 目标缩略图已存在且不比原图旧（mtime 不早于原图）→ 直接复用，不重压。
     - 缩略图是缓存，坏了/原图更新了就重压；不 care 旧缩略图残留（幂等覆盖）。
     """
     src = cover_path(name)
     if not os.path.isfile(src):
         return ""
-    dst = thumb_path(name)
     try:
         if os.path.isfile(dst) and os.path.getmtime(dst) >= os.path.getmtime(src):
             return dst
         with Image.open(src) as im:
             im = im.convert("RGB")          # PNG 可能是 RGBA/P，JPEG 不认透明
             w, h = im.size
-            scale = min(1.0, _THUMB_LONG / max(w, h))
+            scale = min(1.0, long_edge / max(w, h))
             if scale < 1.0:
                 nw = max(1, int(round(w * scale)))
                 nh = max(1, int(round(h * scale)))
                 im = im.resize((nw, nh), Image.LANCZOS)
             # 先写 .tmp 再 os.replace：压缩中途被打断不留半张缩略图。
             tmp = dst + ".%d.tmp" % os.getpid()
-            im.save(tmp, "JPEG", quality=_THUMB_QUALITY, optimize=True)
+            im.save(tmp, "JPEG", quality=quality, optimize=True)
             os.replace(tmp, dst)
         return dst
     except Exception:                         # noqa: BLE001
         log.warning("生成封面缩略图失败 %s", name, exc_info=True)
         return ""
+
+
+def ensure_thumb(name):
+    """懒生成封面缩略图。返回缩略图路径；生成失败/原图不在返回 ""。"""
+    return _ensure_thumb_at(name, thumb_path(name), _THUMB_LONG, _THUMB_QUALITY)
+
+
+def ensure_thumb_sm(name):
+    """懒生成 QQ 跑图台卡片用的小号缩略图（长边 320 / q75）。"""
+    return _ensure_thumb_at(name, thumb_sm_path(name), _THUMB_SM_LONG, _THUMB_SM_QUALITY)

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""私聊每日生图额度：按人计数、跨天自动归零、失败退还。
+"""私聊每日生图积分账本：按人计数、跨天自动归零、失败退还。
 
 ## 为什么单独一个模块
 
@@ -46,8 +46,12 @@ log = logging.getLogger("image_quota")
 PATH = state_path("image_quota.json")
 
 # 内存镜像：磁盘写失败时的兜底，也是「本进程刚刚扣过多少」的唯一事实。
-# 结构同文件 {"date": ..., "used": {...}}。
-_state = {"date": "", "used": {}}
+# 结构同文件 {"date": ..., "used": {...}, "unit": "points"}。
+# 2026-12-23 起 used 的单位是「积分」（1 积分 = 1 分钱面值）；旧文件没有
+# unit 字段，值是「张数」，首次读到时按 1 张 = 5 积分迁移一次。
+UNIT = "points"
+LEGACY_IMAGE_POINT_FACTOR = 5
+_state = {"date": "", "used": {}, "unit": UNIT}
 # 上次写盘失败了 —— 此时内存比磁盘新，_sync_locked 不许拿磁盘覆盖它。
 _unsynced = False
 _lock = threading.Lock()
@@ -79,7 +83,8 @@ def _read_disk():
     # 键统一成字符串（手改 settings 时可能写成数字）
     return {"date": str(data.get("date") or ""),
             "used": {str(k): int(v) for k, v in used.items()
-                     if isinstance(v, (int, float))}}
+                     if isinstance(v, (int, float))},
+            "unit": str(data.get("unit") or "images")}
 
 
 def _write_disk():
@@ -114,18 +119,29 @@ def _sync_locked():
     然后只要日期不是今天就整个清空。**跨天归零就靠这一步**，不需要任何定时器。
     """
     global _unsynced
+    today = _today()
     if not _unsynced:
         disk = _read_disk()
         if disk is not None:
-            _state.update(disk)
-    today = _today()
+            migrated = disk.get("unit") != UNIT
+            _state["date"] = disk["date"]
+            _state["used"] = dict(disk["used"])
+            _state["unit"] = UNIT
+            if migrated and disk["date"] == today:
+                # 旧账本的 used 是「张」：同一天升级时按 1 张 = 5 积分平移；
+                # 旧日期的账本来就会在下面归零，不必乘。
+                _state["used"] = {k: int(v) * LEGACY_IMAGE_POINT_FACTOR
+                                  for k, v in disk["used"].items()}
+                _write_disk()
+    if _state.get("unit") != UNIT:
+        _state["unit"] = UNIT
     if _state["date"] != today:
         _state["date"] = today
         _state["used"] = {}
 
 
 def used(target_id):
-    """某人今天已经用掉几张。"""
+    """某人今天已经用掉多少积分。"""
     key = str(target_id or "")
     if not key:
         return 0
@@ -135,14 +151,14 @@ def used(target_id):
 
 
 def snapshot():
-    """今天全体的用量 {QQ号: 张数}，管理页显示用。"""
+    """今天全体的用量 {QQ号: 积分}，管理页显示用。"""
     with _lock:
         _sync_locked()
         return dict(_state["used"])
 
 
-def charge(target_id):
-    """扣一张，返回扣完之后的今日总数。
+def charge(target_id, amount=5):
+    """扣 amount 积分（默认一张 API 图的 5 积分），返回扣完之后的今日总数。
 
     扣额是**接单时**发生的（用户 2026-09-30 选的方案）：工具一被调用就占名额，
     这样才拦得住「连点刷队列」。跑失败由 worker 调 refund 退回来。
@@ -152,14 +168,14 @@ def charge(target_id):
         return 0
     with _lock:
         _sync_locked()
-        n = int(_state["used"].get(key, 0)) + 1
+        n = int(_state["used"].get(key, 0)) + max(0, int(amount))
         _state["used"][key] = n
         _write_disk()
         return n
 
 
-def refund(target_id):
-    """退一张（失败退还），返回退完之后的今日总数。
+def refund(target_id, amount=5):
+    """退 amount 积分（失败退还），返回退完之后的今日总数。
 
     下限 0：worker 重试、或者 refund 被调两次（比如 process 抛异常又被
     _finish 兜一次），都不能把账做成负数——负数的账会让额度凭空变多。
@@ -169,7 +185,7 @@ def refund(target_id):
         return 0
     with _lock:
         _sync_locked()
-        n = int(_state["used"].get(key, 0)) - 1
+        n = int(_state["used"].get(key, 0)) - max(0, int(amount))
         if n <= 0:
             _state["used"].pop(key, None)
             n = 0
@@ -185,11 +201,12 @@ def reset():
     with _lock:
         _state["date"] = ""
         _state["used"] = {}
+        _state["unit"] = UNIT
         _unsynced = False
 
 
 def clear_all():
-    """把今天的账整本清空，返回清掉多少张（管理页「全部重置」，2026-12-06）。
+    """把今天的账整本清空，返回清掉多少积分（管理页「全部重置」，2026-12-06）。
 
     用户的场景：限额**第一次上线**那天上午已经有人在画（有人到 34 张），
     不清零的话一上线就被拦，等于拿上线前的用量惩罚新规则。清完不影响任何
@@ -208,7 +225,7 @@ def clear_all():
 
 
 def clear_one(target_id):
-    """把某个人今天的计数清零，返回清掉几张（管理页行内「重置」）。
+    """把某个人今天的计数清零，返回清掉多少积分（管理页行内「重置」）。
 
     跟 `refund` 的区别：refund 是「退一张」（下限 0，给出图失败补账用），
     这个是「整条抹掉」，不管他今天画了多少张。

@@ -437,11 +437,11 @@ def set_agent_private_whitelist_on(agent_id):
                     "private_whitelist_on": body["enabled"]})
 @bp.route("/api/agent/<agent_id>/private_image_quota", methods=["PUT"])
 def set_agent_private_image_quota(agent_id):
-    """设私聊每日生图额度：开关 + 每人每天上限。热生效。
+    """设私聊每日免费积分：开关 + 每人每天免费积分。热生效。
 
     settings.json 两个字段：
     - `private_image_quota_on`：False = 不限量（**数字留着**，方便临时放开再开回来）；
-    - `private_image_daily_limit`：每人每天张数，0 = 不限。
+    - `private_image_daily_points`：每人每天免费积分，0 = 不限。
     只对**私聊**生效，群聊一行都不占（见 agents.image_quota_allowed）。
     """
     if not _admin_allowed():
@@ -457,24 +457,25 @@ def set_agent_private_image_quota(agent_id):
         return jsonify({"error": "enabled 需要布尔值"}), 400
     if "limit" in body:
         v = body["limit"]
-        # 只收非负整数：bool 是 int 的子类，得单独挡掉（True 会变成 1 张）
+        # 只收非负整数：bool 是 int 的子类，得单独挡掉（True 会变成 1 积分）
         if isinstance(v, bool) or not isinstance(v, int) or v < 0:
-            return jsonify({"error": "limit 需要 0 或正整数（0 = 不限量）"}), 400
+            return jsonify({"error": "limit 需要 0 或正整数（单位：积分，0 = 不限量）"}), 400
 
     settings = agent_store.load_settings(aid)
     if "enabled" in body:
         settings["private_image_quota_on"] = body["enabled"]
     if "limit" in body:
-        settings["private_image_daily_limit"] = body["limit"]
+        settings["private_image_daily_points"] = body["limit"]
+        # 新键统一后删掉旧「张数」键，避免两个名字并存时再读错。
+        settings.pop("private_image_daily_limit", None)
     if not agent_store.save_settings(aid, settings):
         return jsonify({"error": "写入 settings.json 失败"}), 500
+    raw_points = agent_store.private_image_daily_points_raw(aid)
     return jsonify({"ok": True, "agent": aid,
                     "private_image_quota_on":
                         settings.get("private_image_quota_on") is not False,
-                    # 回**原始**数字而不是生效值：开关关掉时生效值是 0，
-                    # 直接回它会把输入框清成 0，管理员就看不见原配置了。
-                    "private_image_daily_limit":
-                        agent_store.private_image_daily_limit_raw(aid)})
+                    "private_image_daily_points": raw_points,
+                    "private_image_daily_limit": raw_points})
 @bp.route("/api/agent/<agent_id>/private_image_quota_whitelist/<qq_id>",
            methods=["PUT"])
 def set_agent_private_image_quota_whitelist(agent_id, qq_id):
@@ -504,6 +505,66 @@ def set_agent_private_image_quota_whitelist(agent_id, qq_id):
         return jsonify({"error": "写入 settings.json 失败"}), 500
     return jsonify({"ok": True, "agent": aid, "qq": str(qq_id),
                     "whitelisted": body["enabled"]})
+@bp.route("/api/agent/<agent_id>/private_agent_users/<qq_id>", methods=["PUT"])
+def set_agent_private_agent_user(agent_id, qq_id):
+    """把某个 QQ 加入 / 移出私聊 Agent 模式名单（settings.json）。热生效。"""
+    if not _admin_allowed():
+        return jsonify({"error": "管理接口默认只允许本机访问，"
+                                 "如需远程改 .env 的 ADMIN_ALLOW_REMOTE"}), 403
+    aid, err = _agent_or_400(agent_id)
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body.get("enabled"), bool):
+        return jsonify({"error": "需要布尔字段 enabled"}), 400
+    qq = str(qq_id).strip()
+    if not qq.isdigit():
+        return jsonify({"error": "QQ 号必须是纯数字"}), 400
+    settings = agent_store.load_settings(aid)
+    users = set(str(x) for x in (settings.get("private_agent_users") or []))
+    if body["enabled"]:
+        users.add(qq)
+    else:
+        users.discard(qq)
+    settings["private_agent_users"] = sorted(users)
+    if not agent_store.save_settings(aid, settings):
+        return jsonify({"error": "写入 settings.json 失败"}), 500
+    if not body["enabled"]:
+        try:
+            from app.features.image import agent_mode
+            agent_mode.clear(qq)
+        except Exception:
+            pass
+    return jsonify({"ok": True, "agent": aid, "qq": qq,
+                    "enabled": body["enabled"]})
+
+
+@bp.route("/api/agent/<agent_id>/private_agent_enabled", methods=["PUT"])
+def set_agent_private_agent_enabled(agent_id):
+    """私聊 Agent 模式总开关（默认开；显式关闭 = 所有人强制回 API）。"""
+    if not _admin_allowed():
+        return jsonify({"error": "管理接口默认只允许本机访问，"
+                                 "如需远程改 .env 的 ADMIN_ALLOW_REMOTE"}), 403
+    aid, err = _agent_or_400(agent_id)
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body.get("enabled"), bool):
+        return jsonify({"error": "需要布尔字段 enabled"}), 400
+    settings = agent_store.load_settings(aid)
+    settings["private_agent_enabled"] = body["enabled"]
+    if not agent_store.save_settings(aid, settings):
+        return jsonify({"error": "写入 settings.json 失败"}), 500
+    if not body["enabled"]:
+        try:
+            from app.features.image import agent_mode
+            agent_mode.clear_all()
+        except Exception:
+            pass
+    return jsonify({"ok": True, "agent": aid,
+                    "private_agent_enabled": body["enabled"]})
+
+
 @bp.route("/api/agent/<agent_id>/image_quota/board", methods=["GET"])
 def get_agent_image_quota_board(agent_id):
     """今日私聊生图**额度看板**（2026-12-06 用户要求）。
@@ -522,19 +583,24 @@ def get_agent_image_quota_board(agent_id):
     if err:
         return err
     from app.features.image import quota as image_quota
+    from app.features.image import balance as image_balance
     from app.features.qq import names as qq_names
     settings = agent_store.load_settings(aid)
-    limit = agent_store.private_image_daily_limit(aid)
+    limit = agent_store.private_image_daily_points(aid)
     wl = set(agent_store.private_image_quota_whitelist(aid))
     used = image_quota.snapshot()
+    bal = image_balance.snapshot()
     rows = []
-    for qq in sorted(set(used) | wl):
+    for qq in sorted(set(used) | wl | set(bal)):
         rows.append({
             "qq": qq,
             "name": qq_names.name_for("private", qq) or "",
             "used": int(used.get(qq, 0)),
             "limit": limit,
             "whitelisted": qq in wl,
+            # 积分余额（老赞助按 1 张 = 5 积分平移，永久有效）
+            # 用 get() 走 alias，小号行也能显示共用池余额而不是 0
+            "balance": int(image_balance.get(qq)),
         })
     # 画得多的排前面：管理员要找的就是「谁在猛刷」。免额的往后放——
     # 他们不看数字（∞），堆在最上面只会把要处理的人挤下去。

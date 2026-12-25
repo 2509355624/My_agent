@@ -310,7 +310,8 @@ def _qq_gate():
     # 私聊每日额度（群聊恒放行，见 agents.image_quota_allowed）。文案和上面那条
     # 刻意不同：这条的出路是「明天再来」，说成「现在画不了」会让对方以为机器坏了
     # 而反复重试。
-    ok, why = image_quota_allowed(QQ_AGENT_ID, target, target_id)
+    ok, why = image_quota_allowed(QQ_AGENT_ID, target, target_id,
+                                  agent_mode=qq_api.current_agent_mode())
     if not ok:
         # 「这一轮」这个限定词别删（2026-10-01 用户报「加了白名单 AI 还说我
         # 限额」）：原来写的是「别再重试」，模型读成**永久**禁令，之后哪怕
@@ -325,82 +326,120 @@ def _qq_gate():
 
 
 def _charge_quota(job, target, target_id):
-    """接单成功 → 扣一个私聊额度名额，并在 job 上打标记；返回一句实时余额。
+    """接单成功 → 按当前模式扣一次私聊积分，并在 job 上打标记；返回实时状态。
 
-    扣额放在「真正接单之后」（用户 2026-09-30 选的方案）：这样拒收（队列满、
-    渠道停用、ComfyUI 没在线）一张都不扣，而**连点刷队列**又拦得住——额度在
-    提交那一刻就占了。
-
-    `job.quota_charged` 是「这张到底扣没扣」的唯一凭据：worker 的 `_finish`
-    只认它，不靠自己重新推断（推不出来——它看不见这次是私聊还是群聊之外的信息）。
-
-    返回值是给提交回执拼尾巴用的（见 `_quota_balance`），不该说话时为空串。
-    调用方都把它接上；单元测试直接调这个函数、忽略返回值也没问题。
+    计费对象是**实际出图张数**，不按 Agent 的 LLM 调用次数扣：
+      - API / 直达模式 5 积分/张；
+      - 私聊 Agent 模式 7 积分/张。
+    先扣每日免费积分，不够的部分再扣余额；失败由 `_finish` 按两条账原路退。
+    `job.quota_free_charged` / `quota_balance_charged` 记具体金额，避免混扣退错。
     """
     if target != "private":
         return ""
+    from app.core.agents import (private_image_daily_points,
+                                private_image_quota_whitelist,
+                                private_image_cost)
     from app.features.image import quota as image_quota
-    n = image_quota.charge(target_id)
+    from app.features.image import balance as image_balance
+    from app.features.qq import api as qq_api
+    agent_mode = qq_api.current_agent_mode()
+    cost = private_image_cost(agent_mode)
+    job.quota_agent_mode = agent_mode
+    job.quota_cost = cost
+    job.quota_free_charged = 0
+    job.quota_balance_charged = 0
+    if str(target_id) in private_image_quota_whitelist(QQ_AGENT_ID):
+        job.quota_charged = False
+        job.quota_source = ""
+        return ""
+    limit = private_image_daily_points(QQ_AGENT_ID)
+    used = image_quota.used(target_id)
+    if limit <= 0:
+        # 限流先关掉也照旧记免费账（沿用旧行为，只是不拦）。
+        n = image_quota.charge(target_id, cost)
+        job.quota_charged = True
+        job.quota_source = "free"
+        job.quota_free_charged = cost
+        log.info("私聊生图积分：%s 今日免费已用 %d 积分（不限量）", target_id, n)
+        return _quota_balance(target_id)
+    free_left = max(0, limit - used)
+    free_part = min(cost, free_left)
+    need = cost - free_part
+    if need > 0:
+        ok, left = image_balance.charge(target_id, need)
+        if not ok:
+            # 闸已经拦过；并发下余额被抢光时不抛错，让回执说清楚。
+            job.quota_charged = False
+            job.quota_source = ""
+            return "（积分余额已耗尽，这张没扣到积分——直接告诉对方额度已耗尽。）"
+    if free_part > 0:
+        image_quota.charge(target_id, free_part)
     job.quota_charged = True
-    log.info("私聊生图额度：%s 今日已用 %d 张", target_id, n)
-    return _quota_balance(target_id, n)
+    job.quota_free_charged = free_part
+    job.quota_balance_charged = need
+    if free_part and need:
+        job.quota_source = "mixed"
+    elif free_part:
+        job.quota_source = "free"
+    else:
+        job.quota_source = "balance"
+    log.info("私聊生图积分：%s %s 模式扣 %d 积分（免费 %d + 余额 %d）",
+             target_id, "Agent" if agent_mode else "API", cost,
+             free_part, need)
+    return _quota_balance(target_id)
 
 
-def _quota_user_line(target_id):
-    """**回执里给用户看的那行**额度（2026-12-06 用户要求）。
-
-    跟 `_quota_balance` 是两件事，别再合并：
-    - `_quota_balance` 是**给模型**的，句子里带「这是刚扣完的实时数，别照本轮
-      开头那行额度说」这种元指令，人看着莫名其妙；
-    - 这行是**直接发给用户**的，只说事实，短、平、不带括号解释。
-
-    普通用户三种状态（2026-12-06 用户从三档文案里挑的）：
-      当天第一张 → 带一句「每天免费 30 张，0 点重置」，把规则讲一次；
-      中间      → 「今日额度 7/30，剩 23 张」；
-      用满      → 「已用满，明天 0 点恢复」。
-    第一张那句只出一次就够了，之后每张都念规则只会刷屏。
-
-    赞助用户（免额名单）只报 `N/∞`，**不解释**——用户原话「不用多说什么多余
-    的话」。`∞` 是唯一不需要维护的写法：上限改成任何数字它都不会过期。
-
-    返回空串 = 这轮不显示：限流总开关被关掉时确实没数可报（跟
-    `private_image_daily_limit` 返回 0 同义），硬写「不限」反而像在卖关子。
-    """
-    from app.core.agents import (private_image_daily_limit,
+def _quota_user_line(target_id, source="", free_amt=0, bal_amt=0):
+    """**回执里给用户看的那行**积分状态（不出现价格）。"""
+    from app.core.agents import (private_image_daily_points,
                                 private_image_quota_whitelist)
-    limit = private_image_daily_limit(QQ_AGENT_ID)
+    limit = private_image_daily_points(QQ_AGENT_ID)
     if limit <= 0:
         return ""
     from app.features.image import quota as image_quota
+    from app.features.image import balance as image_balance
     used = image_quota.used(target_id)
     if str(target_id) in private_image_quota_whitelist(QQ_AGENT_ID):
-        return "今日额度 %d/∞" % used
+        return "今日积分 %d/∞" % used
+    bal = image_balance.get(target_id)
+    free_amt = int(free_amt or 0)
+    bal_amt = int(bal_amt or 0)
+    if source == "mixed":
+        return ("今日免费 %d/%d · 本次扣免费 %d + 余额 %d 积分，余额剩 %d 积分"
+                % (used, limit, free_amt, bal_amt, bal))
+    if source == "balance" or bal_amt > 0:
+        return ("今日免费 %d/%d · 本次扣余额 %d 积分，剩余 %d 积分"
+                % (limit, limit, bal_amt or 1, bal))
+    if bal > 0:
+        if source == "free" and used >= limit:
+            return ("今日免费 %d/%d · 余额 %d 积分（每天免费 %d 积分，先扣免费的；"
+                    "下一张起扣余额）" % (used, limit, bal, limit))
+        return ("今日免费 %d/%d · 余额 %d 积分（每天免费 %d 积分，先扣免费的）"
+                % (used, limit, bal, limit))
     if used >= limit:
-        return "今日额度 %d/%d，已用满，明天 0 点恢复" % (used, limit)
-    if used <= 1:
-        # 扣完就是 1，说明这是今天第一张
-        return "今日额度 %d/%d（每天免费 %d 张，0 点重置）" % (used, limit, limit)
-    return "今日额度 %d/%d，剩 %d 张" % (used, limit, limit - used)
+        return ("今日免费积分已用完，你的额度已耗尽，明天 0 点恢复")
+    return ("今日免费 %d/%d（每天免费 %d 积分，先扣免费的，0 点重置）"
+            % (used, limit, limit))
 
 
-def _quota_balance(target_id, used):
-    """刚扣完额度后那句「现在还剩几张」，拼进提交回执。
-
-    为什么额度行（`agents.image_quota_line`）还不够：它一轮**只算一次**，算的
-    是本轮开跑之前的数。同一轮里连画两张时模型看到的还是那个旧数，而额度闸
-    每次调工具都现读账本——「行说还能画 3 张、工具却拒了」就是这么来的。扣完
-    当下把数写进回执，模型手里就有了和闸同源的最新值。
-
-    限流关掉 / 免额名单里时不返回：那种情况下没数可报，硬加一句「不限量」
-    只会挤掉真正要说的那句「画好会自动发」。
-    """
-    from app.core.agents import (private_image_daily_limit,
-                            private_image_quota_whitelist)
-    limit = private_image_daily_limit(QQ_AGENT_ID)
+def _quota_balance(target_id):
+    """刚扣完积分后给模型的实时数，拼进提交回执。"""
+    from app.core.agents import (private_image_daily_points,
+                                private_image_quota_whitelist)
+    limit = private_image_daily_points(QQ_AGENT_ID)
     if limit <= 0 or str(target_id) in private_image_quota_whitelist(QQ_AGENT_ID):
         return ""
-    return ("（今天私聊额度 %d/%d，**剩 %d 张**，这是刚扣完的实时数，"
-            "别照本轮开头那行额度说。）" % (used, limit, max(0, limit - used)))
+    from app.features.image import quota as image_quota
+    from app.features.image import balance as image_balance
+    used = image_quota.used(target_id)
+    bal = image_balance.get(target_id)
+    free_left = max(0, limit - used)
+    if bal > 0:
+        return ("（今天私聊免费积分 %d/%d，免费剩 %d、余额剩 %d 积分；"
+                "这是刚扣完的实时数，别照本轮开头那行积分说。）"
+                % (used, limit, free_left, bal))
+    return ("（今天私聊积分 %d/%d，**剩 %d 积分**，这是刚扣完的实时数，"
+            "别照本轮开头那行积分说。）" % (used, limit, free_left))
 
 
 # ─── 提交回执：后台直发（2026-10-04 用户拍板）─────────────
@@ -644,10 +683,25 @@ def _qq_receipt(job, target, target_id, source_note="", quota_tail="",
         # **插在第二行**，不是接在末尾：下面那段渠道清单默认 12 行（`receipt_note`
         # 可改），额度挂到最后会掉出屏幕，用户根本看不到。第一行「任务已提交，
         # 前面还有 N 张」是全局最要紧的一句，不能挤——所以让额度站第二。
-        _qline = _quota_user_line(target_id)
-        if _qline:
+        _qline = _quota_user_line(target_id,
+                                  getattr(job, "quota_source", "") or "",
+                                  getattr(job, "quota_free_charged", 0) or 0,
+                                  getattr(job, "quota_balance_charged", 0) or 0)
+        # 赞助/白名单用户才看得到模式切换提示；没资格的人不显示斜杠，
+        # 也不提 Agent 模式（他们默认就是 API）。
+        _hint = ""
+        try:
+            from app.core.agents import private_agent_hint
+            _hint = private_agent_hint(
+                QQ_AGENT_ID, target_id,
+                getattr(job, "quota_agent_mode", False) is True)
+        except Exception:
+            log.exception("生成 Agent 模式提示失败 %s", target_id)
+        _lines = [x for x in (_qline, _hint) if x]
+        if _lines:
             _head, _sep, _rest = receipt.partition("\n")
-            receipt = _head + "\n" + _qline + (("\n" + _rest) if _rest else "")
+            receipt = (_head + "\n" + "\n".join(_lines)
+                       + (("\n" + _rest) if _rest else ""))
     # 三个入口放**最后**：卡片收起来时预览的是第一行，别让链接抢掉「任务已提交」
     # 那句话；点开卡片又能直接点进去（见 `_receipt_links` 的三条规则）。
     _links = _receipt_links(target, target_id)
@@ -973,12 +1027,57 @@ def build_t2i_workflow(skill, prompt, seed, user_text="", key=""):
 
 
 
+def _unwrap_json_tool_prompt(prompt, skill=None, source_image="", seed=None):
+    """模型偶尔把整段 generate_image 参数 JSON 塞进 prompt 参数（漏壳/套壳）。
+
+    2026-12-08 跑图台实录：prompt 是
+    {"skill": "krea2-shanliang", "prompt": "...", "source_image": 1}，
+    结果外层 skill=anima-line 把整段 JSON 当提示词画成乱码。这里拆包并让外层
+    已显式传的参数优先；不像工具参数体的普通文本原样返回。
+    """
+    if not isinstance(prompt, str):
+        return prompt, skill, source_image, seed
+    s = prompt.strip()
+    if not (s.startswith("{") and s.endswith("}")):
+        return prompt, skill, source_image, seed
+    try:
+        obj = json.loads(s)
+    except (ValueError, TypeError):
+        return prompt, skill, source_image, seed
+    if not isinstance(obj, dict):
+        return prompt, skill, source_image, seed
+    allowed = {"tool", "prompt", "skill", "source_image", "seed"}
+    if not set(obj) <= allowed:
+        return prompt, skill, source_image, seed
+    tool = obj.get("tool")
+    if tool is not None and str(tool).strip().lower() != "generate_image":
+        return prompt, skill, source_image, seed
+    inner = obj.get("prompt")
+    if not isinstance(inner, str) or not inner.strip():
+        return prompt, skill, source_image, seed
+    if not ((set(obj) - {"tool", "prompt"}) & {"skill", "source_image", "seed"}):
+        return prompt, skill, source_image, seed
+    if not skill and obj.get("skill"):
+        skill = str(obj["skill"]).strip()
+    if not str(source_image or "").strip():
+        si = obj.get("source_image")
+        if si is True or str(si or "").strip() == "1":
+            source_image = "1"
+        elif si not in (None, "", 0, False):
+            source_image = str(si).strip()
+    if seed is None and obj.get("seed") not in (None, ""):
+        seed = obj.get("seed")
+    log.info("generate_image 参数里套着整段 JSON → 已拆包（skill=%s, seed=%s, source_image=%s）",
+             skill or "-", seed if seed is not None else "-", source_image or "-")
+    return inner, skill, source_image, seed
+
+
 def _generate_image(prompt, skill=None, lora=None, source_image="",
                     denoise=None, seed=None, use_character=None, preset=None,
                     anima_preset=None,
                     _skip_confirm=False, resample_fn=None, user_text="",
                     character="", skip_dup=False, prompt_fix=False,
-                    ratio=None):
+                    ratio=None, landscape=None):
     # `character`（2026-11-06）：大大怪在角色库候选块里挑好的 key，直通
     # `char_loras.apply(key=…)`——有空就不走向量召回 + 大模型判定，省一次调用
     # 也省一个误判点。空串 = 旧行为（走 `match`），这是整套改动的回滚开关。
@@ -1018,6 +1117,10 @@ def _generate_image(prompt, skill=None, lora=None, source_image="",
     # 放大链全是倍率，不改比例。垫图那张**跳过**——i2i 的画布由参考图 +
     # `resolution` 面积档决定，硬改宽高等于把参考图拉成另一个比例（qwen 的脸
     # 会变形）。QQ 对话与工具路径不传，恒 None，行为与从前一致。
+
+    # 漏壳/套壳兜底：prompt 本身是整段工具参数 JSON → 拆出真正的提示词和参数。
+    prompt, skill, source_image, seed = _unwrap_json_tool_prompt(
+        prompt, skill=skill, source_image=source_image, seed=seed)
 
     # 提交前先看一眼：已经中断就别再往 ComfyUI 队列里塞新任务了
     if is_cancelled():
@@ -1424,6 +1527,11 @@ def _generate_image(prompt, skill=None, lora=None, source_image="",
     job, reason = image_jobs.enqueue(target, target_id, workflow, skill,
                                      prompt=prompt, intent=intent, seed=seed,
                                      resample_fn=resample_fn,
+                                     # 显式比例已经改过画布宽高了，不能再让
+                                     # 原话里的「横屏」触发一次 landscape 对调
+                                     # （2026-12-21 跑图台 RS-35 16:9 被翻成 9:16）。
+                                     landscape=(False if (ratio and not is_i2i)
+                                                else landscape),
                                      comfy_down=comfy_down,
                                      i2i_src=i2i_src, i2i_name=uploaded,
                                      anima_draw=anima_draw)

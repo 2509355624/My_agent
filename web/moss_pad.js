@@ -6,10 +6,48 @@
   const STATE_TXT = { empty: '空', queued: '排队中', running: '生成中', done: '完成', error: '失败' };
   const THUMB = '&w=480';
 
+  // 手机浏览器键盘弹起时，visualViewport 会缩小而布局视口不一定变；把可见高度和
+  // 键盘占位写到 CSS 变量，底部生图栏/抽屉就不会被键盘挡住（2026-12-24 手机适配）。
+  function syncViewport() {
+    const vv = window.visualViewport;
+    if (!vv || !vv.height) return;
+    const kb = Math.max(0, window.innerHeight - (vv.height + (vv.offsetTop || 0)));
+    document.documentElement.style.setProperty('--m-vh', vv.height + 'px');
+    document.documentElement.style.setProperty('--m-kb', Math.round(kb) + 'px');
+  }
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', syncViewport);
+    window.visualViewport.addEventListener('scroll', syncViewport);
+  }
+  window.addEventListener('resize', syncViewport);
+  syncViewport();
+
   const pad2 = (n) => String(n).padStart(2, '0');
   const short = (name) => String(name || '').replace(/\.safetensors$/i, '').slice(0, 22);
   const fmtN = (v) => (Math.round(Number(v) * 100) / 100).toString();
   const fmtSecs = (s) => (s === null || s === undefined ? '' : (Math.round(s * 10) / 10) + 's');
+
+  // 底模清单（/api/mosspad/bases）：底部「一次采样底模」下拉要用；各页加载完后
+  // 调 setBases 塞进来。三套底模槽位排布不完全相同（1~3 号槽不同），所以跨底模
+  // 套预设时按 LoRA 文件名重新映射槽位，不按旧槽号硬套。
+  let BASES = [];
+  function setBases(list) { BASES = (list || []).slice(); }
+  function getBases() { return BASES; }
+  function remapLoras(loras, targetBase) {
+    const slots = (targetBase && targetBase.slots) || [];
+    const byName = new Map(slots.map((s) => [String(s.name || ''), s]));
+    const kept = [], dropped = [], seen = new Set();
+    (loras || []).forEach((l) => {
+      if (!l || l.on === false) return;
+      const name = String(l.name || '');
+      const t = name ? byName.get(name) : null;
+      if (!t || seen.has(t.slot)) { if (name) dropped.push(name); return; }
+      seen.add(t.slot);
+      kept.push({ slot: t.slot, name: t.name,
+        strength: (l.strength === undefined || l.strength === null) ? t.strength : l.strength });
+    });
+    return { loras: kept, dropped: dropped };
+  }
 
   function el(tag, attrs, ...kids) {
     const node = document.createElement(tag);
@@ -66,7 +104,7 @@
 
   // ─── 卡片 ───────────────────────────────────────────────
   function sigOf(c) {
-    return [c.state, c.rev, c.error, c.secs, c.seed].join('|');
+    return [c.state, c.rev, c.error, c.secs, c.seed, c.is_cover ? 1 : 0].join('|');
   }
 
   function card(cid, c, hooks, keep) {
@@ -78,6 +116,8 @@
     const head = el('header', null,
       el('span', { class: 'no', text: pad2(c.idx || c.no) }),
       el('span', { class: 'badge s-' + st, text: STATE_TXT[st] || st }),
+      c.origin_no ? el('span', { class: 'from', title: '归档前是生图页的 ' + c.origin_no + ' 号',
+        text: '原' + c.origin_no + '号' }) : null,
       el('span', { class: 'seed', text: c.seed === null || c.seed === undefined ? '' : 'seed ' + c.seed }),
       el('span', { class: 'secs', text: fmtSecs(c.secs) }));
 
@@ -89,14 +129,34 @@
         : (st === 'empty' ? (c.base ? '空位 · 可以重跑' : '空位 · 点「跑这张」')
           : '生成中…') });
 
+    // 2026-12-20 按钮压缩：字改成最短的（重跑 / 改词 / 复制），配合 css 的小号
+    // 内边距，一排能放下 7 个按钮还不撑大卡片；完整说明放 title。
     const btnRerun = el('button', { class: 'btn', type: 'button',
-      text: c.base ? '换种子重跑' : '跑这张' });
-    const btnEdit = el('button', { class: 'btn', type: 'button', text: '改画面词' });
-    const btnCopy = el('button', { class: 'btn', type: 'button', text: '复制词',
+      text: c.base ? '重跑' : '跑这张',
+      title: c.base ? '换种子重跑这一格' : '用当前画风跑这张' });
+    const btnEdit = el('button', { class: 'btn', type: 'button', text: '改词',
+      title: '改画面词 / 提示词' });
+    const btnCopy = el('button', { class: 'btn', type: 'button', text: '复制',
       title: '复制这一格的提示词' });
-    const btnDel = el('button', { class: 'btn danger', type: 'button', text: '删除' });
-    const foot = el('footer', null, btnRerun, btnEdit, btnCopy,
-      hooks.extra ? hooks.extra(c) : null, btnDel);
+    const btnDel = el('button', { class: 'btn danger', type: 'button', text: '删除',
+      title: '删掉这一格' });
+    const ro = !!hooks.readonly;          // 水印作品：只能看图和删页，不能重画/改词
+    // 手机端主操作只留「重跑 / 改词 / ⋯ 更多」，复制、扩展、预设、存画风、删除收进底部操作表；
+    // 桌面端 .more-btn 隐藏、.card-more display:contents，按钮顺序和原来完全一样。
+    const btnMore = el('button', { class: 'btn more-btn', type: 'button', text: '⋯ 更多',
+      title: '更多操作', 'aria-label': '更多操作' });
+    const moreExtra = (!ro && hooks.extra) ? hooks.extra(c) : null;
+    const moreBox = el('div', { class: 'card-more' },
+      el('div', { class: 'm-more-head' },
+        el('span', { text: '更多操作' }),
+        el('button', { class: 'btn ghost tiny', type: 'button', text: '收起',
+          onclick: () => root.classList.remove('show-more') })),
+      ro ? null : btnCopy, moreExtra, btnDel);
+    const moreBg = el('div', { class: 'card-more-bg',
+      onclick: () => root.classList.remove('show-more') });
+    btnMore.onclick = () => root.classList.add('show-more');
+    const foot = el('footer', null,
+      ro ? null : btnRerun, ro ? null : btnEdit, ro ? btnCopy : null, btnMore, moreBox);
 
     const ta = el('textarea', { rows: 4, placeholder: '这一格的画面提示词', spellcheck: false });
     ta.value = keep ? keep.p : (c.prompt || '');
@@ -109,7 +169,7 @@
 
     const styleP = el('p', { class: 'style', title: loraTitle(c.loras), text: c.style || '' });
     const errP = st === 'error' && c.error ? el('p', { class: 'err', text: c.error }) : null;
-    root.append(...[head, media, styleP, errP, foot, panel].filter(Boolean));
+    root.append(...[head, media, styleP, errP, foot, moreBg, ro ? null : panel].filter(Boolean));
     if (keep) root.classList.add('editing');
 
     async function run(prompt, seed) {
@@ -117,14 +177,15 @@
       // 和输入栏那套参数跑——这正是「换画风重画这一页」的用法。
       const st = c.base
         ? { base: c.base, loras: c.loras, width: c.width, height: c.height,
-            steps: c.steps, cfg: c.cfg }
+            steps: c.steps, cfg: c.cfg, hires: c.hires }
         : (hooks.styleOf ? hooks.styleOf() : null);
       if (!st || !st.base) { toast('先选一个画风', 'err'); return; }
       root.classList.add('busy');
       try {
         const d = await api('/api/mosspad/gen', { method: 'POST', body: {
           col: cid, no: c.no, prompt: prompt, base: st.base, loras: st.loras,
-          width: st.width, height: st.height, steps: st.steps, cfg: st.cfg, seed: seed } });
+          width: st.width, height: st.height, steps: st.steps, cfg: st.cfg,
+          hires: st.hires, seed: seed } });
         hooks.onCard && hooks.onCard(d.card);
       } catch (e) { toast(e.message, 'err'); }
       finally { root.classList.remove('busy'); }
@@ -233,6 +294,7 @@
       const done = (v) => {
         if (settled) return;
         settled = true;
+        if (dlg.contains(document.activeElement)) document.activeElement.blur(); // 别把焦点还给打开它的按钮
         if (dlg.open) dlg.close();
         dlg.remove();
         resolve(v);
@@ -256,13 +318,20 @@
       const done = (v) => {
         if (settled) return;
         settled = true;
+        if (dlg.contains(document.activeElement)) document.activeElement.blur(); // 别把焦点还给打开它的按钮
         if (dlg.open) dlg.close();
         dlg.remove();
         resolve(v);
       };
       cancel.onclick = () => done(null);
       ok.onclick = () => done(inp.value);
-      inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') ok.click(); });
+      // 回车提交必须拦掉默认动作：弹窗关掉后焦点会回到「扩展/改名」按钮上，
+      // 同一次回车会再点它一次，把命名弹窗重新打开（2026-12-20 站主报的 bug）。
+      inp.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' || e.isComposing) return;   // 输入法选字中的回车不算提交
+        e.preventDefault();
+        ok.click();
+      });
       dlg.addEventListener('close', () => done(null));
       openDlg(dlg);
       inp.select();
@@ -272,6 +341,8 @@
   /** 画风选择弹窗：点「选择该画风」选中并自动退出。 */
   // 选画风：铺满整页的画布，图够大才看得清线条和上色；顶部可按底模筛。
   // opts.onDel：给了才在每张图上带一个删除按钮（画风库页面用）。
+  // opts.onChange：改名 / 收藏后会回调一次（参数是服务端回来的最新画风对象），
+  //               调用方据此刷新自己页面上的画风名。
   function stylePicker(current, onPick, baseLabel, bases, opts) {
     opts = opts || {};
     const grid = el('div', { class: 'grid' });
@@ -287,25 +358,67 @@
 
     let all = [];
     let only = 'all';
+    const curId = current && current.id;
+
+    const changed = (s) => { if (opts.onChange) opts.onChange(s); };
+
+    async function toggleFav(s) {
+      try {
+        const d = await api('/api/mosspad/styles/' + s.id, { method: 'PATCH',
+          body: { fav: !s.fav } });
+        Object.assign(s, d.style);
+        changed(s);
+        toast(s.fav ? '已收藏「' + s.name + '」' : '已取消收藏「' + s.name + '」');
+        paintChips();
+        paint();
+      } catch (e) { toast(e.message, 'err'); }
+    }
+
+    async function rename(s) {
+      const name = await nameDlg('给这个画风改个名字', s.name, '保存');
+      if (name === null) return;
+      const nm = name.replace(/\s+/g, ' ').trim();
+      if (!nm || nm === s.name) return;
+      try {
+        const d = await api('/api/mosspad/styles/' + s.id, { method: 'PATCH',
+          body: { name: nm } });
+        Object.assign(s, d.style);
+        changed(s);
+        toast('已改名为「' + s.name + '」');
+        paint();
+      } catch (e) { toast(e.message, 'err'); }
+    }
 
     function paint() {
-      const list = all.filter((s) => only === 'all' || s.base === only);
+      // 收藏按底模筛也叠着用；「画风库全部」里收藏的排最前
+      let list = all.filter((s) => only === 'all' || (only === 'fav' ? s.fav : s.base === only));
+      if (only === 'all') list = list.slice().sort((a, b) => (b.fav ? 1 : 0) - (a.fav ? 1 : 0));
       count.textContent = list.length + ' 个';
       grid.replaceChildren();
       if (!list.length) {
-        grid.append(el('p', { class: 'hint', text: '画风库还是空的，先去画风库存一个' }));
+        grid.append(el('p', { class: 'hint', text: only === 'fav'
+          ? '还没有收藏的画风 · 点图片右上角的 ☆ 就能收藏'
+          : '画风库还是空的，先去画风库存一个' }));
         return;
       }
       list.forEach((s) => {
-        const item = el('div', { class: 'item' + (current && current.id === s.id ? ' on' : '') });
+        const item = el('div', { class: 'item' + (curId === s.id ? ' on' : '') });
         item.append(el('button', {
           class: 'pick', type: 'button', title: loraTitle(s.loras),
           onclick: () => { onPick(s); dlg.close(); } },
         el('img', { src: s.cover, alt: '', loading: 'lazy' }),
         el('span', { class: 'nm', text: (baseLabel ? baseLabel(s.base) + ' · ' : '') + s.name }),
         el('span', { class: 'cta', text: '点这张选它' })));
+        const acts = el('div', { class: 'acts' },
+          el('button', { class: 'act star' + (s.fav ? ' on' : ''), type: 'button',
+            title: s.fav ? '取消收藏' : '收藏这个画风',
+            'aria-label': s.fav ? '取消收藏' : '收藏这个画风', 'aria-pressed': s.fav ? 'true' : 'false',
+            text: s.fav ? '★' : '☆', onclick: () => toggleFav(s) }),
+          el('button', { class: 'act rename', type: 'button', title: '重命名这个画风',
+            'aria-label': '重命名这个画风', text: '✎', onclick: () => rename(s) }));
         if (opts.onDel) {
-          item.append(el('button', { class: 'del', type: 'button', title: '删除这个画风', text: '✕',
+          acts.append(el('button', { class: 'act del', type: 'button', title: '删除这个画风',
+            'aria-label': '删除这个画风', text: '✕',
             onclick: async () => {
               const ok = await confirmDlg('删除这个画风？',
                 '只删画风库里的登记和封面，已经存下来的图不受影响。', '删除');
@@ -313,16 +426,20 @@
               try {
                 await opts.onDel(s);
                 all = all.filter((x) => x.id !== s.id);
+                paintChips();
                 paint();
               } catch (e) { toast(e.message, 'err'); }
             } }));
         }
+        item.append(acts);
         grid.append(item);
       });
     }
 
     function paintChips() {
+      const favN = all.filter((s) => s.fav).length;
       const arr = [];
+      arr.push({ id: 'fav', label: (favN ? '★ 我的收藏 · ' + favN : '★ 我的收藏') });
       arr.push({ id: 'all', label: '画风库全部' });
       (bases || []).forEach((b) => arr.push({ id: b.id, label: baseLabel ? baseLabel(b.id) : b.id }));
       chips.replaceChildren();
@@ -353,12 +470,16 @@
     dlg.addEventListener('close', () => dlg.remove());
     openDlg(dlg);
 
-    let source = 'cards';                // cards / style / cols
+    let source = 'cards';                // cards / spaces / style / cols
     let baseOnly = 'all';
     let colId = '';
+    let spId = '';                       // 预设空间选择
     let styles = [];
     let cols = [];                       // [{id, name, count}]
+    let spaces = [];                     // 预设空间 [{id, name, source_no, count}]
     let cards = {};                      // colId -> 卡片
+    const spaceList = () => spaces.filter((x) => x.id !== o.cid);
+    const spaceName = (sp) => '预设 ' + (sp.source_no || '?') + ' 号';
 
     const tile = (img, cap, pick, title) => el('div', { class: 'item' },
       el('button', { class: 'pick', type: 'button', title: title || '',
@@ -381,13 +502,19 @@
     function paintChips() {
       srcChips.replaceChildren();
       [['cards', '本集卡片 · ' + (o.ownCards || []).length],
+       ['spaces', '预设空间 · ' + spaceList().length],
        ['style', '画风库'], ['cols', '作品集 · 页']].forEach(([id, label]) =>
         srcChips.append(el('button', {
           class: 'chip' + (source === id ? ' on' : ''), type: 'button', text: label,
           onclick: () => { source = id; paint(); } })));
       subChips.replaceChildren();
       subChips.hidden = source === 'cards';
-      if (source === 'style') {
+      if (source === 'spaces') {
+        spaceList().forEach((sp) => subChips.append(el('button', {
+          class: 'chip' + (spId === sp.id ? ' on' : ''), type: 'button',
+          text: spaceName(sp) + ' · ' + sp.count + ' 张',
+          onclick: () => { spId = sp.id; paint(); } })));
+      } else if (source === 'style') {
         [{ id: 'all', label: '画风库全部' }].concat(
           (o.bases || []).map((b) => ({ id: b.id, label: o.baseLabel ? o.baseLabel(b.id) : b.id })))
           .forEach((c) => subChips.append(el('button', {
@@ -412,7 +539,31 @@
           return;
         }
         list.forEach((c) => grid.append(tile(c.src,
-          '第 ' + pad2(c.idx || c.no) + ' 格 · ' + (c.style || ''), () => o.onCard(c), c.prompt)));
+          c.cap || ('第 ' + pad2(c.idx || c.no) + ' 格 · ' + (c.style || '')), () => o.onCard(c), c.prompt)));
+        return;
+      }
+      if (source === 'spaces') {
+        const list = spaceList();
+        count.textContent = '';
+        if (!list.length) {
+          grid.append(el('p', { class: 'hint', text: '还没有别的预设空间可以对比' }));
+          return;
+        }
+        if (!spId || !list.some((x) => x.id === spId)) spId = list[0].id;
+        const sp = list.find((x) => x.id === spId);
+        loadCol(spId).then(() => {
+          if (source !== 'spaces' || !dlg.open) return;
+          const cs = (cards[spId] || []).filter((c) => c.img);
+          count.textContent = cs.length + ' 张';
+          grid.replaceChildren();
+          if (!cs.length) {
+            grid.append(el('p', { class: 'hint', text: '这个预设空间还没有出过图' }));
+            return;
+          }
+          cs.forEach((c) => grid.append(tile(imgOf(spId, c.no, c.rev),
+            spaceName(sp) + ' · 第 ' + pad2(c.idx || c.no) + ' 格',
+            () => o.onCard({ cid: spId, no: c.no, idx: c.idx || c.no }), c.prompt)));
+        }).catch((e) => toast(e.message, 'err'));
         return;
       }
       if (source === 'style') {
@@ -460,6 +611,10 @@
       if (!colId && cols.length) colId = cols[0].id;
       paint();
     }).catch(() => {});
+    api('/api/mosspad/preset-spaces').then((d) => {
+      spaces = d.spaces || [];
+      paint();
+    }).catch(() => {});
     paint();
   }
 
@@ -468,7 +623,7 @@
   function lightbox() {
     if (lb) return lb;
     const st = { items: [], i: 0, cmp: false, styles: null, onCmp: null, bases: null,
-      cards: null, cid: null };
+      cards: null, cid: null, spaces: null, spaceNo: 0 };
 
     const mainImg = el('img', { alt: '' });
     const mainCap = el('span', { class: 'cap' });
@@ -556,6 +711,16 @@
       });
     }
 
+    // 预设空间列表：对比图/大图上写明「来自 N 号预设」，跨空间对比才分得清
+    function loadSpaces() {
+      if (st.spaces) return Promise.resolve(st.spaces);
+      return api('/api/mosspad/preset-spaces').then((d) => {
+        st.spaces = d.spaces || [];
+        return st.spaces;
+      });
+    }
+    const spaceOf = (cid) => (st.spaces || []).find((x) => x.id === cid);
+
     // 统一解析成一张图的地址 + 说明；一律用原图，不用缩略图
     function refView(ref) {
       const r = parseRef(ref);
@@ -566,8 +731,11 @@
       }
       if (r.kind === 'page') {
         if (!r.cid || !r.no) return null;
+        const sp = spaceOf(r.cid);
+        const srcName = sp ? ('预设 ' + (sp.source_no || '?') + ' 号')
+          : (r.cid.indexOf('ps_') === 0 ? r.cid : colName(r.cid));
         return { src: imgOf(r.cid, r.no),
-                 cap: colName(r.cid) + ' · 第 ' + pad2(pageIdxOf(r.cid, r.no)) + ' 格' };
+                 cap: srcName + ' · 第 ' + pad2(pageIdxOf(r.cid, r.no)) + ' 格' };
       }
       const s = styleById(r.id);
       if (!s) return null;
@@ -588,14 +756,16 @@
     }
 
     function addSlot() {
-      Promise.all([loadStyles(), loadCards(), loadCols()]).then(() => {
+      Promise.all([loadStyles(), loadCards(), loadCols(), loadSpaces()]).then(() => {
         const ids = curCmp();
         const it = st.items[st.i] || {};
         // 本集卡片来源：已经出图、不是当前这张、也没加过的
         const cand = (st.cards || [])
           .filter((c) => c.img && c.no !== it.no && ids.indexOf('card:' + c.no) < 0)
           .map((c) => ({ cid: st.cid, no: c.no, idx: c.idx || c.no, src: c.img,
-                         style: c.style, prompt: c.prompt }));
+                         style: c.style, prompt: c.prompt,
+                         cap: (st.spaceNo ? ('预设 ' + st.spaceNo + ' 号 · ') : '') +
+                           '第 ' + pad2(c.idx || c.no) + ' 格' }));
         comparePicker({
           cid: st.cid,
           ownNo: it.no,
@@ -648,7 +818,7 @@
       if (!it) return;
       mainImg.src = it.src;
       mainCap.textContent = it.label || '';
-      title.textContent = it.no ? '第 ' + pad2(it.idx || it.no) + ' 格' : '大图';
+      title.textContent = it.title || (it.no ? '第 ' + pad2(it.idx || it.no) + ' 格' : '大图');
       dlg.classList.toggle('cmp', !!st.cmp);
       slots.hidden = !st.cmp;
       paintSlots();
@@ -661,6 +831,22 @@
     };
     prev.onclick = () => show(st.i - 1);
     next.onclick = () => show(st.i + 1);
+    // 手机单图模式：左右滑动切上一张/下一张；对比模式交给横向滚动，不抢手势。
+    let tx = 0, ty = 0, tracking = false;
+    body.addEventListener('touchstart', (e) => {
+      if (st.cmp || e.touches.length !== 1) return;
+      tracking = true;
+      tx = e.touches[0].clientX; ty = e.touches[0].clientY;
+    }, { passive: true });
+    body.addEventListener('touchend', (e) => {
+      if (!tracking || st.cmp || !e.changedTouches.length) return;
+      tracking = false;
+      const dx = e.changedTouches[0].clientX - tx;
+      const dy = e.changedTouches[0].clientY - ty;
+      if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+        show(st.i + (dx < 0 ? 1 : -1));
+      }
+    }, { passive: true });
     toggle.onchange = () => {
       st.cmp = toggle.checked;
       // 记住上次开没开对比，下次点开大图直接是这个状态
@@ -669,6 +855,7 @@
         loadStyles().then(paint).catch(() => paint());
         loadCards().then(paint).catch(() => {});
         loadCols().then(paint).catch(() => {});
+        loadSpaces().then(paint).catch(() => {});
       } else paint();
     };
     dlg.addEventListener('keydown', (e) => {
@@ -686,7 +873,9 @@
         st.onCmp = opts.onCmp || null;
         st.bases = opts.bases || null;
         st.cid = opts.cid || null;
+        st.spaceNo = opts.spaceNo || 0;
         st.cols = null;
+        st.spaces = null;
         st.cmp = !!opts.cmp;
         if (opts.cmp === undefined) {
           try { st.cmp = localStorage.getItem('mosspad.cmp') === '1'; } catch (e) { st.cmp = false; }
@@ -695,6 +884,7 @@
         // 画风 / 卡片列表都是异步的：读到再画一次，否则打开就是空的对比槽
         loadStyles().then(paint).catch(() => {});
         loadCards().then(paint).catch(() => {});
+        loadSpaces().then(paint).catch(() => {});
         paint();
         if (!dlg.open) dlg.showModal();
       },
@@ -764,72 +954,201 @@
     if (!key) return null;
     try {
       const v = JSON.parse(localStorage.getItem(PARAM_KEY + key) || 'null');
-      return v && (v.width || v.height || v.steps || v.cfg) ? v : null;
+      return v && (v.width || v.height || v.steps || v.cfg || v.hires) ? v : null;
     } catch (e) { return null; }        // 隐私模式下 localStorage 不可用，忽略
   }
 
-  function params() {
+  function params(conf) {
+    conf = conf || {};
     const w = el('input', { type: 'number', min: 256, max: 4096, step: 8 });
     const h = el('input', { type: 'number', min: 256, max: 4096, step: 8 });
     const st = el('input', { type: 'number', min: 1, max: 100 });
     const cf = el('input', { type: 'number', min: 0, max: 20, step: 0.1 });
     const sd = el('input', { class: 'sd', type: 'text', inputMode: 'numeric', placeholder: 'seed（空 = 随机）' });
-    const root = el('div', { class: 'params' },
-      el('label', null, '尺寸', w, '×', h),
-      el('label', null, '步数', st),
-      el('label', null, 'CFG', cf),
-      sd);
+    // 二次采样（2026-12-19 站主要求，MOSS 跑图台画风库测试用）：可开关，
+    // 开了第二段默认 15 步、潜空间 ×1.2，第二段底模 官方 / YUME / Realskin 三选一。
+    // 跟尺寸 / 步数 / CFG 一样按底模各存一份；老记录没有 hires 字段按默认关。
+    const hiOn = el('input', { type: 'checkbox', class: 'hi-on' });
+    const hiSt = el('input', { type: 'number', min: 1, max: 100, title: '二次采样步数' });
+    const hiMo = el('select', { class: 'hi-mo', title: '二次采样用的底模' });
+    const hiBox = el('span', { class: 'hires' },
+      el('label', null, hiOn, '二次采样'),
+      el('label', null, '步数', hiSt),
+      el('label', null, '模型', hiMo));
+    // 一次采样底模（2026-12-20）：只在画风库 / 作品集开放；预设空间继续用
+    // 锁死的预设底模（不传 baseSwitch，就不渲染这个下拉）。
+    const bsMo = conf.baseSwitch
+      ? el('select', { class: 'bs-mo', title: '一次采样用的底模' }) : null;
+    const bsBox = bsMo
+      ? el('label', { class: 'bsel', title: '一次采样用的底模' }, '一次采样底模', bsMo) : null;
+    const root = el('div', { class: 'params' }, bsBox,
+      el('label', { class: 'p-size' }, '尺寸', w, '×', h),
+      el('label', { class: 'p-steps' }, '步数', st),
+      el('label', { class: 'p-cfg' }, 'CFG', cf),
+      sd, hiBox);
     const num = (i) => { const v = parseFloat(i.value); return isNaN(v) ? null : v; };
-    let curKey = '';
+    let curKey = '', curBase = '';
+    const syncBaseOptions = () => {
+      if (!bsMo) return;
+      const list = getBases();
+      if (!list.length) return;
+      const sig = list.map((b) => b.id + ':' + (b.label || '')).join('|');
+      if (bsMo.dataset.bsig === sig) return;
+      bsMo.dataset.bsig = sig;
+      bsMo.replaceChildren(...list.map((b) => el('option',
+        { value: b.id, text: b.label || b.id })));
+    };
+    const syncHi = () => {
+      hiSt.disabled = !hiOn.checked;
+      hiMo.disabled = !hiOn.checked;
+      hiBox.classList.toggle('on', hiOn.checked);
+    };
     const save = () => {
       if (!curKey) return;
-      const v = { width: num(w), height: num(h), steps: num(st), cfg: num(cf) };
+      const v = { width: num(w), height: num(h), steps: num(st), cfg: num(cf),
+        hires: { on: hiOn.checked, steps: num(hiSt) || 15, model: hiMo.value || 'rs' } };
       try { localStorage.setItem(PARAM_KEY + curKey, JSON.stringify(v)); } catch (e) { /* 隐私模式 */ }
     };
-    [w, h, st, cf].forEach((i) => i.addEventListener('change', save));
+    [w, h, st, cf, hiSt].forEach((i) => i.addEventListener('change', save));
+    hiOn.addEventListener('change', () => { syncHi(); save(); });
+    hiMo.addEventListener('change', save);
+    if (bsMo) {
+      syncBaseOptions();
+      bsMo.disabled = true;            // 还没选画风 / 底模时先别点，等 params.set 启用
+      bsMo.addEventListener('change', () => {
+        const want = bsMo.value;
+        if (!want || want === curBase) return;
+        save();                         // 旧底模的尺寸/步数/CFG 先存回旧 key
+        if (typeof conf.onBase === 'function') conf.onBase(want, curBase);
+      });
+    }
     return {
       root,
-      set(d) {
+      set(d, opt) {
         curKey = d.id || '';
-        const saved = savedParams(curKey);
+        curBase = d.id || '';
+        if (bsMo) {
+          syncBaseOptions();
+          const ok = Array.from(bsMo.options).some((o) => o.value === curBase);
+          if (ok) bsMo.value = curBase;
+          bsMo.disabled = !ok;
+        }
+        // 选项由后端 /api/mosspad/bases 的 hires 带下来；老后端没这字段时
+        // 退回三选一写死名单，界面不至于空下拉。
+        const hi = d.hires || {};
+        const opts = hi.options || [{ id: 'qunyou', label: '官方' },
+          { id: 'yume', label: 'YUME' }, { id: 'rs', label: 'Realskin' }];
+        if (!hiMo.options.length) {
+          opts.forEach((o) => hiMo.append(el('option', { value: o.id, text: o.label })));
+        }
+        // opt.seed：预设空间第一次进时按空间锁的预设参数打底，不套用全局那套偏好
+        const saved = (opt && opt.seed) ? null : savedParams(curKey);
         const v = saved || d;
         w.value = v.width || '';
         h.value = v.height || '';
         st.value = v.steps || '';
         cf.value = (v.cfg === null || v.cfg === undefined) ? '' : v.cfg;
+        const hv = v.hires || hi.default || { on: false, steps: 15, model: 'rs' };
+        hiOn.checked = !!hv.on;
+        hiSt.value = hv.steps || 15;
+        hiMo.value = hv.model || 'rs';
+        if (!hiMo.value && hiMo.options.length) hiMo.value = hiMo.options[0].value;
+        syncHi();
         if (!saved) save();              // 这个底模第一次进，把它的模板值当默认落一份
       },
       get() {
         save();                          // 点生图时再落一遍，免得只改没失焦就丢了
         return { width: num(w), height: num(h), steps: num(st), cfg: num(cf),
-          seed: sd.value.trim() || null };
+          seed: sd.value.trim() || null,
+          hires: { on: hiOn.checked, steps: num(hiSt) || 15, model: hiMo.value || 'rs' } };
       },
     };
   }
 
-  /** 底部输入栏：`top` 是提示词上面那一行（画风条 / LoRA 面板）。 */
-  function composer(top, onSubmit) {
+  /** 底部输入栏：`top` 是提示词上面那一行（画风条 / LoRA 面板）。
+   * 桌面端保持原样（.sheet/.sheet-body display:contents 拆平）；手机端收成
+   * 底部迷你栏 + 可上滑的底部抽屉，参数和 LoRA 进抽屉里，不再占满屏幕。 */
+  function composer(top, onSubmit, conf) {
     const ta = el('textarea', { rows: 3, spellcheck: false,
       placeholder: '提示词：英文 tag 或自然句子' });
-    const prm = params();
+    const prm = params(conf || {});
     const btn = el('button', { class: 'btn primary go', type: 'button', text: '生图' });
-    const root = el('section', { class: 'composer' }, top, ta,
-      el('div', { class: 'bar' }, prm.root, btn));
+    const isStyleTop = !!(top && top.classList && top.classList.contains('stylebar'));
+    const mStyle = top ? el('button', {
+      class: 'm-style', type: 'button',
+      text: isStyleTop ? '画风' : (top.tagName === 'DETAILS' ? 'LoRA / 参数' : '设置'),
+      title: isStyleTop ? '选择画风' : '展开设置',
+    }) : null;
+    const mPrompt = el('button', { class: 'm-prompt', type: 'button', text: '写提示词…' });
+    const mGo = el('button', { class: 'btn primary m-go', type: 'button', text: '生图' });
+    const closeBtn = el('button', { class: 'btn ghost m-close', type: 'button', text: '收起' });
+    const sheetBg = el('div', { class: 'sheet-bg' });
+    const sheet = el('div', { class: 'sheet' },
+      el('div', { class: 'm-sheet-head' },
+        el('span', { text: isStyleTop ? '提示词与参数' : '生成设置' }),
+        el('span', { class: 'spacer' }), closeBtn),
+      el('div', { class: 'sheet-body' },
+        top, ta, el('div', { class: 'bar' }, prm.root, btn)));
+    const mbar = el('div', { class: 'm-bar' }, mStyle, mPrompt, mGo);
+    const root = el('section', { class: 'composer' }, mbar, sheetBg, sheet);
+    const openSheet = (focus) => {
+      root.classList.add('open');
+      if (focus) setTimeout(() => { try { ta.focus(); } catch (e) { /* 旧内核 */ } }, 60);
+    };
+    const closeSheet = () => { root.classList.remove('open'); };
+    const syncPromptLabel = () => {
+      const v = ta.value.trim();
+      mPrompt.textContent = v ? v.slice(0, 36) : '写提示词…';
+      mPrompt.classList.toggle('has', !!v);
+    };
+    mPrompt.onclick = () => openSheet(true);
+    closeBtn.onclick = closeSheet;
+    sheetBg.onclick = closeSheet;
+    if (mStyle) {
+      mStyle.onclick = () => {
+        if (isStyleTop) {
+          top.click();               // 手机上直接开选画风弹窗，不用先展开抽屉
+        } else {
+          openSheet(false);
+          if (top.tagName === 'DETAILS') top.open = true;
+        }
+      };
+      const sum = top.querySelector && top.querySelector('.sum');
+      if (sum) {
+        const sync = () => {
+          const t = (sum.textContent || '').trim();
+          if (t) mStyle.textContent = t;
+        };
+        if (window.MutationObserver) {
+          new MutationObserver(sync).observe(sum,
+            { childList: true, characterData: true, subtree: true });
+        }
+        sync();
+      }
+    }
+    ta.addEventListener('input', syncPromptLabel);
     const submit = async () => {
       const prompt = ta.value.trim();
-      if (!prompt) { toast('先写提示词', 'err'); ta.focus(); return; }
-      btn.disabled = true;
+      if (!prompt) { toast('先写提示词', 'err'); openSheet(true); ta.focus(); return; }
+      btn.disabled = true; mGo.disabled = true;
       try {
         await onSubmit(Object.assign({ prompt: prompt }, prm.get()));
         ta.value = '';
+        syncPromptLabel();
+        closeSheet();
       } catch (e) { toast(e.message, 'err'); }
-      finally { btn.disabled = false; }
+      finally { btn.disabled = false; mGo.disabled = false; }
     };
     btn.onclick = submit;
+    mGo.onclick = () => {
+      if (!ta.value.trim()) { openSheet(true); return; }
+      submit();
+    };
     ta.addEventListener('keydown', (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); submit(); }
     });
-    return { root, ta, params: prm, button: btn };
+    syncPromptLabel();
+    return { root, ta, params: prm, button: btn, open: openSheet, close: closeSheet };
   }
 
   /** 有卡片在排队 / 在画时才轮询，跑完自己停。 */
@@ -849,5 +1168,6 @@
   }
 
   window.MossPad = { el, api, toast, pad2, short, loraTitle, card, renderCards,
-    confirmDlg, nameDlg, stylePicker, lightbox, loraPanel, params, composer, poller };
+    confirmDlg, nameDlg, stylePicker, lightbox, loraPanel, params, composer, poller,
+    setBases, getBases, remapLoras };
 })();

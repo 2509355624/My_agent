@@ -73,7 +73,7 @@ from app.features.image import out as image_out
 from app.features.chat.agent import run_agent_stream, tail_tokens
 from app.features.chat.agent_prompt import build_stable_prompt
 from app.config import (
-    BASE_DIR, QQ_AGENT_ID, QQ_BOT_NAME, QQ_BLACKLIST_USERS,
+    BASE_DIR, QQ_AGENT_ID, QQ_AGENT_MODE_ID, QQ_BOT_NAME, QQ_BLACKLIST_USERS,
     QQ_CONTEXT_MAX_CHARS, QQ_CONTEXT_MESSAGES,
     QQ_DEBOUNCE_SECONDS, QQ_GROUP_AT_ONLY, QQ_GROUP_KEYWORDS,
     QQ_LONG_REPLY_CARD_CHARS, QQ_LONGTERM_MEMORY, QQ_MAX_CONCURRENCY,
@@ -182,12 +182,28 @@ def _session_prompt_agent(session_key):
              .get("session_prompt_agents") or {})
     except Exception:
         return ""
-    aid = str(m.get(session_key) or "").strip()
-    if not aid or aid == QQ_AGENT_ID:
-        return ""
-    if agent_store.safe_agent_id(aid) is None:
-        return ""
-    return aid
+    aid = str(m.get(session_key) or "").strip() if isinstance(m, dict) else ""
+    if aid and aid != QQ_AGENT_ID and agent_store.safe_agent_id(aid):
+        return aid
+    # 私聊 Agent 模式：白名单/赞助资格 + 本人发过 /agent 才走独立助手；
+    # 默认是 API 模式（见 app/features/image/agent_mode.py）。
+    if session_key.startswith("private_"):
+        uid = session_key.split("_", 1)[1]
+        try:
+            from app.features.image import agent_mode
+            if (agent_store.is_private_agent_user(QQ_AGENT_ID, uid)
+                    and agent_mode.active(uid)):
+                return QQ_AGENT_MODE_ID
+        except Exception:
+            pass
+    return ""
+
+
+def _history_hard_turns(run_agent, session_key):
+    """私聊 Agent 模式不按 6 轮硬裁，走 30K token 预算 + 缓存感知压缩。"""
+    if run_agent == QQ_AGENT_MODE_ID and session_key.startswith("private_"):
+        return 0
+    return QQ_BOT_TURNS
 
 
 def _session_system_prompt(session_key):
@@ -346,9 +362,9 @@ def _ensure_system_prompt(session_key):
     head, aid = _session_head(session_key, aid)
     keep = [m for m in load_history(aid, session_key)
             if m.get("role") != "system"]
-    # 走硬裁（2026-11-26）：这里是最常见的落盘点，不传就会把胖历史原样写回去
     save_history([{"role": "system", "content": head}] + keep,
-                 aid, session_key, hard_turns=QQ_BOT_TURNS)
+                 aid, session_key,
+                 hard_turns=_history_hard_turns(aid, session_key))
 
 
 def _sync_session_head(session_key, aid):
@@ -370,7 +386,8 @@ def _sync_session_head(session_key, aid):
     keep = [m for m in load_history(aid, session_key)
             if m.get("role") != "system"]
     save_history([{"role": "system", "content": head}] + keep,
-                 aid, session_key, hard_turns=QQ_BOT_TURNS)
+                 aid, session_key,
+                 hard_turns=_history_hard_turns(aid, session_key))
     log.info("[head] %s 的 system 头已重写（%d 字）→ 这条会话前缀缓存作废，"
              "下一轮按全价重读", session_key, len(head))
     return True
@@ -439,6 +456,52 @@ def _ledger_note(blocks, limit=None, max_items=None):
         return ""
     return ("[账本] 被引这张图当初真实用过的提示词（编号查到的，比看图重编准；"
             "要复刻或改这张就以它为准）：\n" + "\n".join(lines))
+
+
+_LAST_PROMPT_LIMIT = 6000
+
+
+def _last_image_note(target, target_id, limit=None):
+    """把本会话上一张成功出图的真实原词附给私聊 Agent。
+
+    1379675234（2026-12-24）：用户只说「夕阳更明显，只改光线，其他不要动」，
+    历史被压缩后模型手里没有原词，于是按摘要重写了一整段，服装/姿势/构图全漂。
+    每轮现取现用（走 extra_context，不写回 history），要求局部修改时以它为
+    底稿，只动用户点名的那一处，其余逐字保留。
+    """
+    limit = _LAST_PROMPT_LIMIT if limit is None else limit
+    try:
+        row = image_log.latest_for(target, target_id) or {}
+    except Exception:
+        log.exception("[上一张原词] 查询失败 %s/%s", target, target_id)
+        return ""
+    prompt = (row.get("prompt") or "").strip()
+    if not prompt:
+        return ""
+    tag = (row.get("tag") or "").strip()
+    skill = (row.get("skill") or "").strip()
+    seed = str(row.get("seed") or "").strip()
+    head = ["[上一张图的真实原词]",
+            "这是本会话上一张成功出图的真实提示词（不是摘要）。"]
+    meta = []
+    if tag:
+        meta.append("图号 " + tag)
+    if skill:
+        meta.append("渠道 " + skill)
+    if seed:
+        meta.append("seed " + seed)
+    if meta:
+        head.append("｜".join(meta))
+    if len(prompt) > limit:
+        prompt = (prompt[:limit]
+                  + "……（原词过长已截断，要全文调 recall_image）")
+    head.append("原词：" + prompt)
+    head.append(
+        "如果本轮只是在这张图上改局部（光线 / 表情 / 服装 / 一个物件 / 一个姿势等），"
+        "必须以上面这段原词为底稿：只替换或增删用户这次明确提到的那一处，其余词逐字保留；"
+        "不要凭记忆或摘要重写整段，不要改用户没提到的服装、构图、背景、姿势、画风。"
+        "如果本轮是全新画面需求，忽略这段。")
+    return "\n".join(head)
 
 
 def _session_key(target, target_id):
@@ -515,17 +578,60 @@ def _maybe_admin_link(ev, text, user_id, target, target_id):
     from app.config import GALLERY_OWNER_QQ
     if (target == "private" and GALLERY_OWNER_QQ
             and str(user_id) == str(GALLERY_OWNER_QQ)):
-        from app.features.admin import site as admin_site
-        url = admin_site.url()
+        # 管理页挂在群友网关 5175 的白名单反代上（不再单独开管理隧道），
+        # 地址 = 群友隧道根路径 + /admin。
+        from app.features.qq import friend_site
+        url = friend_site.url()
         if url:
-            body = "管理页（公网）：%s" % url
+            body = "管理页（公网）：%s/admin" % url
         else:
-            body = ("管理页隧道还没起来：state/admin_url.txt 里没有地址，"
-                    "先跑「启动管理页隧道.bat」。")
+            body = ("群友隧道还没起来：state/friend_url.txt 里没有地址，"
+                    "先跑「启动群友隧道.bat」。")
         qq_api.send_private(
             target_id, body,
             reply_to=str(ev.get("message_id") or "") or None)
         log.info("站主 %s 私聊索取管理页地址：%s", user_id, url or "未启动")
+    return True
+
+
+_AGENT_MODE_CMD_RE = re.compile(r"^\s*[\/／]\s*(agent|api)\s*$", re.I)
+
+
+def _maybe_private_agent_command(ev, text, user_id, target, target_id):
+    """私聊斜杠命令：/agent 开启 Agent 模式，/api 切回 API 模式。
+
+    只有白名单里的赞助用户能用 /agent（总开关关时谁都不能用）；其他人
+    默认就是 API，回一句说明即可。命中返回 True，由调用方直接 return。
+    """
+    if target != "private":
+        return False
+    m = _AGENT_MODE_CMD_RE.match(text or "")
+    if not m:
+        return False
+    want = m.group(1).lower() == "agent"
+    reply_to = str(ev.get("message_id") or "") or None
+    try:
+        from app.core import agents as agent_store
+        from app.features.image import agent_mode
+        eligible = agent_store.is_private_agent_user(QQ_AGENT_ID, target_id)
+        if want:
+            if not eligible:
+                body = ("Agent 模式目前只对赞助用户开放，你当前仍是 API 模式"
+                        "（每张 5 积分）。")
+            else:
+                agent_mode.set_active(target_id, True)
+                body = ("已开启 Agent 模式：每张图扣 7 积分（API 模式是 5 积分/张），"
+                        "会更消耗积分。\n发 /api 可切回 API 模式。")
+        else:
+            agent_mode.set_active(target_id, False)
+            if eligible:
+                body = ("已切回 API 模式：每张图扣 5 积分。\n"
+                        "发 /agent 可再开启 Agent 模式（每张 7 积分）。")
+            else:
+                body = "当前是 API 模式：每张图扣 5 积分。"
+        qq_api.send_private(target_id, body, reply_to=reply_to)
+    except Exception:
+        log.exception("私聊 Agent 模式命令处理失败 %s", target_id)
     return True
 
 
@@ -1326,7 +1432,11 @@ class SessionRunner:
         # 用户报的就是这个，12:28 那轮 system 头已是 main 的，回复仍是
         # `[direct] 模型判回话`）。
         run_agent = _effective_agent(self.session_key)
-        borrowed = run_agent != QQ_AGENT_ID
+        # 私聊 Agent 模式是 QQ 自己的专用助手：不算“外来借用”，快路和账本
+        # 照常保留；只是跳过大怪直达管道，把整轮交给 Agent 循环。
+        private_agent = (run_agent == QQ_AGENT_MODE_ID
+                         and self.target == "private")
+        borrowed = (run_agent != QQ_AGENT_ID) and not private_agent
         # galgame 态**排在扮演态前面**：两者都是「这条会话被接管」，但 galgame
         # 手里有进度要推进，扮演态只是个长期状态。会话同时命中两个（先
         # `gal 开局`、之后又发了 `#和泉纱雾`）时游戏优先——不然人正在选分支，
@@ -1548,7 +1658,7 @@ class SessionRunner:
         # 只对**没用借**的生图机器人做：被借的通用助手要读真实失败原因才做得了
         # 决策。`strip_noise` 返回新列表，落盘那份不受影响（老记录也会被滤掉，
         # 所以不需要清洗脚本）。
-        if not borrowed:
+        if not borrowed or private_agent:
             history = strip_noise(history)
 
         # 群里垫一层「刚才在聊什么」的背景，让回复接得上话，而不是干巴巴地
@@ -1566,6 +1676,38 @@ class SessionRunner:
             extra_context = recent.format_recent(
                 QQ_AGENT_ID, self.target_id,
                 QQ_CONTEXT_MESSAGES, QQ_CONTEXT_MAX_CHARS)
+        # 私聊 Agent 模式的用户专属纠错记录：每轮现取现用、出流即弃，不写回
+        # history；按 QQ 号隔离，避免一个用户的规则污染另一个用户。
+        if private_agent:
+            try:
+                from app.tools.normal import agent_md as _agent_md
+                md = _agent_md.load_for_qq(self.target_id)
+                if md:
+                    block = (
+                        "【当前用户的 Agent.md 纠错记录】\n"
+                        "以下是此前和这位用户确认过的生图规则，生图时必须遵守。\n"
+                        "如果与本轮用户的明确要求冲突，先按本轮要求执行，并问用户是否更新这条记录。\n"
+                        "如果与系统硬规则冲突，以系统规则为准。\n\n"
+                        + md
+                    )
+                    extra_context = (extra_context + "\n\n" + block
+                                     if extra_context else block)
+            except Exception:
+                log.exception("Agent.md 注入失败 %s", self.session_key)
+            has_quoted_ledger = False
+            if quote_blocks:
+                try:
+                    has_quoted_ledger = bool(_ledger_note(quote_blocks))
+                except Exception:
+                    has_quoted_ledger = False
+            if not has_quoted_ledger:
+                try:
+                    last_note = _last_image_note(self.target, self.target_id)
+                    if last_note:
+                        extra_context = (extra_context + "\n\n" + last_note
+                                         if extra_context else last_note)
+                except Exception:
+                    log.exception("上一张原词注入失败 %s", self.session_key)
         # 长期记忆 / 表情包清单原先注入在这里，2026-09-29 搬到了系统头
         # （见 _stable_blocks）——内容一字不变，但从「每轮必 miss 的尾巴」
         # 挪进了前缀缓存，等于从每轮全价重付变成只付一次。别再挪回来。
@@ -1590,7 +1732,7 @@ class SessionRunner:
         # 引用到自家图（回执正文里有 HT 编号）→ 把这几种「面上看不到的事实」
         # 摆到模型眼前：当初真实用过的提示词、渠道、种子。同一条 extra_context
         # 通道（每轮现取现用、出流即弃、不写回 history），见 _ledger_note。
-        if not borrowed and quote_blocks:
+        if (not borrowed or private_agent) and quote_blocks:
             try:
                 ledger = _ledger_note(quote_blocks)
                 if ledger:
@@ -1608,7 +1750,8 @@ class SessionRunner:
             try:
                 from app.core.agents import image_quota_line
                 quota_line = image_quota_line(QQ_AGENT_ID, self.target,
-                                              self.target_id)
+                                              self.target_id,
+                                              agent_mode=private_agent)
                 if quota_line:
                     extra_context = (extra_context + "\n\n" + quota_line
                                      if extra_context else quota_line)
@@ -1626,7 +1769,8 @@ class SessionRunner:
                             # 出图后要「引用他这句 + @ 他一下」，见 qq_api.send_image。
                             message_id=batch[0].get("reply_to") or "",
                             sender_uin=batch[0].get("sender_uin"),
-                            quoted_from_bot=quoted_from_bot)
+                            quoted_from_bot=quoted_from_bot,
+                            agent_mode=private_agent)
         # moss 小漫画的「回头续集」确认（2026-10-31）：私聊里从中间某页重开
         # 会把后面几页踢出主线，所以先弹一句问。**排在生图确认闸前面**——
         # 两个 pending 可能同时挂着，截断比白画一张严重得多，先让它吃。
@@ -1663,7 +1807,7 @@ class SessionRunner:
         # 拿到「造卡」会当画面内容，最后画成一张「女孩举着写有造卡的牌子」。
         # 借用线让路：这套是生图机器人的语义，被借的 agent 不该被它接管。
         msg_id = str(batch[0].get("reply_to") or "")
-        if not borrowed:
+        if not borrowed or private_agent:
             # `#游客模式`（2026-11-06）：回一张聊天记录卡片，里面是独立游客页
             # 的当前地址。整轮接管，必须排在直达管道前面——否则「游客模式」
             # 会被当成画面需求去跑图。群聊私聊都给，见 _should_reply。
@@ -1765,7 +1909,8 @@ class SessionRunner:
                         else direct_gen.decide(own_text, history, voluntary,
                                                data_urls=data_urls or None,
                                                at_me=at_me,
-                                               agent_id=QQ_AGENT_ID))
+                                               agent_id=QQ_AGENT_ID,
+                                               skip_llm=private_agent))
         if direct_reply is not None:
             try:
                 if direct_reply:
@@ -1847,8 +1992,10 @@ class SessionRunner:
                 # 先落盘再处理（与 main.py 的契约一致）
                 if etype in SESSION_EVENTS:
                     try:
-                        save_history(history, run_agent, self.session_key,
-                                 hard_turns=QQ_BOT_TURNS)
+                        save_history(
+                            history, run_agent, self.session_key,
+                            hard_turns=_history_hard_turns(
+                                run_agent, self.session_key))
                     except Exception:
                         log.exception("落盘失败 %s", self.session_key)
                 if etype == "assistant":
@@ -1883,7 +2030,8 @@ class SessionRunner:
                 # 里、每轮都进 prompt，不预留的话压缩后真实 prompt 会超预算
                 # 一整条尾巴（实测群聊 ~2.5K token）。见 memory.trim_window。
                 save_history(history, run_agent, self.session_key,
-                             reserve=tail_tokens(history, extra_context))
+                             reserve=tail_tokens(history, extra_context,
+                                                 run_agent))
             except Exception:
                 log.exception("收尾落盘失败 %s", self.session_key)
 
@@ -2161,6 +2309,10 @@ class QQBot:
                 ).submit(text, sender, image_urls, quotes, tentative=True)
             else:
                 log.debug("跳过 %s %s：%s", target, target_id, reason)
+            return
+
+        # ── 私聊 /agent ↔ /api：赞助用户自己切换生图模式 ──────────
+        if _maybe_private_agent_command(ev, text, user_id, target, target_id):
             return
 
         session_key = _session_key(target, target_id)

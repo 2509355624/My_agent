@@ -148,7 +148,11 @@
   .card .ph.ok{opacity:1}
   .card .meta{position:absolute;left:0;right:0;bottom:0;padding:24px 10px 11px;
     background:linear-gradient(transparent,var(--scrim));font-size:12px}
-  .card .t{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  /* 标题压在图下的暗色蒙层上：用「图上字」色（两个主题都是白/近白）。
+     以前没写 color 继承的是 --tx —— 浅色主题下 --tx 是近黑，黑字混在
+     暗蒙层里几乎看不见（2026-12-19 用户反馈）。 */
+  .card .t{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+    color:var(--on-image)}
   .card .srow{display:flex;align-items:center;gap:8px;margin-top:2px}
   .card .s{flex:1 1 auto;min-width:0;color:var(--on-image);font-size:11px;
     white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -243,7 +247,7 @@
     flex:1;width:100%}
 
   /* ── 查看器 ── */
-  #viewer{position:fixed;inset:0;z-index:50;background:#000;display:none;
+  #viewer{position:fixed;inset:0;z-index:50;background:#000;color:#fff;display:none;
     flex-direction:column}
   #viewer.on{display:flex}
   .vtop{display:flex;align-items:center;gap:10px;padding:12px 14px;

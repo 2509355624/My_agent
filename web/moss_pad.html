@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
 <title>MOSS 跑图台 · 作品集</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='12' fill='%237c5cff'/></svg>">
 <link rel="stylesheet" href="/moss_pad.css">
@@ -18,6 +18,59 @@
   </header>
   <main id="main"></main>
 </div>
+
+<dialog id="wmDlg" class="wm" aria-label="加水印">
+  <header class="wmhead">
+    <h3 id="wmTitle">加水印</h3>
+    <span class="spacer"></span>
+    <button class="btn ghost" type="button" id="wmClose">关闭</button>
+  </header>
+  <div class="wmbody">
+    <section class="wmleft">
+      <div class="wmbar">
+        <label>预览 <select id="wmPick"></select></label>
+        <span id="wmHint" class="ct"></span>
+      </div>
+      <div class="wmcanvas" id="wmCanvas">
+        <div class="wmframe" id="wmFrame">
+          <img id="wmImg" alt="" draggable="false">
+        </div>
+      </div>
+    </section>
+    <aside class="wmright">
+      <label class="wmfield">统一文字
+        <input id="wmText" type="text" maxlength="40" placeholder="例如：dy：233">
+      </label>
+      <div class="wmrow"><span>水印位置</span><span id="wmCount" class="ct"></span></div>
+      <div id="wmList" class="wmlist"></div>
+      <div class="wmrow">
+        <label>透明度 <input id="wmOpacity" type="range" min="5" max="100" value="55"></label>
+        <span id="wmOpVal" class="ct">55%</span>
+      </div>
+      <div class="wmrow">
+        <label>字号 <input id="wmSize" type="range" min="2" max="10" step="0.5" value="4.5"></label>
+        <span id="wmSizeVal" class="ct">4.5%</span>
+      </div>
+      <label class="wmcheck"><input id="wmShadow" type="checkbox" checked> 启用投影</label>
+      <div class="wmrow">
+        <span>要加的页 <span id="wmPageHint" class="ct"></span></span>
+        <span class="wmpickbtns">
+          <button class="btn ghost tiny" type="button" id="wmAllOn">全选</button>
+          <button class="btn ghost tiny" type="button" id="wmAllOff">全不选</button>
+        </span>
+      </div>
+      <div id="wmPages" class="wmpages"></div>
+      <div id="wmMsg" class="wmmsg"></div>
+    </aside>
+  </div>
+  <footer class="wmfoot">
+    <span class="ct">点图上放水印，拖动调位置；只写一个水印文字时自动用它分类。</span>
+    <span class="spacer"></span>
+    <button class="btn" type="button" id="wmCancel">取消</button>
+    <button class="btn primary" type="button" id="wmGo">开始加水印</button>
+  </footer>
+</dialog>
+
 <script src="/moss_pad.js"></script>
 <script>
 (function () {
@@ -26,6 +79,10 @@
   const main = document.getElementById('main');
   let bases = [], cid = null, wid = null, cards = [], works = [], style = null;
   let box = null, styleBar = null, comp = null;
+  let readonlyWork = false;
+  // 作品页可以临时换一次采样底模看效果（2026-12-20）：baseOverride 只作用于
+  // 当前作品页这次跑图，不改画风库里原画风的底模；重新选画风会回到画风自带底模。
+  let curBase = null, curLoras = [];
   const poll = M.poller(() => cards, refresh);
 
   const baseLabel = (id) => {
@@ -89,20 +146,28 @@
   }
 
   function workTile(w) {
+    const isWm = w.kind === 'watermark';
+    const wtag = isWm && w.watermark ? (w.watermark.tag || '') : '';
+    const foot = [];
+    if (!isWm) {
+      foot.push(M.el('button', { class: 'btn', type: 'button', text: '扩展',
+        title: '复制这一档的提示词，建一个同页数、没有图的新作品', onclick: () => cloneWork(w) }));
+      foot.push(M.el('button', { class: 'btn', type: 'button', text: '加水印',
+        title: '给这个作品的图批量叠水印，生成独立水印作品', onclick: () => openWatermark(w) }));
+    }
+    foot.push(M.el('button', { class: 'btn', type: 'button', text: '改名',
+      onclick: () => renameWork(w) }));
+    foot.push(M.el('button', { class: 'btn danger ghost', type: 'button', text: '删除',
+      onclick: () => delWork(w) }));
     return M.el('article', { class: 'col work' },
       M.el('button', { class: 'pick', type: 'button', title: w.name,
         onclick: () => openWork(w.id) },
       w.cover ? M.el('img', { src: w.cover, alt: '', loading: 'lazy' })
         : M.el('div', { class: 'ph', text: '还没图' }),
       M.el('span', { class: 'nm', text: w.name, title: w.name }),
-      M.el('span', { class: 'ct', text: w.pages + ' 页 · ' + w.imgs + ' 张图' })),
-      M.el('footer', null,
-        M.el('button', { class: 'btn', type: 'button', text: '扩展',
-          title: '复制这一档的提示词，建一个同页数、没有图的新作品', onclick: () => cloneWork(w) }),
-        M.el('button', { class: 'btn', type: 'button', text: '改名',
-          onclick: () => renameWork(w) }),
-        M.el('button', { class: 'btn danger ghost', type: 'button', text: '删除',
-          onclick: () => delWork(w) })));
+      M.el('span', { class: 'ct', text: (isWm ? '水印 · ' + wtag + ' · ' : '') +
+        w.pages + ' 页 · ' + w.imgs + ' 张图' })),
+      M.el('footer', null, ...foot));
   }
 
   async function newWork() {
@@ -138,8 +203,10 @@
   }
 
   async function delWork(w) {
+    const isWm = w.kind === 'watermark';
     const ok = await M.confirmDlg('删除「' + w.name + '」？',
-      '这一档的 ' + w.pages + ' 页连图带提示词一起删，删了找不回来。', '删除');
+      isWm ? '水印作品文件夹和里面的图一起删，原作品不受影响，删了找不回来。'
+        : '这一档的 ' + w.pages + ' 页连图带提示词一起删，删了找不回来。', '删除');
     if (!ok) return;
     try {
       await M.api('/api/mosspad/col/' + encodeURIComponent(cid) + '/work/' + w.id,
@@ -158,11 +225,26 @@
     works = d.works || [];
     cards = (d.cards || []).filter((c) => c.work === id);
     box = M.el('div', { class: 'cards scroll' });
+    readonlyWork = w.kind === 'watermark';
+    if (readonlyWork) {
+      const tag = (w.watermark && w.watermark.tag) || '';
+      main.replaceChildren(M.el('div', { class: 'page no-composer' },
+        M.el('div', { class: 'subbar' },
+          M.el('button', { class: 'btn ghost', type: 'button', text: '← 作品集',
+            onclick: () => open(cid) }),
+          M.el('h2', { text: w.name, title: w.name }),
+          M.el('span', { class: 'spacer' }),
+          M.el('span', { class: 'wmheadtag', text: '水印作品' + (tag ? ' · ' + tag : '') }),
+          M.el('span', { class: 'ct', text: w.pages + ' 页 · ' + w.imgs + ' 张图' })),
+        box));
+      render();
+      return;
+    }
     styleBar = M.el('button', { class: 'stylebar', type: 'button', onclick: pickStyle },
       M.el('span', { class: 'tag', text: '画风' }),
       M.el('span', { class: 'sum' }),
       M.el('span', { class: 'more', text: '换画风' }));
-    comp = M.composer(styleBar, gen);
+    comp = M.composer(styleBar, gen, { baseSwitch: true, onBase: onBasePick });
     main.replaceChildren(M.el('div', { class: 'page' },
       M.el('div', { class: 'subbar' },
         M.el('button', { class: 'btn ghost', type: 'button', text: '← 作品集',
@@ -176,24 +258,284 @@
     poll.kick();
   }
 
-  function paintStyle() {
+  // ── 加水印弹窗（2026-12-22）────────────────────────────
+  const WM_UI = { work: null, cards: [], marks: [], cur: null,
+    text: '', opacity: 0.55, size: 0.045, shadow: true, bound: false };
+  const wmEl = (id) => document.getElementById(id);
+
+  function wmBind() {
+    if (WM_UI.bound) return;
+    WM_UI.bound = true;
+    const dlg = wmEl('wmDlg');
+    wmEl('wmClose').onclick = () => dlg.close();
+    wmEl('wmCancel').onclick = () => dlg.close();
+    dlg.addEventListener('click', (e) => {
+      const r = dlg.getBoundingClientRect();
+      if (e.clientX < r.left || e.clientX > r.right ||
+          e.clientY < r.top || e.clientY > r.bottom) dlg.close();
+    });
+    wmEl('wmPick').onchange = () => {
+      const no = wmEl('wmPick').value;
+      WM_UI.cur = WM_UI.cards.find((c) => String(c.no) === no) || WM_UI.cards[0];
+      wmRenderCanvas();
+    };
+    wmEl('wmText').oninput = () => {
+      const v = wmEl('wmText').value;
+      const old = WM_UI.text;
+      WM_UI.text = v;
+      WM_UI.marks.forEach((m) => {
+        if (!(m.text || '').trim() || m.text === old) m.text = v;
+      });
+      wmRenderCanvas();
+      wmRenderList();
+    };
+    wmEl('wmOpacity').oninput = () => {
+      WM_UI.opacity = Math.max(0.05, Math.min(1, (+wmEl('wmOpacity').value || 55) / 100));
+      wmEl('wmOpVal').textContent = Math.round(WM_UI.opacity * 100) + '%';
+      wmRenderCanvas();
+    };
+    wmEl('wmSize').oninput = () => {
+      WM_UI.size = Math.max(0.02, Math.min(0.10, (+wmEl('wmSize').value || 4.5) / 100));
+      wmEl('wmSizeVal').textContent = (WM_UI.size * 100).toFixed(1) + '%';
+      wmRenderCanvas();
+    };
+    wmEl('wmShadow').onchange = () => {
+      WM_UI.shadow = !!wmEl('wmShadow').checked;
+      wmRenderCanvas();
+    };
+    wmEl('wmAllOn').onclick = () => wmSetAll(true);
+    wmEl('wmAllOff').onclick = () => wmSetAll(false);
+    wmEl('wmGo').onclick = wmSubmit;
+    const frame = wmEl('wmFrame');
+    frame.addEventListener('click', (e) => {
+      if (e.target !== wmEl('wmImg')) return;
+      const r = frame.getBoundingClientRect();
+      WM_UI.marks.push({
+        text: WM_UI.text,
+        x: Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)),
+        y: Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)),
+      });
+      wmRenderCanvas();
+      wmRenderList();
+    });
+    window.addEventListener('resize', () => {
+      if (!dlg.open) return;
+      wmFitPreview();
+      wmRenderCanvas();
+    });
+  }
+
+  function wmSetAll(on) {
+    document.querySelectorAll('#wmPages input[type="checkbox"]')
+      .forEach((x) => { x.checked = !!on; });
+  }
+
+  function openWatermark(w) {
+    wmBind();
+    const list = cards.filter((c) => c.work === w.id && c.img);
+    if (!list.length) { M.toast('这个作品还没有图，先出图再加', 'err'); return; }
+    WM_UI.work = w;
+    WM_UI.cards = list;
+    WM_UI.cur = list[0];
+    WM_UI.marks = [];
+    WM_UI.text = '';
+    WM_UI.opacity = 0.55;
+    WM_UI.size = 0.045;
+    WM_UI.shadow = true;
+    wmEl('wmTitle').textContent = '给「' + w.name + '」加水印';
+    const sel = wmEl('wmPick');
+    sel.replaceChildren(...list.map((c) => M.el('option', { value: String(c.no),
+      text: '第 ' + M.pad2(c.idx || c.no) + ' 页' })));
+    sel.value = String(WM_UI.cur.no);
+    wmEl('wmHint').textContent = '共 ' + list.length + ' 页可加';
+    wmEl('wmText').value = '';
+    wmEl('wmOpacity').value = '55';
+    wmEl('wmOpVal').textContent = '55%';
+    wmEl('wmSize').value = '4.5';
+    wmEl('wmSizeVal').textContent = '4.5%';
+    wmEl('wmShadow').checked = true;
+    wmEl('wmMsg').textContent = '';
+    wmEl('wmGo').disabled = false;
+    wmRenderPages();
+    wmRenderList();
+    const dlg = wmEl('wmDlg');
+    if (!dlg.open) dlg.showModal();
+    wmRenderCanvas();
+    requestAnimationFrame(() => { wmFitPreview(); wmRenderCanvas(); });
+  }
+
+  function wmRenderPages() {
+    const box = wmEl('wmPages');
+    box.replaceChildren(...WM_UI.cards.map((c) => {
+      const cb = M.el('input', { type: 'checkbox', value: String(c.no) });
+      cb.checked = true;
+      return M.el('label', { class: 'wmpage' }, cb,
+        '第 ' + M.pad2(c.idx || c.no) + ' 页');
+    }));
+    wmEl('wmPageHint').textContent = '共 ' + WM_UI.cards.length + ' 页';
+  }
+
+  function wmFitPreview() {
+    const canvas = wmEl('wmCanvas');
+    const frame = wmEl('wmFrame');
+    const img = wmEl('wmImg');
+    const cw = canvas.clientWidth, ch = canvas.clientHeight;
+    if (!cw || !ch || !img.naturalWidth || !img.naturalHeight) return;
+    const scale = Math.min(cw / img.naturalWidth, ch / img.naturalHeight);
+    frame.style.width = Math.max(1, Math.floor(img.naturalWidth * scale)) + 'px';
+    frame.style.height = Math.max(1, Math.floor(img.naturalHeight * scale)) + 'px';
+  }
+
+  function wmRenderCanvas() {
+    const frame = wmEl('wmFrame');
+    const img = wmEl('wmImg');
+    if (!WM_UI.cur) return;
+    img.onload = () => {
+      if (!wmEl('wmDlg').open) return;
+      wmFitPreview();
+      wmRenderCanvas();
+    };
+    if (img.dataset.src !== WM_UI.cur.img) {
+      img.dataset.src = WM_UI.cur.img;
+      img.src = WM_UI.cur.img;
+    }
+    wmFitPreview();
+    frame.querySelectorAll('.wmmark').forEach((n) => n.remove());
+    const wpx = frame.clientWidth || wmEl('wmCanvas').clientWidth || 320;
+    const prevSize = Math.max(10, Math.round(wpx * WM_UI.size));
+    WM_UI.marks.forEach((m, i) => {
+      const d = M.el('div', { class: 'wmmark', text: m.text || '水印', title: '拖动调整位置' });
+      d.style.left = (m.x * 100) + '%';
+      d.style.top = (m.y * 100) + '%';
+      d.style.color = 'rgba(255,255,255,' + WM_UI.opacity + ')';
+      d.style.textShadow = WM_UI.shadow
+        ? '1px 2px 2px rgba(0,0,0,' + (WM_UI.opacity * 0.55).toFixed(2) + ')' : 'none';
+      d.style.fontSize = prevSize + 'px';
+      d.addEventListener('pointerdown', (e) => wmDragStart(e, i));
+      frame.append(d);
+    });
+  }
+
+  function wmDragStart(e, i) {
+    e.preventDefault();
+    e.stopPropagation();
+    const frame = wmEl('wmFrame');
+    const r = frame.getBoundingClientRect();
+    const move = (ev) => {
+      WM_UI.marks[i].x = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width));
+      WM_UI.marks[i].y = Math.max(0, Math.min(1, (ev.clientY - r.top) / r.height));
+      wmRenderCanvas();
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  }
+
+  function wmRenderList() {
+    const box = wmEl('wmList');
+    wmEl('wmCount').textContent = '（' + WM_UI.marks.length + ' 个）';
+    if (!WM_UI.marks.length) {
+      box.replaceChildren(M.el('div', { class: 'ct', text: '在左边图上点一下放第一个水印' }));
+      return;
+    }
+    box.replaceChildren(...WM_UI.marks.map((m, i) => {
+      const inp = M.el('input', { type: 'text', value: m.text || '',
+        placeholder: 'dy：233', maxLength: 40 });
+      inp.addEventListener('input', () => { m.text = inp.value; wmRenderCanvas(); });
+      const del = M.el('button', { class: 'btn danger ghost tiny', type: 'button', text: '✕',
+        title: '删除这个水印' });
+      del.onclick = () => {
+        WM_UI.marks.splice(i, 1);
+        wmRenderCanvas();
+        wmRenderList();
+      };
+      return M.el('div', { class: 'wmli' },
+        M.el('span', { class: 'ct', text: String(i + 1) }), inp, del);
+    }));
+  }
+
+  async function wmSubmit() {
+    const marks = WM_UI.marks.map((m) => ({ text: (m.text || '').trim(), x: m.x, y: m.y }))
+      .filter((m) => m.text);
+    if (!marks.length) { M.toast('至少填一个水印文字', 'err'); return; }
+    const pages = Array.from(document.querySelectorAll('#wmPages input[type="checkbox"]:checked'))
+      .map((x) => Number(x.value));
+    if (!pages.length) { M.toast('至少勾一页要加水印的图', 'err'); return; }
+    const btn = wmEl('wmGo');
+    btn.disabled = true;
+    wmEl('wmMsg').textContent = '正在加水印…';
+    try {
+      const d = await M.api('/api/mosspad/col/' + encodeURIComponent(cid) +
+        '/work/' + encodeURIComponent(WM_UI.work.id) + '/watermark', {
+        method: 'POST',
+        body: { marks: marks, pages: pages, opacity: WM_UI.opacity,
+          size: WM_UI.size, shadow: WM_UI.shadow },
+      });
+      wmEl('wmDlg').close();
+      M.toast((d.created ? '已生成水印作品' : '已更新水印作品') + ' · ' + d.count + ' 张');
+      await open(cid);
+    } catch (e) {
+      wmEl('wmMsg').textContent = e.message;
+      M.toast(e.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function paintSummary() {
     const sum = styleBar.querySelector('.sum');
-    if (!style) { sum.textContent = '点这里选一个画风'; return; }
-    sum.textContent = baseLabel(style.base) + ' · ' + style.name;
-    const b = bases.find((x) => x.id === style.base);
+    if (!style && !curBase) { sum.textContent = '点这里选一个画风'; return; }
+    sum.textContent = baseLabel(curBase || (style && style.base)) + ' · ' +
+      (style ? style.name : (curBase || '未选画风'));
+  }
+
+  function onBasePick(id) {
+    const next = bases.find((x) => x.id === id);
+    if (!next) return;
+    const src = curLoras || (style ? style.loras : []);
+    const mapped = M.remapLoras(src, next);
+    curBase = next.id;
+    curLoras = mapped.loras;
+    comp.params.set(next);
+    paintSummary();
+    if (mapped.dropped.length) {
+      M.toast('已换到 ' + next.label + '，新底模模板没有的 LoRA 已去掉：' +
+        mapped.dropped.join('、'), 'err');
+    } else {
+      M.toast('一次采样底模已换到 ' + next.label);
+    }
+  }
+
+  function paintStyle() {
+    if (!style) {
+      curBase = curBase || null;
+      paintSummary();
+      return;
+    }
+    curBase = style.base;
+    curLoras = style.loras || [];
+    paintSummary();
+    const b = bases.find((x) => x.id === curBase);
     if (b) comp.params.set(b);
     try { localStorage.setItem('mosspad.style', style.id); } catch (e) { /* 隐私模式 */ }
   }
 
   function pickStyle() {
-    M.stylePicker(style, (s) => { style = s; paintStyle(); }, baseLabel, bases);
+    M.stylePicker(style, (s) => { style = s; paintStyle(); }, baseLabel, bases, {
+      onChange: (s) => {             // 给当前画风改名 / 收藏后，输入栏上的画风名跟着换
+        if (style && style.id === s.id) { style = Object.assign({}, style, s); paintStyle(); }
+      },
+    });
   }
 
   async function gen(body) {
     if (!style) { pickStyle(); throw new Error('先选一个画风'); }
     const d = await M.api('/api/mosspad/gen', { method: 'POST',
-      body: Object.assign({ col: cid, work: wid, base: style.base, loras: style.loras },
-        body) });
+      body: Object.assign({ col: cid, work: wid,
+        base: curBase || style.base, loras: curLoras || style.loras }, body) });
     upsert(d.card);
   }
 
@@ -214,11 +556,13 @@
 
   function render() {
     M.renderCards(box, cid, cards, {
+      readonly: readonlyWork,
       onCard: upsert,
       onDrop: (no) => { cards = cards.filter((c) => c.no !== no); render(); },
       // 扩展出来的空页没有画风组合，跑的时候用输入栏当前这套（画风 + 参数）
-      styleOf: () => (style ? Object.assign(
-        { base: style.base, loras: style.loras }, comp.params.get()) : null),
+      styleOf: readonlyWork ? null : () => (style ? Object.assign(
+        { base: curBase || style.base, loras: curLoras || style.loras },
+        comp.params.get()) : null),
       onZoom: (no) => {
         const list = cards.filter((c) => c.img);
         M.lightbox().open(
@@ -227,7 +571,8 @@
           Math.max(0, list.findIndex((c) => c.no === no)),
           { onCmp: saveCmp, bases: bases, cid: cid });
       },
-      emptyText: '还没有页 · 在下面写提示词，点「生图」',
+      emptyText: readonlyWork ? '这个水印作品还没有图 · 回作品集删除它'
+        : '还没有页 · 在下面写提示词，点「生图」',
     });
     const ct = main.querySelector('.subbar .ct');
     if (ct) {
@@ -256,6 +601,7 @@
   (async function init() {
     try {
       bases = (await M.api('/api/mosspad/bases')).bases || [];
+      M.setBases(bases);
       let saved = null;
       try { saved = localStorage.getItem('mosspad.style'); } catch (e) { /* 隐私模式 */ }
       if (saved) {

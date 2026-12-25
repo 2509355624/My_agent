@@ -44,6 +44,7 @@ QQ 私聊/群发 `/跑图台` → 机器人回一条带令牌的网页链接 →
 - 令牌 6 小时过期 + HMAC 签名（签名域 runbench:，与换装/fr_sess 分开）。
 """
 
+import gzip
 import json
 import logging
 import os
@@ -242,11 +243,19 @@ def _channel_rows():
         cid = c.get("id") or ""
         if not cid:
             continue
+        cover = "/api/runbench/cover/%s" % cid
+        try:
+            cp = runbench_api.cover_path(cid)
+            if os.path.isfile(cp):
+                # 画风改名/换封面后文件 mtime 变，URL 跟着变，绕开浏览器 immutable 缓存
+                cover += "?v=%d" % int(os.path.getmtime(cp) * 1000)
+        except OSError:
+            pass
         rows.append({
             "id": cid,
             "label": c.get("label") or cid,
             "summary": c.get("summary") or "",
-            "cover": "/api/runbench/cover/%s" % cid,
+            "cover": cover,
             "has_cover": runbench_api.has_cover(cid),
             "cloud": bool(c.get("cloud")),
             # 分组（2026-12-17）：顶部横滑标签按它过滤。老缓存里没有这个字段，
@@ -481,11 +490,21 @@ def api_check():
         return parsed
     target, target_id = parsed
     rows, groups = _channel_payload()
-    return _cached_json({"ok": True, "target": target,
-                         "channels": rows,
-                         "groups": groups,
-                         "presets": _preset_rows(),
-                         "prompt_max": _PROMPT_MAX})
+    payload = {"ok": True, "target": target,
+               "channels": rows,
+               "groups": groups,
+               "presets": _preset_rows(),
+               "prompt_max": _PROMPT_MAX}
+    # 私聊：返回本机长期令牌，前端存 localStorage；每次 check 换新，30 天滚动。
+    # 群聊不签长期令牌，仍按 6 小时短令牌处理。
+    if target == "private":
+        dev = friend_auth.make_runbench_device_token(target, target_id)
+        if dev:
+            payload["device_k"] = dev
+    # 画风库存画风会热同步渠道，列表不能吃 5 分钟浏览器缓存；每次进页面拿最新的。
+    resp = _cached_json(payload, max_age=0)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @bp.route("/api/runbench/cards", methods=["GET"])
@@ -528,6 +547,58 @@ def api_list():
                          "presets": _preset_rows()})
 
 
+# ── 随机抽卡卡池（2026-12-20 从 runbench.html 内联拆出来）────────
+#
+# 原来整份卡池用 gzip+base64 内联在 HTML（1.52MB，占整页 91%），每次打开
+# 官方渠道页都要白下这 1.5MB —— QQ 隧道上首屏拖到几十秒。现在落盘到
+# state/runbench_cardpool.json（5.18MB，解压后的原 JSON），由这个接口按需给
+# `/api/runbench/pool`；前端只在第一次切「随机抽卡」时才拉。
+#
+# ⚠️ 故意返回 **gzip 字节 + application/octet-stream**（不带 Content-Encoding）：
+# 5175 反代用 requests 转发，上游若带 Content-Encoding: gzip 会被它自动解压，
+# 再发给浏览器就变成 5MB 明文白传。前端自己用 DecompressionStream（老内核回落
+# 内联 fflate）解压，所以这里只要保证字节是 gzip 的即可。
+_POOL_GZ_LOCK = threading.Lock()
+
+
+def _cardpool_gz_path():
+    """卡池 JSON 的 gzip 缓存路径；源 JSON 更新/缓存缺失时现压一次（原子写）。"""
+    src = state_path("runbench_cardpool.json")
+    gz = src + ".gz"
+    try:
+        if os.path.isfile(gz) and os.path.getmtime(gz) >= os.path.getmtime(src):
+            return gz
+        with _POOL_GZ_LOCK:
+            if os.path.isfile(gz) and os.path.getmtime(gz) >= os.path.getmtime(src):
+                return gz
+            with open(src, "rb") as f:
+                blob = gzip.compress(f.read(), 6)
+            tmp = gz + ".%d.tmp" % os.getpid()
+            with open(tmp, "wb") as f:
+                f.write(blob)
+            os.replace(tmp, gz)
+        return gz
+    except OSError:
+        log.warning("卡池 gzip 生成失败", exc_info=True)
+        return ""
+
+
+@bp.route("/api/runbench/pool", methods=["GET"])
+def api_pool():
+    """随机抽卡卡池（gzip 压缩后的 JSON 字节；免令牌，带 1 小时缓存）。"""
+    src = state_path("runbench_cardpool.json")
+    if not os.path.isfile(src):
+        return jsonify({"ok": False,
+                        "error": "卡池文件不在（state/runbench_cardpool.json）"}), 404
+    gz = _cardpool_gz_path()
+    if not gz:
+        return jsonify({"ok": False, "error": "卡池压缩失败"}), 500
+    resp = send_file(gz, mimetype="application/octet-stream",
+                     conditional=True, max_age=3600)
+    resp.headers["Cache-Control"] = "public, max-age=3600"
+    return resp
+
+
 def _ratio_of(body):
     """跑图台「比例」（2026-12-17 站主拍板）：`body["ratio"]` 形如 `"2:3"`。
 
@@ -556,6 +627,9 @@ def api_gen():
     name = str(body.get("name") or "").strip()
     prompt = str(body.get("prompt") or "").strip()
     image = str(body.get("image") or "").strip()
+    # 直达出图（2026-12-19 用户要求）：弹窗里「AI出图」旁边的「直达出图」按钮
+    # 传 direct=True —— 框里写的是什么就画什么，不走大模型转译/补正。
+    direct = bool(body.get("direct"))
     ratio, ratio_err = _ratio_of(body)
     if ratio_err:
         return jsonify({"ok": False, "error": ratio_err}), 400
@@ -593,13 +667,14 @@ def api_gen():
     tag = "RB-" + time.strftime("%Y%m%d-%H%M%S") + "-" + os.urandom(2).hex()
     with _JOBS_LOCK:
         _JOBS[tag] = {"token": k, "kind": kind, "name": name, "prompt": prompt,
-                      "image": image, "ratio": ratio,
+                      "image": image, "ratio": ratio, "direct": direct,
                       "state": "queued", "error": "", "ts": time.time()}
     threading.Thread(target=_run,
-                     args=(tag, k, parsed, kind, name, prompt, image, ratio),
+                     args=(tag, k, parsed, kind, name, prompt, image, ratio,
+                           direct),
                      daemon=True).start()
     return jsonify({"ok": True, "tag": tag, "kind": kind, "name": name,
-                    "ratio": ratio})
+                    "ratio": ratio, "direct": direct})
 
 
 def _parse_batch(body):
@@ -898,8 +973,14 @@ def api_cover(name):
     懒生成：第一次请求时把原图 PNG（8~16MB）压成长边 480px 的 JPEG 缩略图
     存盘，之后直接发缩略图（~30KB）。缩略图带 `immutable` 长期缓存 + ETag，
     浏览器刷新不再重下，改名覆盖（mtime 变）时 ETag 自动失效会重拉。
+
+    2026-12-20：`?s=sm` 出 320px / q75 的小号缩略图（约 10~15KB，QQ 跑图台
+    卡片改用这一档，37 张 MOSS 画风封面从 ~1.0MB 降到 ~0.45MB）；不带 `s`
+    仍是原 480px 档，其他页面不受影响。
     """
-    thumb = runbench_api.ensure_thumb(name)
+    small = request.args.get("s") == "sm"
+    thumb = (runbench_api.ensure_thumb_sm(name) if small
+             else runbench_api.ensure_thumb(name))
     if not thumb:
         return "", 404
     resp = send_file(thumb, mimetype="image/jpeg", conditional=True,
@@ -910,7 +991,7 @@ def api_cover(name):
 
 # ─── 后台出图 ────────────────────────────────────────────
 
-def _run(tag, k, parsed, kind, name, prompt, image="", ratio=""):
+def _run(tag, k, parsed, kind, name, prompt, image="", ratio="", direct=False):
     """绑定线程上下文 → 按 kind 出图 → 结果自动推回 QQ。"""
     target, target_id = parsed
     try:
@@ -927,7 +1008,8 @@ def _run(tag, k, parsed, kind, name, prompt, image="", ratio=""):
         elif kind == "raw":
             text = _run_raw(prompt, name, ratio=ratio)
         else:
-            text = _run_channel(prompt, name, image, ratio=ratio)
+            text = _run_channel(prompt, name, image, ratio=ratio,
+                                direct=direct)
         # text 是回执：失败都以「错误」开头（错误: / 错误：），成功（入队成功、
         # 回执、甚至「重复图已在队列」）都不带这个前缀。用「不以错误开头」当
         # 成功判据，比「以 RECEIPT_SENT_MARK 开头」更稳——回执没直发成功时
@@ -1142,7 +1224,7 @@ def _run_raw(prompt, skill, ratio=""):
     # QQ 点名渠道、已有 AI 辅助的渠道一律不碰——所以这个开关由本函数显式给，
     # 不能写进公共默认值。
     out = dg._enqueue(skill, prompt, prompt, skip_dup=True, prompt_fix=True,
-                      ratio=ratio)
+                      ratio=ratio, landscape=False)
     # 拒收（在途满 / 队列满）返回的是不带前缀的人话，`_run` 会当成功打勾，
     # 和 `_run_channel` 同一道兜底。
     if out and not out.startswith("错误") and "已经排着" in out:
@@ -1150,7 +1232,7 @@ def _run_raw(prompt, skill, ratio=""):
     return out or ""
 
 
-def _run_channel(prompt, skill, image="", tags=None, ratio=""):
+def _run_channel(prompt, skill, image="", tags=None, ratio="", direct=False):
     """官方渠道出图：复用网页工作台那份轻模板，**一次调用**出词。
 
     2026-12-03 用户拍板：跑图台跟网页工作台本质相同——渠道由界面定死，
@@ -1168,9 +1250,30 @@ def _run_channel(prompt, skill, image="", tags=None, ratio=""):
     不再重复带图；仍走同一条模板。
 
     渠道由卡片定死：模型自己填的 skill 一律不算数。
+
+    direct=True（2026-12-19，弹窗「直达出图」按钮）：**完全不经过大模型**，
+    框里写的就是成品提示词，原样入队（也不做 prompt_fix 补正）。唯一例外是
+    传了图：图没法不经模型变成文字，还是先识图反推（_recall_once），反推
+    出来的英文和框里的文字拼在一起直接入队——这跟「AI出图」不同的是不走
+    转译/改写，只做「看图说话」这一件事。
     """
     from app.features.image import direct_gen as dg
     from app.config import QQ_AGENT_ID
+    if direct:
+        text = (prompt or "").strip()
+        if tags is not None or image:
+            _t = str(tags or "").strip()
+            if not _t and image:
+                _t = _recall_once(image)
+            if _t:
+                text = (_t + "。" + text) if text else _t
+        if not text:
+            return "错误: 先写一句想画的内容，或传一张图"
+        out = dg._enqueue(skill, text, text, skip_dup=True, ratio=ratio,
+                          landscape=False)
+        if out and not out.startswith("错误") and "已经排着" in out:
+            return "错误：" + out.split("。")[0].strip() + "。"
+        return out
     if tags is not None:
         _tags, urls = str(tags).strip(), None
     elif image:
@@ -1202,7 +1305,8 @@ def _run_channel(prompt, skill, image="", tags=None, ratio=""):
     # skip_dup=True：跑图台连排 5 张同渠道同提示词（种子各不同）是抽卡，
     # 不是模型的重复误提交——查重守卫只管 QQ 对话那条路（2026-11-26）。
     # ratio：这一台选的宽高比，保面积换画布，耗时不变（2026-12-17）。
-    out = dg._enqueue(skill, out_prompt, text, skip_dup=True, ratio=ratio)
+    out = dg._enqueue(skill, out_prompt, text, skip_dup=True, ratio=ratio,
+                      landscape=False)
     # enqueue 的拒收（在途满 / 队列满 / 重渠道满）返回的是不带前缀人话，
     # _enqueue 只在「错误：」开头时才认失败——原样返回会被 _run_batch 当成
     # 入队成功、打假绿勾、回执报「都排上了」。这里翻成带前缀的一句，让批量

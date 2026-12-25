@@ -105,6 +105,12 @@ def moss_pad_page():
 def moss_styles_page():
     """MOSS 跑图台 · 画风库（同上）。"""
     return send_from_directory(WEB_DIR, "moss_styles.html")
+
+
+@bp.route("/moss_preset")
+def moss_preset_page():
+    """MOSS 跑图台 · 预设空间（2026-12-20）：从某张卡片点进去、锁死它的预设专门跑图。"""
+    return send_from_directory(WEB_DIR, "moss_preset.html")
 @bp.route("/persona")
 def persona_page():
     """网页端角色扮演（2026-11-03）。

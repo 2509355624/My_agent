@@ -5,6 +5,7 @@ LLM 调用封装（支持多 Provider 动态路由）
 import codecs
 import json
 import logging
+import re
 import threading
 import time
 import requests
@@ -438,11 +439,15 @@ def call_llm(messages, timeout=None, provider=None, model=None, strict=False,
     # 2026-11-09：不再有「自定义模型整轮换人」的短路分支。链头永远是调用方
     # 点名的那个模型（扮演 = 公用中转站 V4 Pro），玩家的自定义模型排在后面，
     # 由 candidates() 统一装配，三次重试 / 拉黑 / 记流水都走同一套循环。
-    targets = _chain_targets(provider, model, strict=strict)
+    targets = list(_chain_targets(provider, model, strict=strict))
     last_err = None
-    for i, (pid, mname) in enumerate(targets):
+    tried_official = False
+    i = 0
+    while i < len(targets):
+        pid, mname = targets[i]
+        i += 1
         eff = get_effective_config(pid, mname)
-        _log_effective(eff, stream=False, attempt=(i + 1, len(targets)))
+        _log_effective(eff, stream=False, attempt=(i, len(targets)))
         body = {"messages": messages, "stream": False, "model": eff["model"]}
         if max_tokens:
             body["max_tokens"] = int(max_tokens)
@@ -453,10 +458,23 @@ def call_llm(messages, timeout=None, provider=None, model=None, strict=False,
         for attempt in range(1, settings["retry_times"] + 1):
             try:
                 out = _call_provider(eff, body, timeout)
+                if _refusal_fallback_scope(provider) and looks_like_refusal_text(out):
+                    err = LLMRefusalError("LLM 返回拒答：" + out.strip()[:120])
+                    err.llm_refusal = True
+                    raise err
                 _note_persona_used(pid, eff)
                 return out
             except Exception as e:
                 last_err = e
+                if _schedule_official_retry(e, provider, pid, mname, targets, i,
+                                            tried_official, require_vision=False):
+                    tried_official = True
+                    break
+                if _is_refusal_error(e):
+                    # 内容拒答与请求内容绑定，拉黑整家会误伤后续正常请求
+                    log.warning("[chain] %s / %s 拒答，不重试不拉黑：%s",
+                                pid, mname, _brief(e, 100))
+                    break
                 wait = _retry_wait(attempt, started, e, settings)
                 if wait is None:
                     if _is_unreachable(e):
@@ -518,8 +536,88 @@ def _extract_error(resp):
     return str(msg)
 
 
-def _raise_with_detail(resp):
-    detail = _extract_error(resp)
+class LLMRefusalError(RuntimeError):
+    """上游内容审核拒答（不是超时/限流这类故障）。"""
+
+
+# 2026-12-20：中转站（hfapi）内容审核拒答的实测形态：
+#   HTTP 400 | 上游返回 400：Inappropriate input/output rejected for security reasons
+# 以及部分中转会回 200 + 整段固定话术「改图请求未能成功，请重试」。
+# 只认这些固定拒答话术，不把模型正常说的「不能画」误判成故障。
+_REFUSAL_RE = re.compile(
+    r"Inappropriate input/output rejected|"
+    r"rejected for security reasons|"
+    r"considered high risk|"
+    r"content[_ -]?(?:policy|filter|moderation)|"
+    r"safety (?:filter|policy|check)|"
+    r"敏感(?:内容|词)|内容(?:违规|审核)|审核不通过|"
+    r"改图请求未能成功|请求未能成功[，,]?\s*请重试",
+    re.I,
+)
+
+
+def looks_like_refusal_text(text):
+    """整段文本是不是上游的内容拒答话术（供同步结果和测试复用）。"""
+    t = str(text or "").strip()
+    return bool(t) and len(t) <= 300 and bool(_REFUSAL_RE.search(t))
+
+
+def _is_refusal_error(err):
+    return bool(getattr(err, "llm_refusal", False)) or looks_like_refusal_text(str(err))
+
+
+def _refusal_fallback_scope(provider):
+    """只有「继承全局」（调用方没点名 provider）的普通调用才自动改打官方。
+
+    排除网页角色扮演链路：那条链有独立的付费闸门，没充值绝不许碰站主官方。
+    """
+    return not str(provider or "").strip() and not persona_chain_active()
+
+
+def _official_refusal_target(require_vision=False):
+    """拒答后改打官方 DeepSeek 的目标；官方没配 key 就返回 None。"""
+    cfg = PROVIDERS.get("deepseek") or {}
+    if not cfg.get("api_key"):
+        return None
+    settings = _settings()
+    model = ""
+    if require_vision and str(settings.get("vision_provider") or "").lower() == "deepseek":
+        model = str(settings.get("vision_model") or "").strip()
+    if not model:
+        for p, m in parse_chain(settings.get("fallback_chain") or ""):
+            if p == "deepseek":
+                model = m
+                break
+    model = model or str(cfg.get("model") or "").strip()
+    if not model or (require_vision and not provider_vision("deepseek", model)):
+        return None
+    return ("deepseek", model)
+
+
+def _schedule_official_retry(err, provider, pid, mname, targets, idx,
+                            tried_official, require_vision=False):
+    """中转站内容拒答 → 下一轮改打官方 DeepSeek，且不拉黑中转站。
+
+    只对「继承全局」且当前候选是中转站（自定义 cx_* provider）生效；
+    同一次调用最多补打官方一次，避免拒答时来回循环。
+    """
+    if tried_official or not _is_refusal_error(err):
+        return False
+    if not _refusal_fallback_scope(provider) or not str(pid or "").startswith("cx_"):
+        return False
+    off = _official_refusal_target(require_vision)
+    if not off or off == (pid, mname):
+        return False
+    if off in targets[idx:]:
+        targets.remove(off)
+    targets.insert(idx, off)
+    log.warning("[chain] %s / %s 拒答：%s；原请求改打官方 %s / %s（不拉黑中转站）",
+                pid, mname, _brief(err, 100), off[0], off[1])
+    return True
+
+
+def _raise_with_detail(resp, detail=None):
+    detail = _extract_error(resp) if detail is None else detail
     note = ""
     if resp.status_code == 404:
         note = "（404：一般表示 model 的接入点ID/模型ID 未被该 API Key 开通或不存在。火山引擎请填控制台里的 ep-xxxx 接入点ID，或改为已开通的模型ID）"
@@ -528,7 +626,10 @@ def _raise_with_detail(resp):
         msg += f" | {detail}"
     if note:
         msg += note
-    raise RuntimeError(msg)
+    err = RuntimeError(msg)
+    if resp.status_code in (400, 403, 422, 451) and looks_like_refusal_text(detail):
+        err.llm_refusal = True
+    raise err
 
 
 def _record_usage(usage, elapsed=None, provider="", model="", kind="llm"):
@@ -1240,6 +1341,11 @@ def _stream_once(eff, messages, timeout, cancel_event):
     resp = _session.post(url, json=_build_stream_body(eff, messages, True),
                          headers=headers, timeout=timeout, stream=True)
     if resp.status_code == 400:
+        # 内容审核拒答不是扩展字段不兼容，原样重发只会再被拒一次
+        detail = _extract_error(resp)
+        if looks_like_refusal_text(detail):
+            resp.close()
+            _raise_with_detail(resp, detail)
         # 有的模型不认 thinking / stream_options，去掉扩展字段重试一次
         resp.close()
         resp = _session.post(url, json=_build_stream_body(eff, messages, False),
@@ -1296,27 +1402,59 @@ def call_llm_stream(messages, timeout=None, provider=None, model=None,
     # 元信息按「一次 call_llm_stream」清零：降级链换模型重试后，读到的是
     # 最后一次（也就是最终成功那次）的数字，正是诊断想要的口径。
     _stream_meta().update(finish_reason=None, reasoning_chars=0, content_chars=0)
-    targets = _chain_targets(provider, model, require_vision, strict)
+    targets = list(_chain_targets(provider, model, require_vision, strict))
     last_err = None
-    for i, (pid, mname) in enumerate(targets):
+    tried_official = False
+    i = 0
+    while i < len(targets):
+        pid, mname = targets[i]
+        i += 1
         if is_cancelled(cancel_event):
             return
         eff = get_effective_config(pid, mname)
-        _log_effective(eff, stream=True, attempt=(i + 1, len(targets)))
+        _log_effective(eff, stream=True, attempt=(i, len(targets)))
         started = time.time()
         for attempt in range(1, settings["retry_times"] + 1):
             spoke = False
+            # 继承全局时先攒一小段正文再吐：中转站有时回 200 + 整段拒答话术，
+            # 要赶在正文露出去之前认出来才能无感改打官方。
+            refusal_scope = _refusal_fallback_scope(provider)
+            pending = ""
             try:
                 for kind, text in _stream_once(eff, messages, timeout, cancel_event):
+                    if kind == "content" and refusal_scope:
+                        pending += text
+                        if looks_like_refusal_text(pending):
+                            err = LLMRefusalError("LLM 返回拒答：" + pending.strip()[:120])
+                            err.llm_refusal = True
+                            raise err
+                        if len(pending) < 120:
+                            continue
+                        text, pending = pending, ""
                     if kind == "content":
                         spoke = True
                     yield kind, text
+                if pending:
+                    if looks_like_refusal_text(pending):
+                        err = LLMRefusalError("LLM 返回拒答：" + pending.strip()[:120])
+                        err.llm_refusal = True
+                        raise err
+                    spoke = True
+                    yield "content", pending
                 _note_persona_used(pid, eff)
                 return
             except Exception as e:
                 if spoke:
                     raise
                 last_err = e
+                if _schedule_official_retry(e, provider, pid, mname, targets, i,
+                                            tried_official, require_vision=require_vision):
+                    tried_official = True
+                    break
+                if _is_refusal_error(e):
+                    log.warning("[chain] %s / %s 拒答，不重试不拉黑：%s",
+                                pid, mname, _brief(e, 100))
+                    break
                 wait = _retry_wait(attempt, started, e, settings)
                 if wait is None:
                     if _is_unreachable(e):

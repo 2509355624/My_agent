@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import friend_app                       # noqa: E402
 from app.gateways import friend_auth  # noqa: E402
+from app.core import admin_auth      # noqa: E402
 
 
 class _FakeResp(object):
@@ -206,9 +207,13 @@ class StreamForwardTest(unittest.TestCase):
         rate.assert_any_call("showimg")
 
     def test_other_image_branches_are_not_exposed(self):
-        """`/api/image` 底下还有 QQ 私聊/群聊的图，只放 `web/` 这一支。"""
+        """`/api/image` 底下 QQ 私聊/群聊的图不进公开群友网关。
+
+        管理白名单走 5175 本地 admin_auth 闸：没有 ad_sess 直接 401，不把请求
+        送到上游；带群友 fr_sess 的访客拿不到图。
+        """
         r = self._client_for_qq().get("/api/image/qq/私聊_123/x.png")
-        self.assertEqual(r.status_code, 404)
+        self.assertEqual(r.status_code, 401)
 
     def _client_for_qq(self):
         c = friend_app.app.test_client()
@@ -589,6 +594,131 @@ class HtmlGzipTest(unittest.TestCase):
             out = friend_app._gzip_html(resp)
         self.assertIsNone(out.headers.get("Content-Encoding"))
         self.assertEqual(out.data, b'{"ok":true}')
+
+
+class AdminRelayTest(unittest.TestCase):
+    """站主专属反代（2026-12-25）：本地 admin_auth 闸 + 直连本机 5174。"""
+
+    def setUp(self):
+        self.sess = mock.MagicMock()
+        p = patch.object(friend_app, "_new_session", return_value=self.sess)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _resp(self, body=b'{"ok": true}', ctype="application/json",
+              status=200):
+        r = mock.MagicMock()
+        r.status_code = status
+        r.content = body
+        r.headers = {"Content-Type": ctype}
+        r.cookies = {}
+        r.iter_content = lambda n: [body]
+        return r
+
+    def _admin_client(self):
+        c = friend_app.app.test_client()
+        c.set_cookie(admin_auth.COOKIE_NAME, admin_auth.issue_cookie("owner"))
+        return c
+
+    def test_anon_admin_page_redirects_to_login(self):
+        c = friend_app.app.test_client()
+        r = c.get("/admin")
+        self.assertEqual(r.status_code, 302)
+        self.assertEqual(r.headers["Location"], "/admin/login")
+        self.assertFalse(self.sess.request.called, "未登录不该打到上游")
+
+    def test_anon_admin_api_is_401(self):
+        c = friend_app.app.test_client()
+        r = c.get("/api/usage")
+        self.assertEqual(r.status_code, 401)
+        self.assertFalse(self.sess.request.called)
+
+    def test_anon_root_is_public_gallery(self):
+        """未登录根路径仍是群友画廊/登录页，不走管理反代。"""
+        c = friend_app.app.test_client()
+        r = c.get("/")
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse(self.sess.request.called)
+
+    def test_admin_root_relays_to_5174(self):
+        """站主登录态根路径 → 5174 Agent Web 首页。"""
+        self.sess.request.return_value = self._resp(
+            body=b"<html>agent web</html>", ctype="text/html")
+        c = self._admin_client()
+        r = c.get("/")
+        self.assertEqual(r.status_code, 200)
+        args = self.sess.request.call_args
+        self.assertEqual(args.args[0], "GET")
+        self.assertEqual(args.args[1], friend_app.ADMIN_UPSTREAM + "/")
+        self.assertEqual(args.kwargs["headers"]["X-Friend-Token"],
+                         friend_auth.secret())
+
+    def test_admin_api_relays_to_5174(self):
+        self.sess.request.return_value = self._resp()
+        c = self._admin_client()
+        r = c.get("/api/agents")
+        self.assertEqual(r.status_code, 200)
+        args = self.sess.request.call_args
+        self.assertEqual(args.args[1],
+                         friend_app.ADMIN_UPSTREAM + "/api/agents")
+        # 上游不收到 ad_sess 群友态以外的 cookie；令牌头必须带上。
+        self.assertNotIn(admin_auth.COOKIE_NAME, args.kwargs["headers"])
+
+    def test_admin_gen_branch_relays(self):
+        """跑图台接口在管理态也直连 5174，不进群友登录闸。"""
+        self.sess.request.return_value = self._resp()
+        c = self._admin_client()
+        r = c.post("/api/gen/channels")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.sess.request.call_args.args[1],
+                         friend_app.ADMIN_UPSTREAM + "/api/gen/channels")
+
+    def test_admin_providers_branch_relays(self):
+        """公开 /api/providers 在管理态也直连 5174，不裁剪成群友精简清单。"""
+        self.sess.request.return_value = self._resp()
+        c = self._admin_client()
+        r = c.get("/api/providers")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.sess.request.call_args.args[1],
+                         friend_app.ADMIN_UPSTREAM + "/api/providers")
+
+    def test_admin_login_page_is_local(self):
+        """登录页由 5175 本地签发，不经过上游 5174。"""
+        c = friend_app.app.test_client()
+        r = c.get("/admin/login")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("/admin/login/check", r.get_data(as_text=True))
+        self.assertFalse(self.sess.request.called)
+
+    def test_admin_login_check_wrong_password_is_401(self):
+        with patch.object(admin_auth, "configured", return_value=True), \
+             patch.object(admin_auth, "verify_password",
+                          return_value=(False, "账号或密码不对")):
+            c = friend_app.app.test_client()
+            r = c.post("/admin/login/check", json={"user": "x", "password": "y"})
+        self.assertEqual(r.status_code, 401)
+
+    def test_admin_login_check_success_sets_cookie(self):
+        with patch.object(admin_auth, "configured", return_value=True), \
+             patch.object(admin_auth, "verify_password",
+                          return_value=(True, "")):
+            c = friend_app.app.test_client()
+            r = c.post("/admin/login/check", json={"user": "owner", "password": "x"})
+        self.assertEqual(r.status_code, 200)
+        self.assertIn(admin_auth.COOKIE_NAME, r.headers.get("Set-Cookie", ""))
+
+    def test_unknown_path_is_404(self):
+        c = self._admin_client()
+        r = c.get("/no_such_admin_page")
+        self.assertEqual(r.status_code, 404)
+        self.assertFalse(self.sess.request.called)
+
+    def test_public_image_dir_is_not_admin_path(self):
+        """公开两支图片目录不能被 `/api/image/` 管理前缀兜住。"""
+        anon = friend_app.app.test_client()
+        r = anon.get("/api/image/web/x.png")
+        # 走公开 proxy_web_img → _forward 未登录 401，不是管理闸拦截。
+        self.assertEqual(r.status_code, 401)
 
 
 if __name__ == "__main__":

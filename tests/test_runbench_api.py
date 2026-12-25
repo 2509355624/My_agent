@@ -158,6 +158,32 @@ class CoverTest(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(os.path.getmtime(second), mtime1)
 
+    def test_ensure_thumb_sm_is_smaller_than_480(self):
+        # 2026-12-20 QQ 跑图台首屏瘦身：?s=sm 走 320px / q75 小号缩略图
+        from PIL import Image
+        big = os.path.join(self._tmp, "big_sm.png")
+        Image.new("RGB", (800, 1200), (40, 160, 90)).save(big)
+        runbench_api.save_cover("小图", big)
+        sm = runbench_api.ensure_thumb_sm("小图")
+        self.assertTrue(sm)
+        self.assertTrue(sm.endswith(".thumb_sm.jpg"))
+        with Image.open(sm) as im:
+            self.assertEqual(max(im.size), runbench_api._THUMB_SM_LONG)
+            self.assertEqual(im.format, "JPEG")
+        big_thumb = runbench_api.ensure_thumb("小图")
+        self.assertLess(os.path.getsize(sm), os.path.getsize(big_thumb))
+
+    def test_ensure_thumb_sm_no_cover_returns_empty(self):
+        self.assertEqual(runbench_api.ensure_thumb_sm("不存在"), "")
+
+    def test_ensure_thumb_sm_corrupt_cover_returns_empty(self):
+        # 坏封面（如现存 anima-2s 的 24 字节 png）不能抛异常，返回空让路由 404
+        bad = os.path.join(self._tmp, "bad.png")
+        with open(bad, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+        runbench_api.save_cover("坏图", bad)
+        self.assertEqual(runbench_api.ensure_thumb_sm("坏图"), "")
+
 
 class RunbenchTokenTest(unittest.TestCase):
     """friend_auth 跑图台令牌：签名域独立、roundtrip、过期。"""
@@ -182,6 +208,19 @@ class RunbenchTokenTest(unittest.TestCase):
         ok = friend_auth.make_outfit_token("private", "123456789")
         self.assertIsNone(friend_auth.parse_outfit_token(rk))
         self.assertIsNone(friend_auth.parse_runbench_token(ok))
+
+    def test_device_token_is_private_and_long_lived(self):
+        # 2026-12-21：私聊本机长期令牌 30 天；群聊不签长期令牌
+        from app.gateways import friend_auth
+        dk = friend_auth.make_runbench_device_token("private", "123456789")
+        self.assertEqual(friend_auth.parse_runbench_token(dk),
+                         ("private", "123456789"))
+        exp = int(dk.split(".")[2])
+        delta = exp - int(friend_auth._now())
+        self.assertGreaterEqual(delta, 29 * 86400)
+        self.assertLessEqual(delta, 31 * 86400)
+        self.assertEqual(
+            friend_auth.make_runbench_device_token("group", "987654321"), "")
 
     def test_invalid_target_rejected(self):
         from app.gateways import friend_auth

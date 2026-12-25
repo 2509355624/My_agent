@@ -404,6 +404,17 @@ class SkillIdChannelTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(direct_gen._parse_channel(text)[0], skill)
 
+    def test_rs29_belongs_to_anima_not_moss_rs_29(self):
+        """anima 的 rs29 不能被 MOSS 画风库的 rs-29 抢走（归一化都变 rs29）。"""
+        self.assertEqual(direct_gen._parse_channel("rs29 一个女孩"),
+                         ("rs29", "一个女孩"))
+        self.assertEqual(direct_gen._parse_channel("rs-29 一个女孩"),
+                         ("rs-29", "一个女孩"))
+        self.assertEqual(direct_gen._fixed_chan("rs29", ""), "rs29")
+        self.assertEqual(direct_gen._fixed_chan("rs-29", ""), "rs-29")
+        self.assertEqual(direct_gen._fixed_chan("rs_29", ""), "rs29")
+        self.assertEqual(direct_gen._fixed_chan("rs 29", ""), "rs29")
+
     def test_unknown_compound_word_is_not_a_channel(self):
         """带下划线的英文 tag 一大堆（yae_miko_ / pink_hair），没命中白名单
         就不是渠道——这道闸保证它只是正文。"""
@@ -1645,6 +1656,23 @@ class RevisionPipelineTest(unittest.TestCase):
         self.assertEqual(m_gen.call_args.kwargs["skill"], "hd_3_clear")
         self.assertNotIn("seed", m_gen.call_args.kwargs)
 
+    def test_model_filled_seed_is_passed_to_generation(self):
+        # 引用自家图 + 模型在 JSON 里填了 seed → 原样传给生成，模板里看得到原种子。
+        out, _d, _m, m_gen, m_text = self._decide(
+            "同种子跑",
+            '{"skill": "hd_3_clear", "prompt": "logged, miku", "seed": 414004422}',
+            quoted="编号 HT-20261005-010329-595",
+            lookup_row={"prompt": "logged, miku", "skill": "hd_3_clear",
+                        "seed": "414004422"})
+        self.assertEqual(out, "")
+        self.assertEqual(m_gen.call_args.kwargs["seed"], 414004422)
+        msg = m_text.call_args[0][0][0]
+        content = msg["content"]
+        sent = content if isinstance(content, str) else "".join(
+            p.get("text", "") for p in content)
+        self.assertIn("414004422", sent)
+        self.assertIn("原种子", sent)
+
     def test_foreign_image_ignores_last_job(self):
         # 引用别人的图 / 自己发的图：上一轮任务的原提示词**绝不冒充这张图的
         # 提示词**，也不再当旁证（2026-12-06 用户拍板：「只要有图就不给上一单」）。
@@ -2238,7 +2266,7 @@ class LastJobLedgerTest(unittest.TestCase):
 
     def test_ledger_is_used_after_memory_is_empty(self):
         image_log.save("HT-1", prompt="miku, old", skill="hd_3_clear",
-                       target="group", target_id=123)
+                       target="group", target_id=123, seed="424242")
         with mock.patch.object(direct_gen.qq_api, "current_session_key",
                                return_value="group_1"), \
              mock.patch.object(direct_gen.qq_api, "current_context",
@@ -2246,8 +2274,21 @@ class LastJobLedgerTest(unittest.TestCase):
             job = direct_gen._last_job("group_1")
         self.assertEqual(job["skill"], "hd_3_clear")
         self.assertEqual(job["prompt"], "miku, old")
+        self.assertEqual(job["seed"], "424242")
         self.assertEqual(direct_gen._last_job_line(job),
-                         "[直达生图] hd_3_clear：miku, old")
+                         "[直达生图] hd_3_clear：miku, old\nseed：424242")
+
+    def test_memory_job_gets_seed_from_matching_ledger_row(self):
+        direct_gen._remember_job("group_1", "hd_3_clear", "miku, old")
+        image_log.save("HT-1", prompt="miku, old", skill="hd_3_clear",
+                       target="group", target_id=123, seed="424242")
+        with mock.patch.object(direct_gen.qq_api, "current_session_key",
+                               return_value="group_1"), \
+             mock.patch.object(direct_gen.qq_api, "current_context",
+                               return_value=("group", 123)):
+            job = direct_gen._last_job("group_1")
+        self.assertEqual(job["seed"], "424242")
+        self.assertIn("seed：424242", direct_gen._last_job_line(job))
 
     def test_other_session_is_not_reused(self):
         image_log.save("HT-1", prompt="miku, old", skill="hd_3_clear",
@@ -2412,6 +2453,11 @@ class NamedChannelBeatsComicTest(unittest.TestCase):
                                "prompt": "izumi_sagiri, 1girl, silver hair"})
         self.assertEqual(m_ask.call_count, 2)            # 补了一次重问
         self.assertIn("不要用 generate_comic", m_ask.call_args[0][0])
+
+    def test_model_filled_seed_survives_translate(self):
+        reply = dict(self.SINGLE, seed=414004422)
+        out, _ = self._translate([reply])
+        self.assertEqual(out.get("seed"), 414004422)
 
     def test_second_miss_still_uses_the_named_channel(self):
         # 重问还是漫画 → 兜底：按点名渠道出一张（brief 当提示词），渠道不丢。
@@ -3196,6 +3242,35 @@ class UnifiedIntentTest(unittest.TestCase):
             self.addCleanup(direct_gen.pop_qa, key)
         return out, m_llm, m_gen
 
+    def test_ask_uses_60s_timeout(self):
+        """提示词转译/直达生图统一给 60s，与全局 LLM_REQUEST_TIMEOUT 对齐。"""
+        with mock.patch.object(direct_gen.llm, "call_llm",
+                               return_value='{"skill": "silver", "prompt": "cat"}') as m:
+            direct_gen._ask("hello")
+        self.assertEqual(m.call_args.kwargs.get("timeout"), 60)
+
+    def test_nai_drops_model_auto_seed(self):
+        """模型没被告知要种子、却抄了上一张 seed → NAI 直接忽略，不能报错。"""
+        out, _m_llm, m_gen = self._decide(
+            "画一张白毛少女",
+            llm_reply='{"skill": "nai", "prompt": "1girl, white hair", "seed": 123456789}')
+        self.assertEqual(out, "")
+        self.assertEqual(m_gen.call_args.kwargs["skill"], "nai")
+        self.assertNotIn("seed", m_gen.call_args.kwargs)
+
+    def test_nai_seed_guard_only_keeps_explicit_requests(self):
+        self.assertIsNone(direct_gen._drop_unasked_nai_seed(
+            "nai", "画一张白毛少女", 123456789))
+        self.assertIsNone(direct_gen._drop_unasked_nai_seed(
+            "nai_wide", "画一张白毛少女", 123456789))
+        for text in ("同种子再来一张", "原种子重跑", "用 123456789 跑一张",
+                     "seed: 123456789"):
+            self.assertEqual(direct_gen._drop_unasked_nai_seed(
+                "nai", text, 123456789), 123456789, text)
+        # 非 NAI 渠道不动
+        self.assertEqual(direct_gen._drop_unasked_nai_seed(
+            "silver", "画一张", 123456789), 123456789)
+
     def test_private_question_gets_single_llm_answer(self):
         out, m_llm, m_gen = self._decide("你知道NovelAI是什么吗？")
         self.assertEqual(out, "大大怪在呢")
@@ -3347,11 +3422,15 @@ class RandomCommandTest(unittest.TestCase):
     def test_more_channels_text(self):
         # 2026-10-05 用户口径：按**关键词**识别——带全角冒号、夹在别的话里都算，
         # 不再要求整条精确匹配（用户实际发过「：更多渠道」掉进了兜底）。
+        # 2026-12-22：不再回旧渠道清单，直接回跑图台链接（渠道完整）。
         for t in ("/更多渠道", "更多渠道", "：更多渠道", "／更多渠道",
                   "大大怪 更多渠道", "还有更多渠道吗"):
-            with self.subTest(t=t):
+            with self.subTest(t=t), \
+                    mock.patch.object(direct_gen, "_runbench_text",
+                                      return_value="RUNBENCH-LINK") as m_rb:
                 out, m_gen, _m_llm = self._decide(t)
-                self.assertEqual(out, direct_gen.MORE_CHAN_TEXT)
+                self.assertEqual(out, "RUNBENCH-LINK")
+                m_rb.assert_called_once()
                 m_gen.assert_not_called()
 
     def _quiet(self, text, at_me=False):
@@ -3377,10 +3456,11 @@ class RandomCommandTest(unittest.TestCase):
 
     def test_saying_the_name_still_gets_the_list(self):
         """喊了名字就照旧直回——门槛只挡「没在跟我说话」的消息。"""
-        for t, want in (("大大怪 更多渠道", direct_gen.MORE_CHAN_TEXT),
-                        ("大大怪 使用指南", direct_gen.GUIDE_TEXT)):
-            with self.subTest(t=t):
-                self.assertEqual(self._quiet(t), want)
+        with mock.patch.object(direct_gen, "_runbench_text",
+                               return_value="RUNBENCH-LINK"):
+            self.assertEqual(self._quiet("大大怪 更多渠道"), "RUNBENCH-LINK")
+        self.assertEqual(self._quiet("大大怪 使用指南"),
+                         direct_gen.GUIDE_TEXT)
 
     def test_cunny_listed_in_both_menus(self):
         # 2026-10-05：cunny 渠道要同时出现在「使用指南」和「/更多渠道」里。
@@ -4399,6 +4479,46 @@ class ReviseQuoteOwnerTest(unittest.TestCase):
         self.assertNotIn("burger", prompt)
 
 
+class DirectRatioTest(unittest.TestCase):
+    """QQ 直达生图自然语言比例（2026-12-22）：横屏/16:9 要透传给生成器。"""
+
+    def _decide_ratio(self, text):
+        seen = {}
+
+        def fake_enqueue(*args, **kw):
+            seen.update(kw)
+            return "ok"
+
+        with mock.patch.object(direct_gen, "_prefetch_search", return_value=""), \
+                mock.patch.object(direct_gen, "_translate",
+                                  return_value={"skill": "silver",
+                                                "prompt": "a cat"}), \
+                mock.patch.object(direct_gen, "_enqueue",
+                                  side_effect=fake_enqueue), \
+                mock.patch.object(direct_gen, "_remember_job"):
+            direct_gen.decide(text, [], False, at_me=True)
+        return seen.get("ratio")
+
+    def test_landscape_word_sets_16_9(self):
+        self.assertEqual(self._decide_ratio("横屏画只猫"), "16:9")
+
+    def test_explicit_ratio_wins(self):
+        self.assertEqual(self._decide_ratio("画只猫 4:5"), "4:5")
+
+    def test_no_ratio_stays_none(self):
+        self.assertIsNone(self._decide_ratio("画只猫"))
+
+    def test_revise_carries_ratio_to_enqueue(self):
+        seen = {}
+        with mock.patch("app.integrations.vision.describe",
+                        return_value='{"skill": "silver", "prompt": "a cat"}'), \
+                mock.patch.object(direct_gen, "_enqueue",
+                                  side_effect=lambda *a, **k: seen.update(k) or "ok"), \
+                mock.patch.object(direct_gen, "_remember_job"):
+            direct_gen._revise("横屏改红", ["http://x/1.png"], [], ratio="16:9")
+        self.assertEqual(seen.get("ratio"), "16:9")
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -5136,6 +5256,8 @@ class PrivateKeywordEntryTest(unittest.TestCase):
 
     def test_decide_returns_the_runbench_url(self):
         out = self._decide("跑图台")
+        self.assertIn("/runbench?k=", out)
+        out = self._decide("/更多渠道")
         self.assertIn("/runbench?k=", out)
 
     def test_decide_returns_the_workbench_url(self):

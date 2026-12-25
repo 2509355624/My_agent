@@ -29,6 +29,8 @@ WEBUI_PORT = int(os.getenv("QQ_WEBUI_PORT", "5099"))
 
 # 用哪个 agent 的人设与工具白名单
 QQ_AGENT_ID = os.getenv("QQ_AGENT_ID", "qq")
+# 私聊 Agent 模式专用的独立助手（借用机制按 private_<QQ> 切换，历史单独存）
+QQ_AGENT_MODE_ID = os.getenv("QQ_AGENT_MODE_ID", "qq_agent")
 
 # 触发规则
 QQ_PRIVATE_ENABLE = _env_bool("QQ_PRIVATE_ENABLE", True)   # 是否响应私聊

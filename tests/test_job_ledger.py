@@ -230,6 +230,17 @@ class ResumeTest(_TempLedger):
             self.assertIsNone(image_jobs.resume_pending())
         m_one.assert_called_once()
 
+    def test_resume_pending_cleans_queue_store_after_delivery(self):
+        """补发完要清掉重跑存档，防止重启后再排一次、用户收两张一样的图。"""
+        from app.features.image import queue_store
+        job_ledger.add(self.rec)
+        with mock.patch.object(image_jobs, "_restore_queued"), \
+             mock.patch.object(image_jobs, "_resume_one", return_value=True), \
+             mock.patch.object(queue_store, "drop") as m_drop:
+            t = image_jobs.resume_pending()
+            t.join(5)
+        m_drop.assert_called_once_with(self.TAG)
+
 
 class QueuedLostTest(_TempLedger):
     """重启时「还在排队」的那几张：救不回来，但**必须让人知道**（2026-11-26）。

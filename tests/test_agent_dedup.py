@@ -178,6 +178,22 @@ class SubmitStopsTheLoopTest(_DedupRunner):
         self.assertIn("已经排上队了", texts[0])
         self.assertNotIn("不要输出图片地址", texts[0])
 
+    def test_process_text_with_a_tool_call_is_not_emitted_before_the_tool_runs(self):
+        """跟工具同轮的正文是过程叙述，等最终答复再发；不先流出去。"""
+        self._patch_llm(["我先查一下\n[[TOOL:get_time]][[/TOOL]]", "现在是 12:00"])
+        events = self._collect("几点了")
+        self.assertEqual(self._assistant_texts(events), ["现在是 12:00"])
+
+    def test_held_process_text_is_emitted_as_fallback_after_submission(self):
+        """提交后没有最终答复时，暂存的过程正文在工具结果之后兜底发出。"""
+        self._patch_llm(["233，排上了\n" + _block("1girl"), "不该出现"])
+        events = self._collect()
+        types = [e["type"] for e in events]
+        result_at = types.index("tool_result")
+        assistant_at = [i for i, t in enumerate(types) if t == "assistant"]
+        self.assertTrue(assistant_at and all(i > result_at for i in assistant_at))
+        self.assertIn("233，排上了", self._assistant_texts(events)[0])
+
     def test_repeat_call_in_the_next_iteration_never_happens(self):
         """旧用例的意图仍然成立：第二轮绝不会再执行一次生图。"""
         self._patch_llm([
@@ -398,6 +414,67 @@ class RepeatNoteWordingTest(unittest.TestCase):
     def test_image_note_states_the_one_image_rule(self):
         note = agent._REPEAT_IMAGE_NOTE
         self.assertIn("一次请求只允许提交一张图", note)
+
+
+class QuestionGuardTest(_DedupRunner):
+    """2026-12-23：用户在追问/反馈时，代码级硬拦 generate_image，不扣积分。"""
+
+    def test_detector(self):
+        cases_block = [
+            "这个椅子怎么不对，为什么会出现两把椅子？",
+            "变成三条腿了，然后椅背为什么在胸前",
+            "你他妈先回答我的问题可以吗？我问你问题呢？你跑什么图",
+            "为什么右下角会出现一个镜头？提示词哪里有问题？",
+            "妈的，你这个跟之前那个有什么差别？又跑回原来那个图了",
+            "你看得到图片吗？你先回答我",
+            "这个不对",
+        ]
+        for s in cases_block:
+            self.assertTrue(agent._user_asks_without_draw_intent(s), s)
+        cases_allow = [
+            "画一个",
+            "帮我画一个草神纳西妲，坐在教室翘二郎腿",
+            "/sty-qinggan 锚定女孩的服饰颜色款式，无人的教室，低角度仰角",
+            "重画一张，把右下角那个镜头去掉",
+            "改一下，只去掉镜头，其他不变",
+        ]
+        for s in cases_allow:
+            self.assertFalse(agent._user_asks_without_draw_intent(s), s)
+
+    def test_quote_header_does_not_grant_draw_permission(self):
+        text = ("233：[引用 大大怪 的消息] HT-20261223-192313-885 · 1024×1536\n"
+                "引用这张图：「提取提示词」拿原词 ｜ 说需求 = 照着改图\n\n"
+                "为什么右下角会出现一个镜头？")
+        self.assertTrue(agent._user_asks_without_draw_intent(text))
+
+    def test_explanation_plus_tool_on_question_is_blocked(self):
+        """复刻 19:30 现场：先解释原因，又在末尾附一张 generate_image。"""
+        fake = self._patch_llm([
+            "原因是 Camera at 那句被画成了相机。\n" + _block("1girl"),
+            "不该再调模型",
+        ])
+        events = self._collect("为什么右下角会出现一个镜头？")
+        self.assertEqual(self.executed, [])          # 没跑图、没扣分
+        self.assertEqual(fake.calls, 1)              # 解释已发出，不再多调一轮
+        texts = self._assistant_texts(events)
+        self.assertTrue(any("原因是" in t for t in texts))
+        notes = self._results()
+        self.assertTrue(any("没有执行，也没有扣积分" in (m.get("content") or "")
+                            for m in notes))
+        self.assertFalse(any("一次请求只允许提交一张图" in (m.get("content") or "")
+                             for m in notes))        # 不是重复闸文案
+
+    def test_tool_only_on_question_gets_reasked_to_answer(self):
+        fake = self._patch_llm([_block("1girl"), "这是原因说明"])
+        events = self._collect("你先回答我，为什么变成三条腿")
+        self.assertEqual(self.executed, [])
+        self.assertEqual(fake.calls, 2)
+        self.assertEqual(self._assistant_texts(events), ["这是原因说明"])
+
+    def test_explicit_redraw_still_executes(self):
+        self._patch_llm([_block("1girl")])
+        self._collect("重画一张，去掉右下角镜头，其他不变")
+        self.assertEqual(len(self.executed), 1)
 
 
 if __name__ == "__main__":

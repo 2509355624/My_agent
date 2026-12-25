@@ -28,18 +28,62 @@
 
   .pad { display: flex; height: calc(100vh - 45px); }
 
-  /* ── 左：渠道列 ───────────────────────── */
-  .channels { width: 208px; flex: none; border-right: 1px solid var(--border-soft);
-    display: flex; flex-direction: column; background: var(--bg-elev); }
-  .ch-head { padding: 10px 12px 6px; font-size: 12px; color: var(--text-dim); }
-  .ch-list { overflow-y: auto; flex: 1; padding: 0 6px 10px; }
-  .ch-item { padding: 7px 10px; border-radius: var(--radius-sm); cursor: pointer;
-    margin-bottom: 2px; border: 1px solid transparent; }
-  .ch-item:hover { background: var(--bg-input); }
-  .ch-item.on { background: var(--bg-input); border-color: var(--accent); }
-  .ch-item .id { font-size: 13px; }
+  /* ── 左：渠道列（2026-12-19 改成带封面的图文卡片墙）──
+     rs / gf / yume 这些画风基本只能靠封面图分辨，纯文字列表没法挑；照 QQ
+     跑图台的做法：顶部分组标签（/api/gen/channels 的 groups）+ 双列封面卡。
+     封面走 /api/runbench/cover/<渠道id>（免令牌、缩略图 immutable 缓存），
+     没封面的渠道（moss-rs / moss-yume / i2i 等）落回占位块显示渠道名。 */
+  .channels { width: 348px; flex: none; border-right: 1px solid var(--border-soft);
+    display: flex; flex-direction: column; background: var(--bg-elev); min-height: 0; }
+  .ch-head { padding: 10px 12px 6px; font-size: 12px; color: var(--text-dim);
+    display: flex; align-items: center; gap: 6px; }
+  .ch-head .n { margin-left: auto; color: var(--text-mute); font-size: 11px; }
+  .gchips { display: flex; gap: 6px; overflow-x: auto; overflow-y: hidden;
+    padding: 0 10px 8px; flex: none; scrollbar-width: none; }
+  .gchips::-webkit-scrollbar { display: none; }
+  .gchip { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px;
+    padding: 4px 9px; border: 1px solid var(--border); border-radius: 999px;
+    background: transparent; color: var(--text-dim); font: inherit; font-size: 12px;
+    cursor: pointer; white-space: nowrap; }
+  .gchip:hover { color: var(--text); border-color: var(--text-mute); }
+  .gchip.on { border-color: var(--accent); color: var(--text);
+    background: rgba(124, 92, 255, .14); }
+  .gchip .gc { font-size: 11px; color: var(--text-mute); }
+  .gchip.on .gc { color: var(--accent); }
+  .ch-list { overflow-y: auto; flex: 1; padding: 2px 10px 12px;
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px; align-content: start; scrollbar-gutter: stable;
+    overscroll-behavior: contain; }
+  /* 注意：.ch-item 不能加 overflow:hidden —— 作为 grid 子项会把整张卡的行高
+     算塌（实测 265px → 158px，封面被裁掉）；圆角裁切交给里面的 .cov 自己做 */
+  .ch-item { position: relative; display: block;
+    border: 1px solid var(--border-soft); border-radius: var(--radius-sm);
+    background: var(--bg); cursor: pointer; }
+  .ch-item:hover { border-color: rgba(124, 92, 255, .5); }
+  .ch-item.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  /* 高度交给 img 自己撑（aspect-ratio 放在列向 flex 子项 .cov 上会被算成 0 高，
+     2026-12-19 实测过）；无封面时 .cov.none 自己用 aspect-ratio 占位。 */
+  .ch-item .cov { position: relative; width: 100%; background: var(--bg-input);
+    border-radius: calc(var(--radius-sm) - 1px) calc(var(--radius-sm) - 1px) 0 0;
+    overflow: hidden; }
+  .ch-item .cov img { display: block; width: 100%; height: auto; aspect-ratio: 3 / 4;
+    object-fit: cover; }
+  .ch-item .cov .ph { display: none; padding: 6px; font-size: 12px; font-weight: 600;
+    color: var(--text-dim); text-align: center; word-break: break-all; }
+  .ch-item .cov.none { aspect-ratio: 3 / 4; display: flex; align-items: center;
+    justify-content: center; }
+  .ch-item .cov.none img { display: none; }
+  .ch-item .cov.none .ph { display: block; }
+  .ch-item .cov .chk { position: absolute; top: 6px; right: 6px; width: 18px;
+    height: 18px; border-radius: 50%; background: var(--accent); color: #fff;
+    font-size: 11px; line-height: 18px; text-align: center; display: none; }
+  .ch-item.on .cov .chk { display: block; }
+  .ch-item .meta { padding: 6px 8px 8px; }
+  .ch-item .id { font-size: 13px; line-height: 1.3; overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap; }
   .ch-item .sum { font-size: 11px; color: var(--text-mute); margin-top: 2px;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 2;
+    line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 
   /* ── 中：展示区 + 输入栏 ───────────────── */
   .stage { flex: 1; display: flex; flex-direction: column; min-width: 0; }
@@ -244,12 +288,14 @@
     .topbar .sub { display: none; }
     .pad { display: flex; flex-direction: column; height: auto;
       min-height: calc(100vh - 46px); min-height: calc(100dvh - 46px); }
-    .channels { width: 100%; max-height: 104px; border-right: 0;
+    .channels { width: 100%; max-height: 248px; border-right: 0;
       border-bottom: 1px solid var(--border-soft); }
     .ch-head { padding: 8px 12px 4px; }
+    .gchips { padding: 0 10px 6px; }
     .ch-list { display: flex; gap: 8px; overflow-x: auto; overflow-y: hidden;
-      padding: 6px 10px 10px; }
-    .ch-item { flex: 0 0 auto; min-width: 148px; margin: 0; padding: 7px 10px; }
+      padding: 2px 10px 10px; }
+    .ch-item { flex: 0 0 auto; width: 112px; }
+    .ch-item .sum { -webkit-line-clamp: 1; line-clamp: 1; }
     .stage { min-height: 0; }
     .view { min-height: 240px; padding: 12px; }
     .composer { padding: 10px 12px 12px; }
@@ -273,7 +319,8 @@
   <div class="pad">
     <!-- 左：渠道列 -->
     <aside class="channels">
-      <div class="ch-head">生图渠道（和 QQ 机器人同一份清单）</div>
+      <div class="ch-head"><span>生图渠道</span><span class="n" id="chCount"></span></div>
+      <div class="gchips" id="gChips" role="tablist" aria-label="渠道分组"></div>
       <div class="ch-list" id="chList"><div class="h-empty">加载中…</div></div>
     </aside>
 
@@ -382,6 +429,8 @@
 
 <script>
 let CHANNELS = [];
+let GROUPS = [];            // 分组标签（{key, label, count}），来自 /api/gen/channels
+let CUR_GROUP = '';         // 当前看的分组（只影响左边卡片墙显示哪一组）
 let CUR = localStorage.getItem('gp_channel') || '';
 let JOBS = [];              // 最近一次 status 拿到的任务
 let HISTORY = [];           // 账本行（新的在前）
@@ -525,25 +574,102 @@ async function copyText(text) {
   } catch (e) { toast('复制失败：' + e.message); return false; }
 }
 
-// ── 渠道列 ────────────────────────────────
+// ── 渠道列（2026-12-19 图文卡片墙）────────────
+// 分组标签来自 /api/gen/channels 的 groups（anima / moss / MOSS画风 / krea2 /
+// 画风 / 高清 / 其他，和 QQ 跑图台同一套）；每张卡的封面走
+// /api/runbench/cover/<渠道id>（免令牌、缩略图长期缓存），拿不到封面就退回
+// 占位块显示渠道名。点卡片 = 原 pick()，分组只影响左边显示哪一组。
+function chGroupOf(id) {
+  const c = CHANNELS.find(x => x.id === id);
+  return c ? (c.group || 'other') : '';
+}
+
 async function loadChannels() {
   try {
     const d = await api('/api/gen/channels');
     CHANNELS = d.channels || [];
+    GROUPS = d.groups || [];
   } catch (e) { toast('渠道列加载失败：' + e.message); return; }
-  const box = document.getElementById('chList');
-  if (!CHANNELS.length) { box.innerHTML = '<div class="h-empty">一个渠道都没有</div>'; return; }
+  if (!CHANNELS.length) {
+    document.getElementById('chList').innerHTML = '<div class="h-empty">一个渠道都没有</div>';
+    return;
+  }
+  if (!CHANNELS.some(c => c.id === CUR)) CUR = CHANNELS[0].id;
+  // 落点：上次看的分组还在就用它；否则落在「上次选的渠道」那一组；再不行第一组。
+  let g = '';
+  try { g = localStorage.getItem('gp_group') || ''; } catch (e) {}
+  if (!GROUPS.some(x => x.key === g)) {
+    g = chGroupOf(CUR) || (GROUPS[0] ? GROUPS[0].key : '');
+  }
+  CUR_GROUP = g;
+  renderGroupChips();
+  paintChannelGrid();
+  renderNaiArtists();
+  showCur();
+  loadLoras(CUR);
+}
+
+function renderGroupChips() {
+  const box = document.getElementById('gChips');
   box.innerHTML = '';
-  for (const c of CHANNELS) {
+  for (const g of GROUPS) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'gchip' + (g.key === CUR_GROUP ? ' on' : '');
+    b.dataset.g = g.key;
+    const t = document.createElement('span'); t.textContent = g.label;
+    const n = document.createElement('span'); n.className = 'gc'; n.textContent = g.count;
+    b.append(t, n);
+    b.onclick = () => setGroup(g.key);
+    box.appendChild(b);
+  }
+}
+
+function setGroup(key) {
+  if (key === CUR_GROUP) return;
+  CUR_GROUP = key;
+  try { localStorage.setItem('gp_group', key); } catch (e) {}
+  document.querySelectorAll('.gchip').forEach(el =>
+    el.classList.toggle('on', el.dataset.g === key));
+  paintChannelGrid();
+}
+
+function paintChannelGrid() {
+  const box = document.getElementById('chList');
+  const rows = CHANNELS.filter(c => (c.group || 'other') === CUR_GROUP);
+  const cnt = document.getElementById('chCount');
+  if (cnt) cnt.textContent = rows.length + ' 个';
+  box.innerHTML = '';
+  if (!rows.length) { box.innerHTML = '<div class="h-empty">这一组还没有渠道</div>'; return; }
+  for (const c of rows) {
     const el = document.createElement('div');
     el.className = 'ch-item' + (c.id === CUR ? ' on' : '');
     el.dataset.id = c.id;
-    el.innerHTML = '<div class="id"></div>' +
-      (c.summary ? '<div class="sum"></div>' : '');
+    const cov = document.createElement('div');
+    cov.className = 'cov';
+    const img = document.createElement('img');
+    img.alt = ''; img.loading = 'lazy';
+    img.src = '/api/runbench/cover/' + encodeURIComponent(c.id);
+    img.onerror = () => cov.classList.add('none');
+    const ph = document.createElement('span');
+    ph.className = 'ph'; ph.textContent = c.label || c.id;
+    const chk = document.createElement('span');
+    chk.className = 'chk'; chk.textContent = '✓';
+    cov.append(img, ph, chk);
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    const nm = document.createElement('div');
+    nm.className = 'id';
     // 展示名（2026-10-29）：`label` 是 skill.md 里写的中文名（如 moss-light
     // → "moss光影"），id 仍是提交参数。没有 label 就照旧显示 id。
-    el.querySelector('.id').textContent = c.label || c.id;
-    if (c.summary) el.querySelector('.sum').textContent = c.summary;
+    nm.textContent = c.label || c.id;
+    meta.append(nm);
+    if (c.summary) {
+      const sum = document.createElement('div');
+      sum.className = 'sum'; sum.textContent = c.summary;
+      meta.append(sum);
+    }
+    el.append(cov, meta);
     bindHoverCard(el, () => ({
       title: (c.label && c.label !== c.id) ? (c.label + '（' + c.id + '）') : c.id,
       body: [c.summary || '', c.cloud ? '云端渠道（NAI）' : '',
@@ -553,15 +679,16 @@ async function loadChannels() {
     el.onclick = () => pick(c.id);
     box.appendChild(el);
   }
-  if (!CHANNELS.some(c => c.id === CUR)) CUR = CHANNELS[0].id;
-  renderNaiArtists();
-  showCur();
-  loadLoras(CUR);
 }
 
 function pick(id) {
   CUR = id;
   localStorage.setItem('gp_channel', id);
+  const g = chGroupOf(id);
+  if (g) {
+    CUR_GROUP = g;
+    try { localStorage.setItem('gp_group', g); } catch (e) {}
+  }
   document.querySelectorAll('.ch-item').forEach(el =>
     el.classList.toggle('on', el.dataset.id === id));
   showCur();

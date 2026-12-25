@@ -310,5 +310,24 @@ class RealMossTemplateTest(unittest.TestCase):
         self.assertTrue(re.search(r"__[A-Z_]+__", raw))
 
 
+class RatioFromTextTest(unittest.TestCase):
+    """QQ 对话自然语言比例（2026-12-22）：显式比例优先于中文说法。"""
+
+    def test_explicit_ratio(self):
+        self.assertEqual(gen_params.ratio_from_text("画个女孩 16:9"), "16:9")
+        self.assertEqual(gen_params.ratio_from_text("画个女孩 16：9"), "16:9")
+        self.assertEqual(gen_params.ratio_from_text("9:16 手机壁纸"), "9:16")
+
+    def test_chinese_alias(self):
+        self.assertEqual(gen_params.ratio_from_text("横屏画只猫"), "16:9")
+        self.assertEqual(gen_params.ratio_from_text("竖屏画只猫"), "9:16")
+        self.assertEqual(gen_params.ratio_from_text("方图画只猫"), "1:1")
+
+    def test_explicit_beats_alias_and_time_is_ignored(self):
+        self.assertEqual(gen_params.ratio_from_text("横屏，但要 4:5"), "4:5")
+        self.assertIsNone(gen_params.ratio_from_text("12:30 我在吃饭"))
+        self.assertIsNone(gen_params.ratio_from_text("画只猫"))
+
+
 if __name__ == "__main__":
     unittest.main()

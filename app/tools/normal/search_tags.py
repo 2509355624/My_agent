@@ -184,6 +184,8 @@ DEFAULT_MAX_PER_HIT = 8
 HARD_MAX_PER_HIT = 40
 DEFAULT_MAX_HITS = 5
 HARD_MAX_HITS = 20
+HARD_MAX_BATCH = 8
+BATCH_MAX_CHARS = 4000
 
 _CJK = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
 # 中文列形如「银狼（崩坏：星穹铁道）」→ 主名 = 剥掉尾部的（作品名）
@@ -888,7 +890,7 @@ def extract(text, max_keys=20, budget=600, rng=None):
 
 def search_tags(query="", max_per_hit=DEFAULT_MAX_PER_HIT,
                 max_hits=DEFAULT_MAX_HITS, random=False, cat=None,
-                count=DEFAULT_RANDOM_COUNT, pattern=None):
+                count=DEFAULT_RANDOM_COUNT, pattern=None, queries=None):
     """在 anima-tags 标签库里查一个中文名或 tag 名，返回候选列表。
 
     两种用法（二选一）：
@@ -896,6 +898,7 @@ def search_tags(query="", max_per_hit=DEFAULT_MAX_PER_HIT,
     **① 查词**（默认）——给 query，返回候选列表。
       - query: 要查的词或**整句话**。中文名走滑窗（「帮我画个银狼在打游戏」能
                捞出「银狼」）；ASCII 的 tag 名走精确/前缀查。两种都会跑，结果合并。
+      - queries: 一次传多个词（最多 8 个），返回合并结果；省多轮系统提示词开销。
       - max_per_hit: 每个命中最多列几个候选，默认 8（硬上限 40）。超出时先给
                无括号的基础 tag，再提示还剩多少个变体。
       - max_hits: 最多列几个命中，默认 5（硬上限 20）。整句话里的通用词会撞出
@@ -909,6 +912,32 @@ def search_tags(query="", max_per_hit=DEFAULT_MAX_PER_HIT,
     """
     if random:
         return random_tags(cat=cat or "1", count=count, pattern=pattern)
+
+    if queries is not None:
+        if isinstance(queries, str):
+            raw_qs = [queries]
+        elif isinstance(queries, (list, tuple)):
+            raw_qs = list(queries)
+        else:
+            return "错误: queries 需要字符串数组，例如 [\"初音未来\", \"银狼\"]。"
+        qs = []
+        for x in raw_qs:
+            q = str(x or "").strip()
+            if q and q not in qs:
+                qs.append(q)
+        if not qs:
+            return "错误: queries 不能为空。给一个或多个要查的词。"
+        qs = qs[:HARD_MAX_BATCH]
+        if len(qs) == 1:
+            return search_tags(qs[0], max_per_hit=max_per_hit,
+                               max_hits=max_hits)
+        parts = [search_tags(q, max_per_hit=max_per_hit, max_hits=max_hits)
+                 for q in qs]
+        out = ("批量标签库检索（%d 个词）\n\n%s"
+               % (len(qs), "\n\n---\n\n".join(parts)))
+        if len(out) > BATCH_MAX_CHARS:
+            out = out[:BATCH_MAX_CHARS] + "\n…（批量结果过长，已截断；可按需减少查询词）"
+        return out
 
     q = (query or "").strip()
     if not q:
@@ -1002,6 +1031,8 @@ tool = {
         "properties": {
             "query": {"type": "string",
                       "description": "要查的中文名（银狼、初音未来）或英文 tag 名（silver_wolf），也可以直接给用户整句话。random 模式下不用填"},
+            "queries": {"type": "array", "items": {"type": "string"},
+                        "description": "批量查询：一次传多个词（最多 8 个），后端合并返回一份结果；要查多个词时优先用它，不要一个词调一轮"},
             "max_per_hit": {"type": "integer",
                             "description": "每个命中最多列几个候选，默认 8（硬上限 40）"},
             "max_hits": {"type": "integer",

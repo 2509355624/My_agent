@@ -203,6 +203,21 @@ class AnthropicXmlFormTest(unittest.TestCase):
                 '<parameter=nums">50</parameter></function></tool_call>')
         self.assertEqual(parse_tool_calls(text)[0]["args"], {"nums": "50"})
 
+    def test_deepseek_dsml_form(self):
+        # 2026-12-23 私聊 1379675234 实测：模型吐出 DeepSeek 原生 DSML 标签，
+        # 竖线是全角 U+FF5C，参数标签还带 string="true" 属性。
+        text = ('\n\n<｜｜DSML｜｜ calls>\n'
+                '<｜｜DSML｜｜ invoke name="generate_image">\n'
+                '<｜｜DSML｜｜ parameter name="prompt" string="true">a cat</｜｜DSML｜｜ parameter>\n'
+                '<｜｜DSML｜｜ parameter name="skill" string="true">sty-qinggan</｜｜DSML｜｜ parameter>\n'
+                '</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>')
+        calls = parse_tool_calls(text)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["name"], "generate_image")
+        self.assertEqual(calls[0]["args"],
+                         {"prompt": "a cat", "skill": "sty-qinggan"})
+        self.assertEqual(_strip_tool_blocks(text).strip(), "")
+
     def test_canonical_invoke_form(self):
         text = ('<tool_call><invoke name="generate_image">'
                 '<parameter name="prompt">a cat</parameter></invoke></tool_call>')
@@ -363,6 +378,75 @@ class TruncatedToolCallTest(unittest.TestCase):
         """回归：闭合正常的块后面跟正文，仍要保留正文。"""
         txt = '[[TOOL:generate_image]]{"prompt": "a"}[[/TOOL]]画完了'
         self.assertEqual(_strip_tool_blocks(txt), "画完了")
+
+
+class BareJsonToolCallTest(unittest.TestCase):
+    """2026-12-24 实测：模型漏写工具壳，只吐一串 generate_image 参数 JSON。"""
+
+    SAMPLE = ('{"skill": "anima-real", "prompt": "1girl, mature female, '
+              'sitting on a dark armchair", "seed": 1, "source_image": 1}')
+
+    def test_bare_json_parsed_as_generate_image(self):
+        calls = parse_tool_calls(self.SAMPLE)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["name"], "generate_image")
+        self.assertEqual(calls[0]["args"]["skill"], "anima-real")
+        self.assertEqual(calls[0]["args"]["seed"], 1)
+        self.assertEqual(calls[0]["args"]["source_image"], 1)
+        self.assertEqual(_strip_tool_blocks(self.SAMPLE).strip(), "")
+
+    def test_bare_json_with_surrounding_prose(self):
+        text = "好的，按这个跑：\n" + self.SAMPLE + "\n稍等。"
+        self.assertEqual(parse_tool_calls(text)[0]["name"], "generate_image")
+        self.assertEqual(_strip_tool_blocks(text).strip(), "好的，按这个跑：\n\n稍等。")
+
+    def test_bare_json_with_tool_key(self):
+        text = ('{"tool": "generate_image", "prompt": "a cat", '
+                '"skill": "anima-2n"}')
+        calls = parse_tool_calls(text)
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("tool", calls[0]["args"])
+
+    def test_prompt_containing_braces_and_quotes(self):
+        text = ('{"prompt": "a sign that says \\"hello {world}\\"", '
+                '"skill": "anima-2n"}')
+        calls = parse_tool_calls(text)
+        self.assertEqual(calls[0]["args"]["prompt"],
+                         'a sign that says "hello {world}"')
+
+    def test_plain_prompt_json_not_misjudged(self):
+        # 只有 prompt 没有 generate_image 其它参数，或含未知键 → 当普通正文
+        for text in ('{"prompt": "a cat"}',
+                     '{"name": "a", "prompt": "a cat"}',
+                     '{"prompt": "a cat", "tool": "send_sticker"}'):
+            self.assertEqual(parse_tool_calls(text), [], text)
+            self.assertEqual(_strip_tool_blocks(text), text)
+
+    def test_unwrap_json_prompt_inside_generate_image(self):
+        from app.tools.normal.generate_image import _unwrap_json_tool_prompt
+        prompt, skill, source_image, seed = _unwrap_json_tool_prompt(
+            self.SAMPLE)
+        self.assertEqual(prompt, "1girl, mature female, sitting on a dark armchair")
+        self.assertEqual(skill, "anima-real")
+        self.assertEqual(source_image, "1")
+        self.assertEqual(seed, 1)
+
+    def test_unwrap_outer_explicit_params_win(self):
+        from app.tools.normal.generate_image import _unwrap_json_tool_prompt
+        prompt, skill, source_image, seed = _unwrap_json_tool_prompt(
+            self.SAMPLE, skill="anima-2n", source_image="abc.png", seed=99)
+        self.assertEqual(skill, "anima-2n")
+        self.assertEqual(source_image, "abc.png")
+        self.assertEqual(seed, 99)
+
+    def test_unwrap_plain_prompt_untouched(self):
+        from app.tools.normal.generate_image import _unwrap_json_tool_prompt
+        self.assertEqual(
+            _unwrap_json_tool_prompt("1girl, sitting on a chair, {draft}"),
+            ("1girl, sitting on a chair, {draft}", None, "", None))
+        self.assertEqual(
+            _unwrap_json_tool_prompt("{not json}"),
+            ("{not json}", None, "", None))
 
 
 if __name__ == "__main__":

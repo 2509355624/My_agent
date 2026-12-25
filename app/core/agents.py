@@ -209,140 +209,179 @@ def vision_choice(agent_id):
     return (pid, model.strip())
 
 
-# ─── 私聊每日生图额度 ────────────────────────────────
+# ─── 私聊每日生图积分与 Agent 模式 ───────────────────
 
-# 默认每人每天 10 张（2026-09-30 用户拍板：「私聊除非我给白名单，不然单人每天
-# 最多生成 10 个图」）。**默认是开的**——这条需求本身就是要它生效，写成默认关
-# 等于上线后还得手动去管理页点一下。
-PRIVATE_IMAGE_DAILY_LIMIT_DEFAULT = 10
+# 2026-12-23 改为积分制：1 积分 = 1 分钱面值。
+# 对外口径 5 分/张 → API 5 积分/张；Agent 实测总成本只高约 0.1～0.2 分/张，
+# 取 7 积分/张覆盖峰值、冷启动和长上下文波动（用户拍板 7 积分）。
+PRIVATE_IMAGE_POINTS_API = 5
+PRIVATE_IMAGE_POINTS_AGENT = 7
+# 每天免费 20 张 × 5 积分 = 100 积分。
+PRIVATE_IMAGE_DAILY_POINTS_DEFAULT = 100
+# 兼容旧名字：旧测试 / 旧代码里还叫 DAILY_LIMIT。
+PRIVATE_IMAGE_DAILY_LIMIT_DEFAULT = PRIVATE_IMAGE_DAILY_POINTS_DEFAULT
+LEGACY_IMAGE_POINT_FACTOR = 5
 
 
-def private_image_daily_limit_raw(agent_id):
-    """settings 里存的**原始**上限，不看开关。管理页回显输入框用它——开关关掉时
-    也得能看见原来的数字，否则「临时放开一下」就变成「把配置弄丢了」。
+def private_image_cost(agent_mode=False):
+    """一张私聊图扣多少积分：API 5，Agent 7。"""
+    return PRIVATE_IMAGE_POINTS_AGENT if agent_mode else PRIVATE_IMAGE_POINTS_API
 
-    写坏了回落默认 10 而不是回落「不限」：宁可比对方想的多扣几张，也别因为一个
-    手滑的字符串把限流悄悄变成全开。
+
+def private_image_daily_points_raw(agent_id):
+    """settings 里存的**原始**每日免费积分，不看开关。管理页回显输入框用它。
+
+    新键 `private_image_daily_points`；老配置只有 `private_image_daily_limit`
+    （单位是「张」）时按 1 张 = 5 积分换算，默认 20 张 → 100 积分。
     """
     s = load_settings(agent_id)
-    v = s.get("private_image_daily_limit")
+    v = s.get("private_image_daily_points")
     if isinstance(v, bool) or not isinstance(v, (int, float)):
-        return PRIVATE_IMAGE_DAILY_LIMIT_DEFAULT
+        legacy = s.get("private_image_daily_limit")
+        if isinstance(legacy, bool) or not isinstance(legacy, (int, float)):
+            return PRIVATE_IMAGE_DAILY_POINTS_DEFAULT
+        return int(legacy) * LEGACY_IMAGE_POINT_FACTOR
     return int(v)
 
 
-def private_image_daily_limit(agent_id):
-    """**生效**的私聊每人每天生图上限。返回 0 表示不限。
-
-    - `private_image_quota_on` 为 False ⇒ 0（管理员临时关掉限流，数字留着）；
-    - 否则就是 settings 里的数字（0 / 负数 = 不限）。
-    """
+def private_image_daily_points(agent_id):
+    """**生效**的私聊每人每天免费积分；返回 0 表示不限量。"""
     s = load_settings(agent_id)
     if s.get("private_image_quota_on") is False:
         return 0
-    return private_image_daily_limit_raw(agent_id)
+    return private_image_daily_points_raw(agent_id)
+
+
+# 兼容旧调用名：现在返回的单位都是积分，不再是「张」。
+def private_image_daily_limit_raw(agent_id):
+    return private_image_daily_points_raw(agent_id)
+
+
+def private_image_daily_limit(agent_id):
+    return private_image_daily_points(agent_id)
 
 
 def private_image_quota_whitelist(agent_id):
-    """免额名单：这些 QQ 在私聊里生图不限量。
-
-    **刻意不复用 private_whitelist**（用户 2026-09-30 选的）：那个名单管的是
-    「谁能私聊」，一旦哪天把它打开，名单里的人就会顺带变成「生图不限量」——
-    两件事的语义必须分开，否则以后想临时放开私聊都不敢动。
-    """
+    """旧的免额名单（保留兼容；现在默认空，管理页不再主推）。"""
     s = load_settings(agent_id)
     return set(str(x) for x in (s.get("private_image_quota_whitelist") or []))
 
 
-def image_quota_allowed(agent_id, target, target_id):
-    """私聊每日生图额度闸。返回 (True, "") 或 (False, 拒绝理由)。
+def private_agent_enabled(agent_id):
+    """私聊 Agent 模式总开关；默认开（显式 False 才全局停用）。
 
-    **只对私聊生效**：群聊、网页端一律放行（用户 2026-09-30 明确只要私聊限流）。
-    白名单里的人不限量。限流关掉（上限 0）时整段是空操作。
+    2026-12-23 改成赞助用户自己发 /agent 开关后，默认值改为开：白名单里的
+    用户才可切，个人默认仍是 API；站主仍可用这个总开关一键停掉所有人的 Agent。
+    """
+    s = load_settings(agent_id)
+    return s.get("private_agent_enabled") is not False
 
-    这里只**读**计数，不扣——扣额在 `generate_image` 里真正接单之后
-    （见 app/image_quota.py 的 charge），否则「检查」这一步自己就把额度吃了。
+
+def private_agent_users(agent_id):
+    """私聊走 Agent 模式的 QQ 名单（settings.json 的 private_agent_users）。"""
+    s = load_settings(agent_id)
+    return set(str(x) for x in (s.get("private_agent_users") or []))
+
+
+def is_private_agent_user(agent_id, uid):
+    """总开关打开 **且** 该 QQ 在赞助/白名单里 = 有资格使用 Agent 模式。
+
+    有资格不等于已经开启：还必须自己发 /agent，个人默认仍是 API。
+    """
+    return bool(private_agent_enabled(agent_id)
+                and str(uid) in private_agent_users(agent_id))
+
+
+def private_agent_hint(agent_id, uid, agent_mode=False):
+    """给有资格的用户在回执里看的一行模式切换提示；其他人返回空串。"""
+    if not is_private_agent_user(agent_id, uid):
+        return ""
+    if agent_mode:
+        return ("当前 Agent 模式（每张 7 积分）；发 /api 可切回 API 模式"
+                "（每张 5 积分）")
+    return ("发 /agent 可开启 Agent 模式（每张 7 积分，比 API 的 5 积分更贵）")
+
+
+def image_quota_allowed(agent_id, target, target_id, agent_mode=False):
+    """私聊生图积分闸。返回 (True, "") 或 (False, 拒绝理由)。
+
+    **只对私聊生效**：群聊、网页端一律放行。
+    每天先免费 `limit` 积分，用完后再看积分余额；免费剩余 + 余额不够
+    本张要扣的积分（API 5 / Agent 7）就拒绝。拒绝话术不带价格。
+    这里只读不扣——扣额在 `generate_image` 真正接单之后。
     """
     if target != "private":
         return True, ""
-    limit = private_image_daily_limit(agent_id)
+    limit = private_image_daily_points(agent_id)
     if limit <= 0:
         return True, ""
     if str(target_id) in private_image_quota_whitelist(agent_id):
         return True, ""
     from app.features.image import quota as image_quota
+    from app.features.image import balance as image_balance
+    cost = private_image_cost(agent_mode)
     used = image_quota.used(target_id)
-    if used >= limit:
-        return False, ("今天的免费额度用完了（%d/%d 张），明天 0 点恢复"
-                       % (used, limit))
-    return True, ""
+    free_left = max(0, limit - used)
+    if free_left + image_balance.get(target_id) >= cost:
+        return True, ""
+    return False, "你的额度已耗尽，明天 0 点恢复"
 
 
-def image_quota_line(agent_id, target, target_id):
-    """给模型看的一行「这个私聊会话现在的生图额度状态」；非私聊返回空串。
-
-    **为什么需要它**（2026-10-01 用户报「加了白名单，AI 还说我限额了」）：
-    额度拒一次之后，那句「今天私聊生图的额度用完了」会作为 tool_result 永久
-    留在会话历史里。管理员随后把人加进免额名单，**模型不知道**——它照着历史
-    里的旧拒绝继续回话，而且因为那句里写着「别再重试」，它连工具都不再调一次
-    （实测那几轮日志全是 `工具=-`，一次都没重新检查）。结果就是「白名单明明
-    生效了，机器人却咬死说限额」。
-
-    额度闸本身没错（`image_quota_allowed` 确实放行白名单），错在模型手里
-    没有**当下**的事实。这行跟着 extra_context 每轮现取现用、出流即弃
-    （与 `[最近生图]` 同一通道），给它一个当前锚点。
-
-    **只在私聊输出**：群聊、网页端一律不限流，不该多出这一行白占尾巴
-    （用户 2026-10-01 明确「群聊其实没有生图限制，不用管」）。
-
-    三种状态**都要说话**，包括限流被关掉的那种。早先 `limit <= 0` 直接返回
-    空串，理由是「没什么可说就别占尾巴」——那正好把上面这个 bug 又开了一个
-    口子：管理员为了救人临时把限流关掉，历史里那句「额度用完」就成了**唯一**
-    还有得看的信号，模型继续说限额。空串在这里不是「省字」，是「沉默」，而
-    沉默对模型来说等于没有反驳证据。
-
-    结尾那句「以本行为准」不是客套：模型手里同时有这行（每轮新）和历史里的
-    旧拒绝（永不消失），得明确告诉它该信哪个，否则它常常挑旧的说。
-    """
+def image_quota_line(agent_id, target, target_id, agent_mode=False):
+    """给模型看的一行「当前私聊生图积分状态」；非私聊返回空串。"""
     if target != "private":
         return ""
     tail = ("（这行是当前状态、每轮都重新算，**以它为准**；"
             "历史里那句「额度用完」若与它冲突，已经不作数了。）")
-    limit = private_image_daily_limit(agent_id)
+    limit = private_image_daily_points(agent_id)
+    cost = private_image_cost(agent_mode)
     if limit <= 0:
-        return ("[私聊生图额度] 管理员**已经把限流关掉**（或还没设上限），"
-                "这个人不限张数，直接画。" + tail)
+        return ("[私聊生图积分] 管理员**已经把限流关掉**（或还没设上限），"
+                "这个人不限积分，直接画。" + tail)
     if str(target_id) in private_image_quota_whitelist(agent_id):
         state = "这个人在免额名单里（赞助用户，无限量），**不限量**，可以直接画。"
     else:
         from app.features.image import quota as image_quota
+        from app.features.image import balance as image_balance
         used = image_quota.used(target_id)
-        if used >= limit:
-            state = ("今天已用 %d/%d 张，**已经用满**，要等**明天 00:00**（本地"
-                     "日期一翻篇）才恢复；别再调 generate_image，"
-                     "直接告诉对方明天再来。" % (used, limit))
+        bal = image_balance.get(target_id)
+        free_left = max(0, limit - used)
+        if free_left <= 0 and bal > 0:
+            state = ("今天免费积分 %d/%d 已用满，另有**余额 %d 积分**，还能画——"
+                     "本张扣 %d 积分余额（**接单就扣**），现在可以接单。"
+                     % (used, limit, bal, cost))
+        elif free_left + bal < cost:
+            if free_left <= 0:
+                state = ("今天免费积分 %d/%d **已经用满**，余额 %d 积分不够本张 %d 积分，"
+                         "要等**明天 00:00**（本地日期一翻篇）才恢复；"
+                         "别再调 generate_image，直接告诉对方明天再来。"
+                         % (used, limit, bal, cost))
+            else:
+                state = ("今天已用积分 %d/%d，**积分已经不够本张 %d 积分**"
+                         "（免费剩 %d、余额 %d），要等**明天 00:00**（本地日期一翻篇）"
+                         "才恢复；别再调 generate_image，直接告诉对方明天再来。"
+                         % (used, limit, cost, free_left, bal))
         else:
-            state = ("今天已用 %d/%d 张，**还能画 %d 张**，现在可以接单"
-                     "（额度**接单就扣**，不是出图才扣）。"
-                     % (used, limit, limit - used))
+            state = ("今天已用积分 %d/%d，免费剩 %d 积分、余额 %d 积分；"
+                     "本张扣 %d 积分，现在可以接单（**接单就扣**）。"
+                     % (used, limit, free_left, bal, cost))
             from app.features.image import jobs as image_jobs
             inflight = image_jobs.inflight_count(target, target_id)
             if inflight:
                 state += ("其中 %d 张还在排队/生成中，**图还没发出去**——"
                           "对方说「没收到图」时先想这几张，别当没画过。"
                           % inflight)
-    return "[私聊生图额度] " + state + tail
+    return "[私聊生图积分] " + state + tail
 
 
 def private_image_quota_info(agent_id, target_id):
-    """管理页私聊行要显示的一条：{"limit": 10, "used": 3, "whitelisted": False}。
-
-    limit 为 0 表示不限量（管理页显示「不限」而不是「0 张」）。
-    """
+    """管理页私聊行要显示的一条：limit/used/balance 单位都是积分。"""
     from app.features.image import quota as image_quota
-    return {"limit": private_image_daily_limit(agent_id),
+    from app.features.image import balance as image_balance
+    return {"limit": private_image_daily_points(agent_id),
             "used": image_quota.used(target_id),
-            "whitelisted": str(target_id) in private_image_quota_whitelist(agent_id)}
+            "whitelisted": str(target_id) in private_image_quota_whitelist(agent_id),
+            "balance": image_balance.get(target_id)}
 
 
 def nai_allowed(agent_id, target, target_id):

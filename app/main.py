@@ -45,7 +45,7 @@ from app.config import (AGENT_PORT, WEB_DIR, COMFYUI_URL, MODEL, DOCUMENTS_DIR,
                         CONTEXT_BUDGET, IMAGE_AUDIT_PROMPT_MAX,
                         QQ_PRIVATE_ENABLE, QQ_WHITELIST_USERS,
                         VISION_PROMPT_MAX, VISION_PROVIDER, VISION_MODEL,
-                        QQ_AGENT_ID, provider_vision,
+                        QQ_AGENT_ID, QQ_AGENT_MODE_ID, provider_vision,
                         CUSTOM_PROVIDERS_FILE, load_custom_providers,
                         COMFYUI_OUTPUT_DIR)
 from app.core.config.llm import get_llm_settings, update_llm_settings
@@ -533,12 +533,16 @@ def get_llm_vision_probe():
 
 @app.route("/api/agents")
 def get_agents():
-    """返回所有 agent（供前端切换下拉）。
+    """返回可用的 agent 列表（供前端切换下拉）。
 
     实时扫 agents/ 目录、不缓存，所以新建一个 agent 目录后刷新页面即可用。
+    `qq_agent` 是 QQ 私聊画图专用、只允许站主在管理页借用，默认不在主站
+    下拉里露出；管理页用 `?all=1` 拿全量。
     """
-    return jsonify({"agents": agent_store.list_agents(),
-                    "default": DEFAULT_AGENT_ID})
+    items = agent_store.list_agents()
+    if request.args.get("all") != "1":
+        items = [a for a in items if a.get("id") != QQ_AGENT_MODE_ID]
+    return jsonify({"agents": items, "default": DEFAULT_AGENT_ID})
 
 
 @app.route("/api/models")
@@ -1219,14 +1223,19 @@ def get_agent_sessions(agent_id):
                     "private_whitelist": priv_wl,
                     "private_whitelist_on":
                         settings.get("private_whitelist_on") is not False,
-                    # 私聊每日生图额度（2026-09-30 加）：全局三件套 + 免额名单。
-                    # limit 为 0 = 不限量，管理页显示「不限」。
+                    # 私聊每日免费积分（单位：积分；limit 0 = 不限量）。
                     "private_image_quota_on":
                         settings.get("private_image_quota_on") is not False,
                     "private_image_daily_limit":
-                        agent_store.private_image_daily_limit(aid),
+                        agent_store.private_image_daily_points(aid),
+                    "private_image_daily_points":
+                        agent_store.private_image_daily_points(aid),
                     "private_image_quota_whitelist":
                         sorted(agent_store.private_image_quota_whitelist(aid)),
+                    "private_agent_enabled":
+                        agent_store.private_agent_enabled(aid),
+                    "private_agent_users":
+                        sorted(agent_store.private_agent_users(aid)),
                     "session_prompts":
                         settings.get("session_prompts") or {},
                     "session_prompt_agents":

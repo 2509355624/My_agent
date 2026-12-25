@@ -440,6 +440,30 @@ class ExtractTest(_Base):
         self.assertTrue(any(a in r["doc"] for a in ("shiruhino", "vivicat", "gyaza")))
 
 
+class BatchSearchTest(_Base):
+    """批量查询：一次调用返回多个词的合并结果，省多轮系统提示词。"""
+
+    def test_schema_exposes_queries(self):
+        schema = {t["name"]: t for t in TOOLS}["search_tags"]
+        props = schema["parameters"]["properties"]
+        self.assertIn("queries", props)
+        self.assertEqual(props["queries"]["type"], "array")
+
+    def test_batch_queries_return_merged_result(self):
+        out = st.search_tags(queries=["初音未来", "银狼"])
+        self.assertIn("批量标签库检索（2 个词）", out)
+        self.assertIn("hatsune_miku", out)
+        self.assertIn("silver_wolf_(honkai:_star_rail)", out)
+        self.assertIn("ginro_(dr._stone)", out)
+
+    def test_batch_dedupes_and_clamps_empty(self):
+        out = st.search_tags(queries=["初音未来", "初音未来", "  "])
+        self.assertIn("标签库检索: 初音未来", out)
+        self.assertNotIn("批量标签库检索", out)
+        self.assertTrue(st.search_tags(queries=["  "]).startswith("错误"))
+        self.assertFalse(st.search_tags(queries="x").startswith("错误"))
+
+
 class RandomTest(_Base):
     """随机抽样（用户 2026-10-06：「我要一个随机的画师出来，那么它是不是就
     可以？它想要随机，那么我们是不是应该有个随机的工具？」）。

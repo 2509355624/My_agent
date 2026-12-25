@@ -234,8 +234,44 @@ def _style_channels():
     return out
 
 
+# ─── MOSS 画风库编号渠道（2026-12-19）────────────────────────────────
+# 站主 MOSS 画风库的每条画风同步成一个固定渠道（`tools/sync_moss_style_channels.py`）：
+#   rs-01…（moss-rs / RS-MOSS）· gf-01…（moss-qunyou / MOSS 官方版）·
+#   yume-01…（moss-yume / YUME）
+# 和 sty-* 一样不逐条常驻模板：模板里只有一句族说明，原话点到编号时由
+# `_style_channel_hint` 精确补出「编号（首行简介 = 编号 · 画风库名/组合）」。
+# ⚠️ 编号里带连字符，`_SKILL_ID_RE` 天然能认成渠道词（进白名单后 QQ 点名可锁定）。
+_MOSS_STYLE_PREFIXES = ("rs-", "gf-", "yume-")
+_MOSS_STYLE_RE = re.compile(
+    r"(?<![0-9a-z_-])((?:rs|gf|yume)-\d{2,})(?![0-9a-z_-])")
+_MOSS_STYLE_CACHE = {}
+
+
+def _moss_style_channels():
+    """现役的 MOSS 画风库渠道 {id: 首行简介}。
+
+    取一次就缓存（目录只在重启后才会变，和 `_style_channels` 同口径）。
+    """
+    if _MOSS_STYLE_CACHE:
+        return _MOSS_STYLE_CACHE
+    try:
+        for sk in sorted(_allowed_skills()):
+            if not sk.startswith(("rs-", "gf-", "yume-")):
+                continue
+            sd = load_skill(sk) or {}
+            desc = ""
+            for line in str(sd.get("skill_md") or "").splitlines():
+                if line.strip().startswith("# "):
+                    desc = line.strip()[2:].strip()
+                    break
+            _MOSS_STYLE_CACHE[sk] = desc
+    except Exception:                                  # noqa: BLE001
+        log.exception("MOSS 画风渠道清单构建失败，按空处理")
+    return _MOSS_STYLE_CACHE
+
+
 def _style_channel_hint(text):
-    """原话里点了 sty 渠道（英文 id 或中文名）→ 给模型一段事实提示。
+    """原话里点了 sty 渠道（英文 id 或中文名）/ MOSS 画风库编号渠道 → 事实提示。
 
     返回 "" 表示没点名，模板保持原样（不吃预算）。
     贴句尾、没空格也算（实录就是「图片sty-caramel」这么打的）。
@@ -250,6 +286,14 @@ def _style_channel_hint(text):
             hits.append((cid, label))
         if len(hits) >= 4:
             break
+    if len(hits) < 4:
+        moss = _moss_style_channels()
+        for cid in _MOSS_STYLE_RE.findall(raw.lower()):
+            if any(c == cid for c, _ in hits) or cid not in moss:
+                continue
+            hits.append((cid, moss[cid] or cid.upper()))
+            if len(hits) >= 4:
+                break
     if not hits:
         return ""
     lines = "、".join("%s（%s）" % (c, l) if l else c for c, l in hits)
@@ -933,8 +977,15 @@ def _chan_norm_map():
         m = {}
         for k, v in _FIXED_CHAN_MAP.items():
             m.setdefault(_norm_chan_key(k), v)
-        for s in _allowed_skills() or ():
-            m.setdefault(_norm_chan_key(s), s)
+        allowed = sorted(_allowed_skills() or ())
+        # 手写渠道优先于生成出来的 MOSS 画风编号：rs29 只属于 anima，
+        # 不能被归一化同键的 MOSS rs-29 抢走（rs-29 本身仍可精确命中）。
+        for s in allowed:
+            if not str(s).startswith(_MOSS_STYLE_PREFIXES):
+                m.setdefault(_norm_chan_key(s), s)
+        for s in allowed:
+            if str(s).startswith(_MOSS_STYLE_PREFIXES):
+                m.setdefault(_norm_chan_key(s), s)
         _CHAN_NORM_MAP = m
     return _CHAN_NORM_MAP
 
@@ -949,6 +1000,8 @@ def _fixed_chan(token, text):
     token = re.sub(r"\s+", "", token).lower()
     if token == "qwen" and "超清" in text:
         return "qwen_image_v1"
+    if token in (_allowed_skills() or ()):
+        return token
     hit = _chan_norm_map().get(_norm_chan_key(token))
     if hit:
         return hit
@@ -1893,7 +1946,7 @@ def _runbench_text():
         return "这个会话没法发跑图台链接，私聊我发 /跑图台 试试。"
     where = "这里" if tgt == "private" else "本群"
     return ("跑图台：%s/runbench?k=%s\n"
-            "打开后点一张「随心配预设」卡片，填一句提示词，就用那套配方出图，"
+            "打开后点一张「官方渠道」卡片，填一句提示词，就用那个渠道出图，"
             "出好我直接发回%s。\n"
             "（链接 6 小时内有效，别转发给不认识的人）" % (url, k, where))
 
@@ -2157,8 +2210,14 @@ _WEB_TEMPLATE = (
     "就多等一轮。\n"
     "5. 不写渠道名、不写 LoRA、不写权重语法（`::`）。\n"
     "6. 用户只是在聊、提问、讨论画面 → 回 `{{\"reply\": \"…\"}}`，这轮不画。\n"
-    "7. 给了【引用原词】就是改写它：角色、服装、场景保留，按新需求改动作 /"
-    " 构图 / 镜头。\n"
+    "7. 给了【引用原词】就是改写它：角色、服装、场景保留，按新需求改动作 / 构图 / 镜头。"
+    "改视角/机位时按新角度重算可见物（低机位仰拍写 `low angle, looking up from floor level` + "
+    "`the floor fills the bottom foreground` + 桌底/椅面/大腿下侧可见，桌面顶面和桌面上的本子/手机/笔袋删掉；"
+    "俯视写 `high angle shot from above looking down`，桌面顶面这时可见）；"
+    "不能同时写地面仰拍和桌面物品，禁止写 `Camera` / `the camera` / `viewfinder`。"
+    "改手部动作时，手里原来拿的道具要跟着改：手要放桌上/腿上/脸上或空出来，就删掉 "
+    "`holding a pen/phone/cup`，改成放在旁边（`the pen lies on the desk beside her hand`）或省略，"
+    "不要死板保留旧道具。\n"
     "\n"
     "【引用原词】\n{anchor}\n"
     "\n"
@@ -2267,7 +2326,7 @@ _MASTER_TEMPLATE = (
     "「白毛双马尾」）→ 留空；用户点的是角色库没覆盖的渠道（krea2 / qwen / "
     "nai 这类）→ 留空。\n"
     "- `source_image` 填 1 表示垫图，判据见下面「带图轮怎么走」。\n"
-    "- `seed` 只在用户点名种子时填。用不上的字段省略。\n"
+    "- `seed`：**只有用户本轮明确点名某个种子、或明确说「同种子 / 相同种子 / 原种子」重跑时才填**；平时一律省略=随机，**不要因为【上一张】里带 seed 就照抄**。**NAI（nai / nai_wide）永远不要填 `seed`**（云端出图不认种子）。\n"
     "\n"
     "### 画连续漫画（仅私聊，且用户必须明说）\n"
     "\n"
@@ -2394,8 +2453,10 @@ _MASTER_TEMPLATE = (
     "`source_image` 留空，**不垫图**。照原提示词改掉对不上的那几个词，"
     "`skill` 沿用原渠道，`seed` 留空换种子重跑。\n"
     "\n"
-    "4. 要**另一张画面**——换角度 / 换景别 / 要全身照 / 重排构图 → "
-    "`source_image` 留空，拿原词把新需求并进去，用原渠道文生图重画。\n"
+    "4. 要**另一张画面**——换角度 / 换机位 / 换景别 / 要全身照 / 重排构图 → "
+    "`source_image` 留空，用原渠道文生图重画。**这不是局部修改**：角色、服装、光线可以保留，"
+    "但构图和可见物必须按新角度重建（低机位仰拍 = 地板占前景、桌底/椅面/大腿下侧可见、"
+    "桌面顶面和桌面物品删掉；俯视 = 从上往下、桌面顶面可见）；不能只在原词上追加一个 `low angle`。\n"
     "\n"
     "5. 改 / 加**画面里的文字**（海报标题 / 封面字、截图上的粉丝数或数字、招牌、"
     "字幕、水印、便签、台词气泡）——他明说「把这张图里的字改成 X」「附上文字 X」"
@@ -2434,6 +2495,40 @@ _MASTER_TEMPLATE = (
     "`cowboy shot` 到膝、`full body` 全身、`close-up` 只到脸），"
     "角度从那几个里挑一个；光写从哪来、照亮哪里、阴影落哪一侧、色温和天气。"
     "两三个场景词加两三个光线词就够，写长了会把人物和动作稀释掉。\n"
+    "\n"
+    "### 改视角 / 机位时，先重算「看得见什么」\n"
+    "\n"
+    "换视角不是往旧词里加一个 `low angle` / `from above` 就完事：必须按新机位列出"
+    "「现在能看到什么、看不到什么」，看不到的旧物件从 prompt 删掉，否则旧构图会把镜头"
+    "拉回原来的高度。\n"
+    "- **低机位仰拍（从地面往上拍）**：写 `low angle, looking up from floor level`，"
+    "写清 `the floor fills the bottom foreground`、从下往上看得到桌子底面/桌沿下方、"
+    "椅子座面下侧、大腿下侧；人物写 `her head is high above looking down toward the viewer`。"
+    "桌面顶面、桌面上的本子/手机/笔袋在这个角度看不到，必须从 prompt 删掉，"
+    "只保留桌子正面挡板和桌底能看到的部分。\n"
+    "- **俯视（从上往下拍）**：写 `high angle shot from above looking down`，"
+    "桌面顶面和桌面上的本子/手机/笔袋这时可以写；地面大部分看不到，就不要写地面细节。\n"
+    "- 只写 `low angle` / `looking up` / `from below` 这类标签词不够；"
+    "**禁止写 `Camera ...` / `the camera ...` / `a camera` / `viewfinder`**"
+    "（模型会把相机当物体画进画面），也不要写精确焦距或精确角度。\n"
+    "- 自检：prompt 里同时出现「地面仰拍」和「桌面上的本子/手机/笔袋/桌面顶面可见」"
+    "就是相互冲突，必须删掉后者。**用户改视角 / 机位 / 景别时，不适配"
+    "「只改一处、其余逐字保留」**：角色外观、服装、光线可以保留，但构图和可见物必须按新角度重写。\n"
+    "\n"
+    "### 改手部动作时，手和道具一起改\n"
+    "\n"
+    "用户改了手的位置或手势（手放桌面、腿上、脸颊旁、撑地、抱膝、拉衣角）时，"
+    "先按新动作写清这只手在做什么，再检查原来和这只手接触的道具。\n"
+    "- 新动作要求手空出来：删掉原词里 `holding a pen` / `holding a phone` / "
+    "`holding a cup` / `holding a book` 这类描写；东西要留在画面里就改成放下"
+    "（`the pen lies on the desk beside her hand` / `the phone rests on the desk`），"
+    "不需要就省略。不要让同一只手既 `rests on her cheek` 又 `holding a pen`。\n"
+    "- 新动作确实要拿东西才写 `holding ...`；不拿东西就写手空着贴在哪"
+    "（`her empty hand rests flat on the desk` / `her hand rests on her thigh`）。\n"
+    "- 另一只没被点名的手可以沿用原描写；被改动的那只手以及和它接触的道具必须一起改。"
+    "道具服务动作，不是“其余逐字保留”的死契约，可以放下、移开或省略。\n"
+    "- 自检：同一条手臂不能同时出现两个占用动作；原词里拿着的笔 / 手机 / 杯子"
+    "有没有按新动作删掉或放下，手里没东西就不要留 `holding ...`。\n"
     "\n"
     "缺的按常理补。材质、发色、体型用短语锁——`beige knit sweater` 一个词就定死"
     "织法；动作、位置、谁和谁接触成句写——短语并排时模型会把它们合并，"
@@ -2591,6 +2686,11 @@ _MASTER_TEMPLATE = (
     # sty-orange-soda（橘子汽水）= 蜜柑打底 + clear 皮肤 + gloss 光（带 @kibro 二段）。
     # 三条并存，「蜜柑」不再等于唯一一条。
     "另有 `sty-*` 风格渠道族（蜜柑 / 青柑 / 橘子汽水 / 焦糖 / 低眉 / 纸感），点名时照抄 id。\n"
+    # 2026-12-19：MOSS 画风库 37 条画风同步成编号渠道（rs-XX / gf-XX / yume-XX，
+    # 见 `tools/sync_moss_style_channels.py`）。同 sty 口径：模板只放族说明，
+    # 原话点到编号时由 `_style_channel_hint` 精确补（不逐条常驻，37 行整表
+    # 约 2k 字，13000 预算装不下；该预算用例改前基线已 13094 红）。
+    "另有 MOSS 画风库编号渠道（`rs-XX` / `gf-XX` / `yume-XX`），点名编号照抄 id。\n"
     # 2026-11-18：Qwen / Krea2 写法常驻固定块，吃前缀缓存；不是按当轮渠道
     # 临时拼的，所以它必须放在所有动态槽之前。
     + _CHANNEL_RULES +
@@ -2642,7 +2742,10 @@ _SEARCH_HEADER = (
 _REVISE_TEMPLATE = (
     "你是生图提示词修正器。用户引用一张图并提出要求（也可能只是让你看看、"
     "或问你点别的）。只输出 JSON 本体，格式：{{\"skill\": \"渠道id\", \"prompt\": "
-    "\"修正后的完整英文提示词\", \"source_image\": 1}}（用不上的参数一律省略）\n"
+    "\"修正后的完整英文提示词\", \"seed\": 123, \"source_image\": 1}}（用不上的参数一律省略；"
+    "用户说同种子 / 相同种子 / 原种子 / 用某个种子重跑时，把种子数字填进 `seed`，"
+    "引用自家图时原种子写在下文；没说种子就省略 `seed` 自动换新种子；"
+    "**NAI（nai / nai_wide）永远不要填 `seed`**（云端出图不认种子）)\n"
     # ── 漫画（2026-10-16）──────────────────────────────────────────
     # 改图管道原先**根本没有** `generate_comic` 这条路，模型物理上吐不出漫画：
     # 带引用图 +「silver 10张 漫画」→ 落成 silver-hd **单图**（19:44 私聊
@@ -2679,8 +2782,11 @@ _REVISE_TEMPLATE = (
     "- **原提示词是改的起点，不是死契约**{anchor_note}：\n"
     "   · 用户这轮原话里新提的角色 / 主体 / 需求优先：他换成别的角色、别的东西，"
     "就照新的写，**不要把旧主体（旧角色名 / 旧物件）又抄回来**压过新需求。\n"
-    "   · 只在「保留这张、只动点名那一处」时，其余没提到的身份 / 服装 / 姿势 / "
-    "场景尽量沿用原词；不要整段重写、不要同义替换、不要把长描写缩成短标签。\n"
+    "   · 只在「保留这张、只动点名那一处」且改的不是视角/机位/景别时，其余没提到的身份 / 服装 / 姿势 / "
+    "场景尽量沿用原词；不要整段重写、不要同义替换、不要把长描写缩成短标签。"
+    "改视角/机位/景别时按新角度重建构图和可见物，不能只追加一个 low angle 就把旧桌面物品留着；"
+    "改手部动作时，原来手里拿的笔/手机/杯子要随新动作删掉或放下（`the pen lies on the desk beside her hand`），"
+    "不能让同一只手一边贴脸/放桌上一边还写着 holding。\n"
     "   · 用户说「改 / 换 / 去掉 / 加上」但没点名角色 → 角色身份沿用旧的；"
     "只有他明说「换成 XX 角色 / 换成银发 / 换个瞳色」才改这些。\n"
     "- 原提示词是「（无）」时才按画面整段描述：那种情况说明这张不是本机器人画的图。\n"
@@ -2689,9 +2795,12 @@ _REVISE_TEMPLATE = (
     # Qwen 垫图只留给：改画面文字、动漫转真人、修复、点名 Qwen、溯源不到原渠道又要保构图。
     "- **渠道和垫不垫图（2026-12-05 二次拍板）：默认不垫图。**\n"
     "  ⓿ **默认路**：**`source_image` 留空**，把这张图当参考反推出一版新词，"
-    "在原词上按新需求改几个词，`skill` 沿用原渠道，`seed` 留空换种子，"
+    "在原词上按新需求改几个词，`skill` 沿用原渠道，`seed` 留空换种子"
+    "（用户明说同种子 / 相同种子时例外，填原种子），"
     "走文生图重新画。换装、增减衣物、去衣、加删物件、表情、姿势、朝向、换画风、要更精致"
-    "这类改动**全走这条**——不垫图、不默认 Qwen。\n"
+    "这类改动**全走这条**——不垫图、不默认 Qwen。**改手部动作时，手里原来的道具跟着手走**："
+    "手要放桌面/腿上/脸上/撑地或空出来，就删掉 `holding a pen/phone/cup`，"
+    "改成放下（`the pen lies on the desk beside her hand`）或省略，不要死板保留旧道具。\n"
     "  ① **只有原话明确要在原图上改才垫图**：出现图生图 / 垫图 / 在这张上改 / 照着画 / "
     "复刻 / 改这张。**唯一自动例外**：说「修复 / 修清楚 / 去糊」→ `qwen-restore` + 填 1。"
     "**能垫图的只有三个**（2026-12-05 三度收紧）：`qwen_image_v1`、`qwen-restore`、"
@@ -2716,8 +2825,10 @@ _REVISE_TEMPLATE = (
     "暗调 / 暖色 / 白天改晚上这类调色不算换画法，仍走 0；\n"
     "  ③ 指出哪里画错了——几只手指、手脚崩、物件位置不对、脸不像 → `source_image` 留空，"
     "照原提示词改掉对不上的那几个词，`skill` 沿用原渠道，`seed` 留空换种子重跑；\n"
-    "  ④ 要另一张画面——换角度 / 换景别 / 要全身照 / 重排构图 → `source_image` 留空，"
-    "把原词和新需求并起来，原渠道文生图；\n"
+    "  ④ 要另一张画面——换角度 / 换机位 / 换景别 / 要全身照 / 重排构图 → `source_image` 留空，"
+    "按新角度重算可见物（低机位仰拍写地板前景 + 桌底/椅面/大腿下侧可见，桌面顶面和桌面物品删掉；"
+    "俯视写 high angle shot from above；俯拍时桌面顶面可见），角色/服装/光线可保留，原渠道文生图；"
+    "不能只在旧词上追加一个 low angle。\n"
     "  ⑤ 用户**点名**渠道（如「krea2极光」「anima线条」「换成 silver」）→ 照他点的填，"
     "压过上面全部默认；用户自己给了提示词就原样用，不改写、不删词。\n"
     "- **渠道**：用户原话点名了渠道就照他点的填；没点名时按这轮需求判渠道，"
@@ -2793,8 +2904,17 @@ _REVISE_TEMPLATE = (
     "再对照账本原词，判是**哪个词写错了**还是**画面跑偏了**，只改对不上的那几处。"
     "**账本词和画面对不上时以画面为准**，别整段重写、别把对的部分也换掉。\n"
     "   改完直接重跑：**不填 `seed`**——不填就自动换一个新种子。"
-    "要的是另一张画面（换姿势 / 换角度 / 换景别 /「重画一版」/ 同感觉再来一张）"
-    "也走这条：不垫图、改词、换种子、原渠道重跑。\n"
+    "要的是另一张画面（换姿势 / 换角度 / 换机位 / 换景别 /「重画一版」/ 同感觉再来一张）"
+    "也走这条：不垫图、改词、换种子、原渠道重跑。**但改视角/机位/景别不是逐字保留局部词**："
+    "角色/服装/光线可保留，构图和可见物必须按新角度重算。低机位仰拍写 "
+    "`low angle, looking up from floor level`、`the floor fills the bottom foreground`、"
+    "从下往上看得到桌底/椅面下侧/大腿下侧、`her head is high above looking down toward the viewer`，"
+    "桌面顶面和桌面上的本子/手机/笔袋必须删掉（这个角度看不到，留着会把镜头拉回平视）；"
+    "俯视写 `high angle shot from above looking down`，桌面顶面和桌面物品这时可以写；"
+    "禁止写 `Camera` / `the camera` / `viewfinder`，也不能只追加一个 `low angle`。"
+    "改手部动作同理：手要放桌上/腿上/脸上/撑地或空出来，就删掉原词里的 "
+    "`holding a pen/phone/cup`，改成放在旁边或省略，不要死板保留旧道具；"
+    "同一条手臂不能同时既接触别处又 `holding ...`。\n"
     "   同画面只调色 / 换光（加滤镜 / 暗调 / 亮调 / 暖色 / 「白天改成晚上」）："
     "原提示词**原样保留**，只在末尾**追加**色彩与光线词"
     "（`dark tone, moody lighting, low-key lighting` / `warm color grade, "
@@ -2890,9 +3010,46 @@ _LAST_JOB = {}
 _JOB_LOCK = __import__("threading").Lock()
 
 
-def _remember_job(session_key, skill, prompt):
+def _seed_ok(seed):
+    return seed is not None and str(seed).strip() != ""
+
+
+# 用户原话里明确在要种子（不是在普通画面词里出现 seed）：同种子/原种子，或写了数字
+_SEED_ASK_RE = re.compile(
+    r"(?:同|相同|同一个?|同样的?|这个|用这个|原)种子|"
+    r"(?:seed|种子)\s*[:：=]?\s*\d+", re.I)
+
+
+def _asks_seed(text, seed=None):
+    t = str(text or "")
+    if _SEED_ASK_RE.search(t):
+        return True
+    return _seed_ok(seed) and str(seed).strip() in t
+
+
+def _drop_unasked_nai_seed(skill, text, seed):
+    """NAI 不认 seed：用户没点名种子时，丢掉模型从【上一张】顺手抄来的 seed。
+
+    用户原话明确要种子时保留，让 generate_image 照旧回那句「NAI 种子指定不了」，
+    不能把用户真正的诉求默默吞掉。
+    """
+    if (str(skill or "").strip() in image_jobs.NAI_SKILLS and _seed_ok(seed)
+            and not _asks_seed(text, seed)):
+        log.info("[direct] %s 不认 seed，忽略模型自填的 %s（原话没点名种子）",
+                 skill, seed)
+        return None
+    return seed
+
+
+def _remember_job(session_key, skill, prompt, seed=None):
+    job = {"skill": skill, "prompt": prompt}
+    # NAI 的种子不可复现，别记进【上一张】再被模型抄回来
+    if str(skill or "").strip() in image_jobs.NAI_SKILLS:
+        seed = None
+    if _seed_ok(seed):
+        job["seed"] = seed
     with _JOB_LOCK:
-        _LAST_JOB[session_key] = {"skill": skill, "prompt": prompt}
+        _LAST_JOB[session_key] = job
 
 
 # 会话最近一次「直达动作」的一句话，给 `qq_bot` 落史用——下一轮的【最近对话】
@@ -2930,23 +3087,36 @@ def _last_job(session_key):
     有 target / target_id / skill / prompt，按会话取最后一行即可。
     """
     with _JOB_LOCK:
-        job = _LAST_JOB.get(session_key)
-        if job:
-            return dict(job)
+        job = dict(_LAST_JOB[session_key]) if session_key in _LAST_JOB else None
     try:
         # 只给**当前会话**兜底：账本里别的会话的记录不能串过来。
         if session_key and qq_api.current_session_key() != session_key:
-            return None
+            return job
         target, target_id = qq_api.current_context()
     except Exception:                                  # noqa: BLE001
+        if job:
+            return job
         return None
     if not target or not target_id:
-        return None
+        return job
     row = image_log.latest_for(target, target_id)
+    if job:
+        # 内存里是入队时记的，随机种子要等发图落账后才有；同会话同提示词才补。
+        if (not _seed_ok(job.get("seed")) and row
+                and row.get("prompt") == job.get("prompt")
+                and row.get("skill") == job.get("skill")):
+            if _seed_ok(row.get("seed")):
+                job["seed"] = row.get("seed")
+            if row.get("tag"):
+                job["tag"] = row.get("tag")
+        return job
     if not row or not row.get("prompt"):
         return None
-    return {"skill": row.get("skill") or "", "prompt": row.get("prompt") or "",
-            "tag": row.get("tag") or ""}
+    out = {"skill": row.get("skill") or "", "prompt": row.get("prompt") or "",
+           "tag": row.get("tag") or ""}
+    if _seed_ok(row.get("seed")):
+        out["seed"] = row.get("seed")
+    return out
 
 
 def _last_job_line(job, limit=200):
@@ -2957,8 +3127,11 @@ def _last_job_line(job, limit=200):
     """
     if not job:
         return "（无）"
-    return "[直达生图] %s：%s" % (job.get("skill") or "默认",
-                                  (job.get("prompt") or "")[:limit])
+    out = "[直达生图] %s：%s" % (job.get("skill") or "默认",
+                                 (job.get("prompt") or "")[:limit])
+    if _seed_ok(job.get("seed")):
+        out += "\nseed：%s" % job.get("seed")
+    return out
 
 
 def _is_channel_word(tok):
@@ -3122,7 +3295,7 @@ def _ask(content):
                                or (None, None, False))
     try:
         reply = llm.call_llm(
-            [{"role": "user", "content": content}], timeout=30,
+            [{"role": "user", "content": content}], timeout=60,
             provider=provider, model=model, strict=strict)
     except Exception as e:
         log.warning("[direct] LLM 调用失败：%s", e)
@@ -3170,7 +3343,7 @@ def _random_resample(kind):
 
 def _enqueue(skill, prompt, text, source_image=False, seed=None,
              resample_fn=None, character="", skip_dup=False, prompt_fix=False,
-             ratio=None):
+             ratio=None, landscape=None):
     """转译结果落队。返回要发回会话的文本；成功且回执已直发返回 ""。
 
     source_image=True → 垫本轮引用的那张图（传 "1"，下游 comfy_src.resolve
@@ -3188,17 +3361,25 @@ def _enqueue(skill, prompt, text, source_image=False, seed=None,
     prompt_fix=True（2026-12-02 用户拍板，**只有跑图台抽卡直达传**）→ 出图前
     先让 AI 补正提示词里的身体错位/多手多脚/物件归属矛盾。QQ 点名渠道那条
     链路不传，已有的 AI 辅助渠道一律不动。
-    ratio（2026-12-17 站主拍板，**只有 QQ 跑图台传**）→ 目标宽高比 `"2:3"`：
-    下游只改画布宽高、保面积，耗时不变（见 `gen_params.apply_ratio`）。垫图
-    那张跳过的判断在 `generate_image` 里，不在这儿重复。
+    ratio（2026-12-17 站主拍板，QQ 跑图台会显式传；2026-12-22 起 QQ 直达生图
+    也认自然语言比例）→ 目标宽高比 `"2:3"`：下游只改画布宽高、保面积，耗时
+    不变（见 `gen_params.apply_ratio`）。垫图那张跳过的判断在 `generate_image`
+    里，不在这儿重复。显式没传时从原话里认一次（`16:9` / `横屏` 等）。
     """
     from app.tools.normal import generate_image as gi
+    if not ratio and text:
+        from app.features.image import gen_params as _gp
+        ratio = _gp.ratio_from_text(text)
     extra = {}
     if ratio:
         extra["ratio"] = ratio
+    if landscape is not None:
+        extra["landscape"] = landscape
     if source_image:
         extra["source_image"] = "1"
-    if seed:
+    # 兜底：NAI 不认 seed；模型自己从上一张抄来的种子在这里丢掉（用户点名才留）
+    seed = _drop_unasked_nai_seed(skill, text, seed)
+    if _seed_ok(seed):
         extra["seed"] = seed
     if resample_fn:
         extra["resample_fn"] = resample_fn
@@ -3515,7 +3696,7 @@ def _role_key_ok(skill, key):
 
 def _translate(text, history, skill=None, weighted=False, no_default=False,
                doc=None, provider=None, model=None, strict=False, anchor=None,
-               anchor_skill=""):
+               anchor_skill="", anchor_seed=""):
     """给本轮转译套上 agent 的模型选择，再跑正文。
 
     正文 `_translate_body` 保持原签名和 `_ask(content)` 单参调用形态，
@@ -3532,11 +3713,12 @@ def _translate(text, history, skill=None, weighted=False, no_default=False,
     with _llm_scope(provider, model, strict):
         return _translate_body(text, history, skill=skill, weighted=weighted,
                                no_default=no_default, doc=doc, anchor=anchor,
-                               anchor_skill=anchor_skill)
+                               anchor_skill=anchor_skill,
+                               anchor_seed=anchor_seed)
 
 
 def _translate_body(text, history, skill=None, weighted=False, no_default=False,
-                    doc=None, anchor=None, anchor_skill=""):
+                    doc=None, anchor=None, anchor_skill="", anchor_seed=""):
     """一次 LLM 调用 → 生图任务，或一句聊天回复。**所有提示词都由它产出**。
 
     2026-10-05 晚用户拍板重做：**只有一条模板 `_MASTER_TEMPLATE`**（人设 +
@@ -3627,6 +3809,8 @@ def _translate_body(text, history, skill=None, weighted=False, no_default=False,
         # 里那条更可信，用户明确指的就是这张。模型在它上面改新需求、纯文生图
         # 重跑，整条路不垫图。
         prev = {"skill": (named or anchor_skill or ""), "prompt": anchor}
+        if _seed_ok(anchor_seed):
+            prev["seed"] = anchor_seed
         # 2026-12-07 撤掉 12-06 的渠道硬口径：上一张的渠道只作事实旁证，
         # 模型按这轮需求判，不强制沿用；代码侧也不再锁回原渠道。
         if anchor_skill and not named:
@@ -3718,6 +3902,7 @@ def _translate_body(text, history, skill=None, weighted=False, no_default=False,
         else:
             log.warning("[direct] 点名渠道 %s 仍只回话、没出图：%.80s",
                         named, reply)
+    seed = data.get("seed")
     if not user_prompt:
         # 模型选择不动手（聊天 / 问答 / 只要提示词）→ 把话原样带出去。
         if not reply:
@@ -3746,16 +3931,22 @@ def _translate_body(text, history, skill=None, weighted=False, no_default=False,
     # 渠道就采信，不再锁回上一单渠道；只有它填的不在白名单才往下回落默认。
     out_skill = named or judged
     if out_skill in _allowed_skills():
-        return {"skill": out_skill, "prompt": user_prompt,
-                "character": _role_key_ok(out_skill, char_key)}
+        out = {"skill": out_skill, "prompt": user_prompt,
+               "character": _role_key_ok(out_skill, char_key)}
+        if _seed_ok(seed):
+            out["seed"] = seed
+        return out
     allowed = _allowed_skills()
     fallback = (named if named in allowed else
                 judged if judged in allowed else "")
     if fallback:
         log.warning("[direct] 未知渠道（点名 %r / 模型归一 %r / 原始 %r），改用 %s",
                     named, judged, judged_raw, fallback)
-        return {"skill": fallback, "prompt": user_prompt,
-                "character": _role_key_ok(fallback, char_key)}
+        out = {"skill": fallback, "prompt": user_prompt,
+               "character": _role_key_ok(fallback, char_key)}
+        if _seed_ok(seed):
+            out["seed"] = seed
+        return out
     if no_default:
         # 成品串：判不出就回问，绝不静默换默认档烧一张错风味的图。
         return None
@@ -3781,8 +3972,11 @@ def _translate_body(text, history, skill=None, weighted=False, no_default=False,
     else:
         log.info("[direct] 没点名渠道，走默认渠道 %s（模型填的 skill=%r）：%r",
                  _FALLBACK_SKILL, judged_raw, text[:50])
-    return {"skill": _FALLBACK_SKILL, "prompt": user_prompt,
-            "character": _role_key_ok(_FALLBACK_SKILL, char_key)}
+    out = {"skill": _FALLBACK_SKILL, "prompt": user_prompt,
+           "character": _role_key_ok(_FALLBACK_SKILL, char_key)}
+    if _seed_ok(seed):
+        out["seed"] = seed
+    return out
 
 
 def _recall_tags(data_urls, numbered=True):
@@ -4142,7 +4336,7 @@ def _keep_identity(anchor, new, text):
 
 
 def _revise(text, data_urls, history, channel=None, at_me=False, doc=None,
-            provider=None, model=None, strict=False):
+            provider=None, model=None, strict=False, ratio=None):
     """改图管道：引用图 + 意见 → 一次调用 → 重跑。
 
     引用带图改图**一律真识图**（2026-10-05 用户拍板）：账本里存的是当时那句
@@ -4180,7 +4374,7 @@ def _revise(text, data_urls, history, channel=None, at_me=False, doc=None,
     #      重启不丢）+ 会话最近一次生图（当**事实**写进模板 `{recent}`），
     #      判「重跑还是改」的活交回模型。代价 = 多 1 次 LLM（+1~2 秒）。
     last = _last_job(session_key)
-    anchor_prompt, anchor_skill, _anchor_seed = _ledger_hit(quoted + " " + text)
+    anchor_prompt, anchor_skill, anchor_seed = _ledger_hit(quoted + " " + text)
     own = bool(anchor_prompt)        # 引用的**是不是自家图**（账本命中）
     anchor_used = own
     # 2026-12-06 用户拍板（怀远 1486431795 复现两单）：判据只有一条——
@@ -4199,18 +4393,23 @@ def _revise(text, data_urls, history, channel=None, at_me=False, doc=None,
         anchor_note = "是这张图当时的真实提示词（账本可查），作为改的起点"
         if anchor_skill:
             anchor_note += "；这张当时用的渠道是 %s，仅供参考，不强制沿用" % anchor_skill
+        if _seed_ok(anchor_seed):
+            anchor_note += "；原种子是 %s（用户说同种子 / 相同种子 / 原种子重跑时 seed 填它）" % anchor_seed
         recent = ""
     elif last and quoted_from_bot and not own_images:
         # 引用的确实是**我发的图**（sender 是机器人自己），但编号没抠回来
         # （正文被截断 / 图在文字之外 / 老消息账本查不到）→ 用本会话上一张
         # 顶上，仅作旁证。用户引用自己的图 + 提需求不走这里。
         anchor_prompt, anchor_skill = last["prompt"], last.get("skill") or ""
+        anchor_seed = last.get("seed") or ""
         anchor_used = True
         anchor_note = ("引用的是本机器人发的图，但编号没读回来；下面是本会话上一张的"
                        "提示词，可能就是这张的上一版，仅作旁证，按你这轮需求自己判用不用")
+        if _seed_ok(anchor_seed):
+            anchor_note += "；原种子是 %s（用户说同种子 / 相同种子 / 原种子重跑时 seed 填它）" % anchor_seed
         recent = ""
     else:
-        anchor_skill, anchor_prompt = "（无）", "（无）"
+        anchor_skill, anchor_prompt, anchor_seed = "（无）", "（无）", ""
         # 这张是用户自己发的 / 引用的，账本里没有它的原词。照画面重写，
         # 不许抓最近一单当原词只在上面加词重跑。
         anchor_note = (
@@ -4233,6 +4432,8 @@ def _revise(text, data_urls, history, channel=None, at_me=False, doc=None,
              quoted_from_bot, len(own_images or []),
              "账本原词" if own else
              ("本会话上一张（回执兜底）" if anchor_used else "画面（无原词）"))
+    if _seed_ok(anchor_seed):
+        log.info("[direct] 引用原种子：%s", anchor_seed)
     ask = _REVISE_TEMPLATE.format(
         search=(_SEARCH_HEADER.format(doc=doc) if doc else ""),
         anchor_note=anchor_note,
@@ -4398,12 +4599,14 @@ def _revise(text, data_urls, history, channel=None, at_me=False, doc=None,
         #   垫图   → `qwen_image_v1`（垫图兜底里最合用的那条）
         #   不垫图 → `_FALLBACK_SKILL`（silver 单图）
         skill = _I2I_FALLBACK_SKILL if source_image else _FALLBACK_SKILL
-    _remember_job(session_key, skill, prompt)
-    return _enqueue(skill, prompt, text, source_image=source_image)
+    seed = data.get("seed")
+    _remember_job(session_key, skill, prompt, seed)
+    return _enqueue(skill, prompt, text, source_image=source_image, seed=seed,
+                    ratio=ratio)
 
 
 def decide(own_text, history, voluntary, data_urls=None, at_me=True,
-           agent_id=None):
+           agent_id=None, skip_llm=False):
     """直达管道入口。返回值：
     - None      ：不接管（总开关关闭 / 主动接话轮 / 裸 @ 空消息 / 转译失败）
     - ""        ：已接管但闭嘴（引用图 + 夸奖这类「不是修改请求」的反推轮，
@@ -4419,6 +4622,10 @@ def decide(own_text, history, voluntary, data_urls=None, at_me=True,
     # 后面所有 `_translate` / `_revise` 共用同一份，不会一条轮里两个模型。
     provider, model, strict = _llm_target(agent_id)
     text = _strip_own_names(_strip_attribution(own_text))
+    # 比例要从「抠掉横屏之前」的原话认：`_LANDSCAPE_STRIP_RE` 会把「横屏」
+    # 两个字洗掉，等 `_enqueue` 再认就来不及了（2026-12-22 QQ 对话比例）。
+    from app.features.image import gen_params as _gp
+    turn_ratio = _gp.ratio_from_text(text)
     # 「横屏 / 横版 / 横图」是出图方向指令，不是画面内容 → 抠掉再给 AI 看
     # （判据在 image_jobs，读的是原话，所以这儿抠掉不影响横屏生效）。
     text = _LANDSCAPE_STRIP_RE.sub(" ", text).strip()
@@ -4523,10 +4730,11 @@ def decide(own_text, history, voluntary, data_urls=None, at_me=True,
     if voluntary:
         return None
 
-    # 「/更多渠道」：全部跑法罗列（零 API）。关键词命中即可（见 _MORE_CHAN_RE），
-    # 但同样要先过「在跟我说话」的闸——它正是印在菜单最后一行那个词。
+    # 「/更多渠道」：不再回那一大段旧渠道清单，直接给跑图台链接（官方渠道
+    # 页面里是完整的，零 API）。关键词命中即可（见 _MORE_CHAN_RE），但同样要
+    # 先过「在跟我说话」的闸——它正是印在菜单最后一行那个词。
     if addressed and _MORE_CHAN_RE.search(text):
-        return MORE_CHAN_TEXT
+        return _runbench_text()
 
     # 「#游客会话」（2026-11-08 用户改名，原来叫「游客会话查看」，太长）：
     # 只给管理员发链接，零 API。链接指向 5175（Tunnel 指向那边），不是 5174。
@@ -4560,6 +4768,12 @@ def decide(own_text, history, voluntary, data_urls=None, at_me=True,
             return "隧道地址还没起来（state/friend_url.txt 是空的）。"
         return ("游客会话查看（只读）：\n%s/guest-view\n"
                 "打开后输入管理员 QQ，验证码会私聊发给你。" % base)
+
+    # 私聊 Agent 模式：零成本斜杠入口照常回（上面已经处理），其余整轮交给
+    # agent 循环。以前这里没有这一步，导致 /agent 只改了扣费和目录，实际仍
+    # 由 API 模式的直达翻译接管整轮（2026-12-23 修复）。
+    if skip_llm:
+        return None
 
     # 「只要提示词」统一闸（2026-12-04 用户报的 bug，见 `_asks_prompt_only`）：
     # 「提取提示词 / 反推提示词 / 反馈提示词 / 给我提示词 / 这图提示词是什么」
@@ -4620,7 +4834,8 @@ def decide(own_text, history, voluntary, data_urls=None, at_me=True,
         # 渠道由模型在 JSON 里填 source_image / skill，代码不再按预设或渠道词
         # 抢先反推入队（2026-12-02 拆闸）。
         reply = _revise(text, data_urls, history, channel=None, at_me=at_me,
-                        doc=doc, provider=provider, model=model, strict=strict)
+                        doc=doc, provider=provider, model=model, strict=strict,
+                        ratio=turn_ratio)
         return reply if reply is not None else ""
 
     # ── 成品提示词轮（带 NAI 权号 `::`）：过一次 AI，权号语法一个字不许动 ──
@@ -4643,9 +4858,10 @@ def decide(own_text, history, voluntary, data_urls=None, at_me=True,
             return _enqueue_comic(data["comic"], text)
         if not data:
             return _FINAL_PROMPT_NO_CHAN_TEXT
-        _remember_job(session_key, data["skill"], data["prompt"])
+        _remember_job(session_key, data["skill"], data["prompt"], data.get("seed"))
         return _enqueue(data["skill"], data["prompt"], text,
-                     character=(data.get("character") or ""))
+                        character=(data.get("character") or ""),
+                        seed=data.get("seed"), ratio=turn_ratio)
 
     # 2026-10-17 用户拍板：**删掉「再来一张」的关键词早退**（原来是
     # `_AGAIN_RE` 命中 + 内存 `_LAST_JOB` 有值就零调用直出）。理由同 `_revise`：
@@ -4683,23 +4899,25 @@ def decide(own_text, history, voluntary, data_urls=None, at_me=True,
     # 历史还清空，模型手上**没有任何「这张当时用的什么渠道」**的信息，只能猜，
     # 而它默认爱猜 silver。账本查得到就把 prompt + 渠道当事实写进模板（不设
     # 闸门，换不换仍由模型判）。
-    anchor_prompt = anchor_skill = ""
+    anchor_prompt = anchor_skill = anchor_seed = ""
     if quoted.strip():
         _ap, _apskill, _seed = _ledger_hit(quoted)
         if _ap:
-            anchor_prompt, anchor_skill = _ap, _apskill
+            anchor_prompt, anchor_skill, anchor_seed = _ap, _apskill, _seed
             if text:
                 # 回执文字只有编号和「已出图」的壳，没有画面信息，别重复塞一遍。
                 src = text
     data = _translate(src, [] if quoted.strip() else history, doc=doc,
                       provider=provider, model=model, strict=strict,
-                      anchor=anchor_prompt or None, anchor_skill=anchor_skill)
+                      anchor=anchor_prompt or None, anchor_skill=anchor_skill,
+                      anchor_seed=anchor_seed)
     if data and data.get("reply"):
         return data["reply"]
     if data and data.get("comic"):
         return _enqueue_comic(data["comic"], text)
     if data:
-        _remember_job(session_key, data["skill"], data["prompt"])
+        _remember_job(session_key, data["skill"], data["prompt"], data.get("seed"))
         return _enqueue(data["skill"], data["prompt"], text,
-                     character=(data.get("character") or ""))
+                        character=(data.get("character") or ""),
+                        seed=data.get("seed"), ratio=turn_ratio)
     return None      # 转译失败 → 不接管，交回上层（不再回菜单）

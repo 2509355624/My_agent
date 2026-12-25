@@ -704,6 +704,11 @@ CLEAN_START_RAM = {}
 # 反向也核过：hd_3_clear（均值 9340、仅 0.5% 超 11.5GB）、silver、rs29、
 # krea2-jiguang / krea2-shanliang 确实是轻的，保持只 /free 不重启。
 HEAVY_SKILL_PREFIXES = ("krea2", "qwen", "moss",
+                        # 2026-12-19：MOSS 画风库编号渠道（rs-XX / gf-XX / yume-XX，
+                        # 见 `tools/sync_moss_style_channels.py`）也是 moss 骨架，
+                        # 同样吃 12G 显存。⚠️ 和 `routes.MOSS_STYLE_PREFIXES` /
+                        # `moss_prompt.is_moss` 是同一组前缀。
+                        "rs-", "gf-", "yume-",
                         "miao", "image_gen_v1",
                         "anima-real", "anima-line", "anima-2s")
 
@@ -974,6 +979,13 @@ class Job:
         # 只有它为真、且最后**没出图**，_finish 才退还一个名额。默认 False：
         # 网页端和群聊都不扣，测试里手搓的 Job 也不扣。
         self.quota_charged = False
+        # 扣的是哪本账："" 没扣 / "free" 每日免费积分（quota）/ "balance" 积分
+        # 余额（balance）/ "mixed" 免费+余额混扣。_finish 按具体金额原路退。
+        self.quota_source = ""
+        self.quota_free_charged = 0
+        self.quota_balance_charged = 0
+        self.quota_cost = 0
+        self.quota_agent_mode = False
         # 任务级中断信号（2026-10-22，漫画台「中断全部」）：由发起方（漫画台的
         # 整本渲染）持有并置位，**不是**请求级那个线程本地事件——漫画台的渲染
         # 跑在自己的后台线程里，从来没有 bind 过 `cancel.local`，靠那个永远
@@ -2925,6 +2937,12 @@ def _is_heavy_skill(skill):
 SKILL_FAMILIES = (
     # (族名, 前缀组)；前缀按小写匹配，`anima_` 那句是给 `_anima_*` 老目录留的
     ("anima", ("anima-", "anima_")),
+    # 2026-12-19：MOSS 画风库编号渠道按底模族归族——rs-01 → rs-02 只是换
+    # LoRA 组合（底模同一份），同类小图没必要每换一个画风就重启 ComfyUI；
+    # rs ↔ gf ↔ yume 底模不同，族名不同 → 照旧算换渠道（重的照规则重启）。
+    ("moss-style-rs", ("rs-",)),
+    ("moss-style-gf", ("gf-",)),
+    ("moss-style-yume", ("yume-",)),
 )
 
 
@@ -3653,12 +3671,28 @@ def _finish(job):
         # 「你能拿到几张图」，不是「你能让我们失败几次」。判据跟上面的 ok 同源，
         # 不另立一套，免得出现「回执说失败、额度却照扣」这种自相矛盾的状态。
         refund = job.quota_charged and not ok
+        quota_source = (getattr(job, "quota_source", "") or "") if refund else ""
+        quota_free = int(getattr(job, "quota_free_charged", 0) or 0) if refund else 0
+        quota_bal = int(getattr(job, "quota_balance_charged", 0) or 0) if refund else 0
+        if refund and quota_free == 0 and quota_bal == 0:
+            # 兼容旧 job / 手搓 Job：没有分项金额时按旧口径退（免费 5 积分，
+            # 余额 1 单位）。
+            if quota_source == "balance":
+                quota_bal = 1
+            else:
+                quota_free = 5
     if refund:
         # 放在锁外：退款要落盘，不该占着队列锁做磁盘 IO。
         from app.features.image import quota as image_quota
-        left = image_quota.refund(job.target_id)
-        log.info("这张没出图，退还私聊额度：%s 今日已用 %d 张",
-                 job.target_id, left)
+        if quota_bal > 0:
+            from app.features.image import balance as image_balance
+            left = image_balance.refund(job.target_id, quota_bal)
+            log.info("这张没出图，退还私聊积分余额：%s 退 %d 剩余 %d",
+                     job.target_id, quota_bal, left)
+        if quota_free > 0:
+            left = image_quota.refund(job.target_id, quota_free)
+            log.info("这张没出图，退还私聊免费积分：%s 退 %d 今日已用 %d",
+                     job.target_id, quota_free, left)
     # 显存探针收尾（2026-11-29）：`_finish` 是所有终态的唯一出口（出图/失败/
     # 超时/取消都走这里），所以 job_end 记在这儿。**被 TDR / 蓝屏带走的那张
     # 不会执行到这里**——jsonl 里就会剩一条没有 job_end 的 job_start，那正是
@@ -4831,9 +4865,24 @@ def _restore_queued():
     if not recs:
         return 0
 
+    # 2026-12-23 重复投递修复：已经提交给 ComfyUI、留在 `job_ledger` 里等
+    # `resume_pending` 补发的单，不能再从 `queue_store` 重排一遍。否则补发
+    # 路径先发一次，重排出来的 Job 跑完又发一次，同一编号会给用户发两张一样
+    # 的图（HT-20261223-192313-885 现场）。这里交给补发路径独占处理。
+    try:
+        from app.features.image import job_ledger
+        submitted = set(job_ledger.load())
+    except Exception:
+        log.warning("恢复队列：读补发账本失败，跳过已提交去重", exc_info=True)
+        submitted = set()
+
     mine = []
     for rec in recs:
         if rec.get("web_job"):
+            continue
+        if str(rec.get("tag") or "") in submitted:
+            log.info("恢复队列：%s 已在补发账本里，交给 resume_pending，不重排",
+                     rec.get("tag"))
             continue
         if other_process_alive(rec.get("pid")):
             log.info("恢复队列：%s 属于还活着的进程 %s，不动",
@@ -5142,6 +5191,13 @@ def resume_pending():
                 continue
             if not done:
                 continue
+            try:
+                # 补发/告知处理完就把重跑存档一起清掉，否则这条已提交的单
+                # 下次启动还会被 `_restore_queued` 当成没开跑的任务再排一次。
+                from app.features.image import queue_store
+                queue_store.drop(tag)
+            except Exception:
+                log.warning("恢复：%s 清队列存档失败", tag, exc_info=True)
             try:
                 job_ledger.remove(tag)
             except Exception:

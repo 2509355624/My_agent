@@ -61,9 +61,60 @@ _XML_FUNC_RE = re.compile(
     re.IGNORECASE)
 _XML_FUNC_END_RE = re.compile(r'<\s*/\s*(?:function|invoke)\s*>', re.IGNORECASE)
 _XML_PARAM_RE = re.compile(
-    r'<\s*parameter\s*(?:=\s*["\']?|name\s*=\s*["\'])\s*(\w+)\s*["\']?\s*>'
+    r'<\s*parameter\s*(?:=\s*["\']?|name\s*=\s*["\'])\s*(\w+)\s*["\']?[^>]*>'
     r'(.*?)<\s*/\s*parameter\s*>',
     re.DOTALL | re.IGNORECASE)
+
+# ── DeepSeek 原生 DSML 工具调用（2026-12-23 补）──────────────────
+# 模型偶尔不按本项目的 [[TOOL:name]]，而是吐出它自己的原生格式：
+#     <｜｜DSML｜｜ calls>
+#     <｜｜DSML｜｜ invoke name="generate_image">
+#     <｜｜DSML｜｜ parameter name="prompt" string="true">…</｜｜DSML｜｜ parameter>
+#     </｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>
+# 竖线是全角 U+FF5C。旧解析器只认 <function=...> / <invoke ...> 且参数标签后面
+# 不能有多余属性，所以整段被当成正文发给用户。这里先归一成普通 XML 再走原解析。
+_DSML_OPEN_PREFIX_RE = re.compile(
+    r'<\s*[｜|]{1,2}\s*DSML\s*[｜|]{1,2}\s*', re.IGNORECASE)
+_DSML_CLOSE_PREFIX_RE = re.compile(
+    r'</\s*[｜|]{1,2}\s*DSML\s*[｜|]{1,2}\s*', re.IGNORECASE)
+
+
+def _normalize_dsml_tool_calls(text):
+    """把 DeepSeek DSML 原生工具调用归一成普通 XML，供现有解析器处理。"""
+    if not text or "DSML" not in (text or "").upper():
+        return text
+    t = re.sub(r'<\s*[｜|]{1,2}\s*DSML\s*[｜|]{1,2}\s*calls\s*>',
+               '<tool_call>', text, flags=re.IGNORECASE)
+    t = re.sub(r'</\s*[｜|]{1,2}\s*DSML\s*[｜|]{1,2}\s*calls\s*>',
+               '</tool_call>', t, flags=re.IGNORECASE)
+    t = _DSML_CLOSE_PREFIX_RE.sub('</', t)
+    t = _DSML_OPEN_PREFIX_RE.sub('<', t)
+    return t
+
+
+def _looks_like_tool_protocol_leak(text):
+    """正文里是否残留工具调用协议（DSML / XML 标签 / [[TOOL:）。"""
+    low = (text or "").lower()
+    if not low:
+        return False
+    return (
+        "dsml" in low
+        or "<tool_use" in low
+        or "</tool_use" in low
+        or "<tool_call" in low
+        or "</tool_call" in low
+        or "<invoke" in low
+        or "<parameter" in low
+        or "[[tool:" in low
+    )
+
+
+_TOOL_LEAK_NUDGE = (
+    "你上一条回复把工具调用格式写成了普通正文（出现了 DSML 或 XML 标签），"
+    "系统没有把它当成工具调用，也没有发给用户。请重新回复："
+    "需要调用工具时严格使用系统规定的工具调用格式；不需要调用工具时，"
+    "直接用一句正常中文回答用户。不要把任何工具标签、参数标签或调用碎片输出到正文。"
+)
 
 
 def _known_tool_names():
@@ -144,6 +195,89 @@ def _iter_xml_tool_calls(text):
         yield start, end, name, args
 
 
+# ── 裸 JSON 工具参数（2026-12-24 补）────────────────────────────
+# 模型有时只吐 generate_image 的参数体，漏掉 [[TOOL:generate_image]] / XML / DSML
+# 外壳，例如：
+#   {"skill": "anima-real", "prompt": "1girl, ...", "seed": 1, "source_image": 1}
+# 旧解析器只认带壳的工具调用，于是这段 JSON 被当普通正文发进聊天。
+# 只认「有非空 prompt + 至少一个其他 generate_image 参数」的对象，避免把普通
+# JSON 正文误判成工具调用。
+_BARE_IMAGE_EXTRA_KEYS = {
+    "skill", "lora", "preset", "source_image", "denoise", "seed",
+    "character", "ratio", "landscape",
+}
+_BARE_IMAGE_ALLOWED_KEYS = {"prompt", "tool"} | _BARE_IMAGE_EXTRA_KEYS
+
+
+def _iter_json_objects(text):
+    """产出文本中花括号配对的 JSON 对象 (start, end, obj)；解析失败跳过。"""
+    s = text or ""
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] != "{":
+            i += 1
+            continue
+        depth = 0
+        in_str = False
+        esc = False
+        j = i
+        end = None
+        while j < n:
+            ch = s[j]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = j + 1
+                    break
+            j += 1
+        if end is None:
+            i += 1
+            continue
+        try:
+            obj = json.loads(s[i:end])
+        except (ValueError, TypeError):
+            i += 1
+            continue
+        if isinstance(obj, dict):
+            yield i, end, obj
+        i = end
+
+
+def _bare_generate_image_args(obj):
+    """裸 JSON 是否是 generate_image 参数体；是则返回归一后的 args。"""
+    if not isinstance(obj, dict):
+        return None
+    prompt = obj.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        return None
+    args = dict(obj)
+    tool = args.get("tool")
+    if tool is not None:
+        if str(tool).strip().lower() != "generate_image":
+            return None
+        args.pop("tool", None)
+    if not set(args) <= _BARE_IMAGE_ALLOWED_KEYS:
+        return None
+    if not (set(args) - {"prompt"}) & _BARE_IMAGE_EXTRA_KEYS:
+        return None
+    # source_image 在工具 schema 里是 string，模型常写数字 1；这里统一成 "1"。
+    if "source_image" in args and args["source_image"] is True:
+        args["source_image"] = "1"
+    return args
+
+
 def parse_tool_calls(text):
     """从 LLM 回复中解析所有工具调用（支持一次多个）
     兼容格式：
@@ -153,6 +287,7 @@ def parse_tool_calls(text):
     - [[name]]                       （小模型常见的省略前缀写法，需命中注册表）
     - <function=name><parameter=k>v</parameter></function>   （Anthropic 式 XML）
     """
+    text = _normalize_dsml_tool_calls(text)
     found = []
     for m, name in _iter_tool_tags(text):
         rest = text[m.end():]
@@ -199,6 +334,13 @@ def parse_tool_calls(text):
     # 两族混在一段回复里时，按出现位置排，保持模型的原意顺序
     for start, _end, name, args in _iter_xml_tool_calls(text):
         found.append((start, {"name": name, "args": args}))
+    if not found:
+        # 没有任何带壳调用 → 再试裸 generate_image 参数体（漏壳形态）。
+        # 已有带壳调用时不扫，避免把合法工具参数里的 JSON 字符串重复识别。
+        for start, _end, obj in _iter_json_objects(text):
+            args = _bare_generate_image_args(obj)
+            if args is not None:
+                found.append((start, {"name": "generate_image", "args": args}))
     found.sort(key=lambda p: p[0])
     return [call for _pos, call in found]
 
@@ -260,6 +402,7 @@ def _strip_bracket_tool_blocks(text):
 
 def _strip_xml_tool_blocks(text):
     """剥掉 Anthropic 式 XML 工具块（含外层 <tool_call> 壳）。"""
+    text = _normalize_dsml_tool_calls(text)
     spans = [(s, e) for s, e, _n, _a in _iter_xml_tool_calls(text)]
     if not spans:
         return text
@@ -274,13 +417,31 @@ def _strip_xml_tool_blocks(text):
     return "".join(parts)
 
 
+def _strip_bare_json_tool_blocks(text):
+    """去掉漏写工具壳的 generate_image JSON，别让它当正文发进聊天。"""
+    if not text:
+        return text
+    parts = []
+    pos = 0
+    for start, end, obj in _iter_json_objects(text):
+        if start < pos:
+            continue
+        if _bare_generate_image_args(obj) is None:
+            continue
+        parts.append(text[pos:start])
+        pos = end
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
 def _strip_tool_blocks(text):
     """去掉回复中的所有工具调用块（含参数），只保留正文。
 
     两族依次过：`[[TOOL:...]]` 家族沿用原来那套精确界定，Anthropic 式 XML
     家族（见 _iter_xml_tool_calls）另走一遍。分两遍而不是揉在一起，是为了
-    完全不改动已经在跑的方括号逻辑。"""
-    return _strip_xml_tool_blocks(_strip_bracket_tool_blocks(text))
+    完全不改动已经在跑的方括号逻辑。最后再过一遍裸 JSON 参数体。"""
+    out = _strip_xml_tool_blocks(_strip_bracket_tool_blocks(text))
+    return _strip_bare_json_tool_blocks(out)
 
 
 # ─── 生图空头承诺守卫 ────────────────────────────────
@@ -394,6 +555,69 @@ _REPEAT_IMAGE_NOTE = (
     "系统：这次调用**没有执行**——**一次请求只允许提交一张图**，本次已经"
     "提交过一张了，再提交只会多出一张重复的。"
     "**别再调 generate_image**，把想说的话说完就收尾（图会自己发到会话里）。"
+)
+
+# ─── 追问/反馈轮禁止自动生图（2026-12-23 用户强烈要求）───────────────
+# 现场：用户在问“为什么会有两把椅子”“为什么右下角会多出一个镜头”“你先回答
+# 我的问题”，模型要么只回工具块、要么解释完又顺手附一张 generate_image，每轮
+# 7 积分照扣。提示词里已经写了“追问只回答”，但模型仍会违反——所以必须再加
+# 一道代码硬闸：只要用户这句话是在提问/反馈、且没有明确让画/重画，本轮的任何
+# generate_image 都不执行、不扣积分，只允许模型用文字回答或先问清楚需求。
+_QUOTE_TAIL_MARK = "引用这张图"
+_NO_DRAW_RE = re.compile(
+    r"(不要画|别画|不要跑图|别跑图|不要生图|别生图|不要生成|别生成|"
+    r"先别画|先不要画|别急着画|先回答|回答我|我问你|问你问题|只回答|不要动图)")
+_DRAW_CMD_RE = re.compile(
+    r"(帮我画|给我画|帮忙画|画一张|画一个|画一只|画张|画只|画个|画幅|画一下|"
+    r"画成|重画|重新画|再画|再生成|生成一张|生成一个|生成一只|生成个|生成图片|"
+    r"帮我生成|给我生成|帮我跑|给我跑|跑一张|跑个图|跑图|出一张|出张|出图|"
+    r"来一张|来张|再来一张|再来一版|重跑|重做一张|改图|改一下|改掉|改成|改为|"
+    r"修改|只改|改一版|按这个改|照着改|照着这个改|换一张|去掉|删掉|删除)")
+_QUESTION_OR_FEEDBACK_RE = re.compile(
+    r"(为什么|为啥|怎么|咋|如何|什么原因|什么问题|什么意思|什么鬼|什么差别|"
+    r"有什么|哪里|哪边|是不是|是否|能不能|可不可以|吗|？|\?|先回答|回答我|"
+    r"我问你|问你|看得到|看得见|解释|说说|你觉得|不对|有问题|错了|画错|"
+    r"不行|有差别|不一样|跟之前|浪费)")
+
+
+def _strip_quote_header(text):
+    """去掉 QQ 引用卡片头（含「说需求 = 照着改图」），只看用户真正说的话。
+
+    不剥的话，卡片里自带的「照着改图」会命中画图指令，追问也会被当成要求重画。
+    """
+    s = str(text or "").strip()
+    lines = s.splitlines()
+    for i, line in enumerate(lines):
+        if _QUOTE_TAIL_MARK in line:
+            rest = "\n".join(lines[i + 1:]).strip()
+            if rest:
+                return rest
+    return s
+
+
+def _user_asks_without_draw_intent(text):
+    """用户是在提问/反馈/纠正，而不是明确要求画图或重画吗？
+
+    判据：没有明确画图指令，且带疑问/追问/反馈语气 → True（本轮禁止生图）。
+    明确说“重画/改一下/去掉/帮我画”等 → False（放行）。带引用卡片时只看
+    卡片下面的正文，避免卡片里的「照着改图」干扰判断。
+    """
+    body = _strip_quote_header(text)
+    if not body:
+        return False
+    if _NO_DRAW_RE.search(body):
+        return True
+    if _DRAW_CMD_RE.search(body):
+        return False
+    return bool(_QUESTION_OR_FEEDBACK_RE.search(body))
+
+
+_QUESTION_NO_IMAGE_NOTE = (
+    "系统：这次 generate_image **没有执行，也没有扣积分**——用户这句话是在"
+    "提问、追问原因或反馈问题，并没有明确让你画图/重画。"
+    "**本轮禁止再调用 generate_image**：直接用文字回答用户的问题；"
+    "如果确实需要改图，在回答末尾问一句「要我按这个改吗？」，等用户明确说"
+    "「重画 / 改 / 再试 / 按这个改」再提交。"
 )
 
 
@@ -805,7 +1029,7 @@ def _error_reply(exc):
     return "❌ 执行出错：" + text
 
 
-def _status_message(history, extra_context=None):
+def _status_message(history, extra_context=None, agent_id=None):
     """构造状态栏消息，追加在请求消息数组的末尾。
 
     动态内容只出现在尾部：状态栏每轮变化只 miss 它自己那几十 token，
@@ -816,8 +1040,16 @@ def _status_message(history, extra_context=None):
     挂在状态栏同一条消息里，出流即弃，**不写回 history**。写回去的话，这类
     内容每轮都要重新注入一遍，十几轮下来历史里堆着十几份重复的背景，既占
     预算、又让摘要越压越浑。
+
+    agent_id == qq_agent（私聊纯画图 Agent）时不塞状态栏（时间/条数/工具名都
+    不需要），只保留本轮真有 extra_context 时的账本事实。
     """
     from app.features.chat.agent_prompt import build_status_bar
+    from app.config import QQ_AGENT_MODE_ID
+
+    extra = (extra_context or "").strip()
+    if agent_id == QQ_AGENT_MODE_ID:
+        return {"role": "user", "content": extra}
 
     last_tool = "none"
     for msg in reversed(history):
@@ -828,7 +1060,6 @@ def _status_message(history, extra_context=None):
     msg_count = len([m for m in history if m.get("role") != "system"])
     status = build_status_bar(message_count=msg_count, last_tool=last_tool)
     # 空串和纯空白都不拼——否则会多出一段空行，白占位置还让前缀比对失准
-    extra = (extra_context or "").strip()
     content = (extra + "\n\n" + status) if extra else status
     # 角色必须是 user 而不是 system：llama.cpp 的 Jinja 聊天模板要求 system
     # 只能出现在消息数组开头（2026-10-04 Fable 实测 HTTP 500：System message
@@ -837,7 +1068,7 @@ def _status_message(history, extra_context=None):
     return {"role": "user", "content": content}
 
 
-def tail_tokens(history, extra_context=None):
+def tail_tokens(history, extra_context=None, agent_id=None):
     """估算尾部那条状态栏（含 extra_context）占多少 token。
 
     给 memory.save_history 的 reserve 用。这条消息每轮都拼进 prompt、每轮都
@@ -847,7 +1078,10 @@ def tail_tokens(history, extra_context=None):
     """
     from app.features.chat.memory import estimate_messages
 
-    return estimate_messages([_status_message(history, extra_context)])
+    msg = _status_message(history, extra_context, agent_id=agent_id)
+    if not str(msg.get("content") or "").strip():
+        return 0
+    return estimate_messages([msg])
 
 
 # 用户手动中断后写进历史的一条说明。必须留——否则下一轮模型看到自己那条半截
@@ -992,6 +1226,8 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
     # 「退回重来」最多一次，不会无限拦。
     image_tool_used = False
     image_nudged = False
+    # 工具调用格式漏成正文（DSML/XML）时的重来计数：一次为限。
+    tool_leak_nudged = False
     # 同一次 run 内**已经执行过**的工具调用键（见 _DEDUP_TOOLS / _call_key）。
     # 跨迭代存活、run 结束即丢：下一条用户消息是全新的一次 run，重新放行。
     done_calls = set()
@@ -1001,10 +1237,16 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
     # 「下面那格」→「下面那一格」），模型也不是聊天机器人：图一落下就该收工，
     # 否则它每轮都再吐一遍「收到，就一条…」（实测一次请求复读了 5 段）。
     image_used_in_run = False
+    # 用户在提问/反馈、没有明确让画图 → 本轮 generate_image 一律不执行
+    question_no_draw = _user_asks_without_draw_intent(user_input)
+    question_image_blocked = 0
     # 本次 run 是否已经吐出过 assistant 正文——决定掐断时要不要替它补一句
     # 「已排上队」。模型被「空头承诺守卫」退回来重来那次，提交的这一轮常常
     # 一个字正文都没有，不补的话群里就一声不响。
     reported_any = False
+    # 跟工具调用同轮的正文只是过程叙述，先暂存不发给用户；整轮没有最终答复
+    # 时再拿最后一段兜底（见循环末尾）。
+    interim_text = ""
     # 最后一次生图回执：掐断时从里面取「给**人**看」的那半句（见
     # _queued_note_for_user）。只有提交成功的回执才取得到。
     image_last_result = ""
@@ -1049,13 +1291,16 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
             if attach_mode and turn_count == 1:
                 _attach_images(llm_history, images, image_owners)
             # 状态栏追加在尾部，动态变化不毒化前缀缓存
-            llm_history.append(_status_message(history, extra_context))
+            _tail = _status_message(history, extra_context, agent_id=agent_id)
+            if str(_tail.get("content") or "").strip():
+                llm_history.append(_tail)
             # 把这条尾巴的大小记到当前线程，供 llm._record_usage 在 [cache]
             # 行里打出来（`尾巴≈N`）。它是每轮必 miss 的部分，等于命中率的
             # 天花板——不记下来，「这轮为什么这么贵」在日志里看不出来。
             try:
                 from app.core import usage as _usage_stats
-                _usage_stats.set_tail(tail_tokens(history, extra_context))
+                _usage_stats.set_tail(
+                    tail_tokens(history, extra_context, agent_id=agent_id))
             except Exception:        # 纯展示，绝不能影响主链路
                 pass
             # 流式调用：
@@ -1160,6 +1405,34 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
             # 提取回复正文（去掉所有工具块及其参数）
             reply_text = _strip_tool_blocks(reply).strip()
 
+            # ─── 工具调用协议泄漏守卫 ───────────────────
+            # 模型把工具调用写成 DSML/XML 原文时，解析器可能认不出来；
+            # 绝不能把原始标签当回复发给用户。先退回让它用正确格式重写一次；
+            # 第二次仍漏就发一句干净兜底，并把泄漏文本压掉。
+            if _looks_like_tool_protocol_leak(reply_text):
+                if not tool_calls and not tool_leak_nudged:
+                    tool_leak_nudged = True
+                    log.warning("[tool-leak] 工具调用格式漏成正文，退回重写：%r",
+                                reply_text[:120])
+                    history.append({
+                        "role": "tool_result",
+                        "content": _TOOL_LEAK_NUDGE,
+                        "tool_name": "tool_call_format",
+                    })
+                    yield {"type": "tool_result",
+                           "name": "tool_call_format",
+                           "result": _TOOL_LEAK_NUDGE}
+                    continue
+                if not tool_calls:
+                    log.warning("[tool-leak] 重写后仍漏工具协议，拦下不发：%r",
+                                reply_text[:120])
+                    reply_text = ("刚才工具调用格式出了点问题，没提交成功。"
+                                  "你再说一次，我重新处理。")
+                else:
+                    # 同一条消息里既有合法调用又有泄漏碎片：执行合法调用，
+                    # 泄漏碎片从给用户的正文里去掉。
+                    reply_text = ""
+
             # ─── 生图空头承诺守卫 ───────────────────────
             # 说要画、但整轮都没调生图工具 → **这句话不发出去**，塞一条系统
             # 提示让它重来一次；一次为限，第二次照发（不能无限拦）。
@@ -1180,8 +1453,12 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
                 continue
 
             if reply_text:
-                yield {"type": "assistant", "content": reply_text}
-                reported_any = True
+                if tool_calls:
+                    # 紧接着要调工具：这是过程叙述，暂存兜底，不先发给用户。
+                    interim_text = reply_text
+                else:
+                    yield {"type": "assistant", "content": reply_text}
+                    reported_any = True
 
             if not tool_calls:
                 # 无工具调用，结束
@@ -1233,6 +1510,15 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
                 # 生图硬闸（2026-10-04）：本次 run 已经提交过一张，后面的生图调用
                 # **一律**拦下——不管参数是否相同。上面那道精确比对挡不住改写措辞
                 # 的重提，而「一次请求只出一张」是用户的硬要求（生图 agent）。
+                elif name == "generate_image" and question_no_draw:
+                    question_image_blocked += 1
+                    log.warning("[question-guard] 用户在提问/反馈，拦下未执行的 "
+                                "generate_image（不扣积分）：%r",
+                                _strip_quote_header(user_input)[:60])
+                    result = _QUESTION_NO_IMAGE_NOTE
+                # 生图硬闸（2026-10-04）：本次 run 已经提交过一张，后面的生图调用
+                # **一律**拦下——不管参数是否相同。上面那道精确比对挡不住改写措辞
+                # 的重提，而「一次请求只出一张」是用户的硬要求（生图 agent）。
                 elif name == "generate_image" and image_used_in_run:
                     log.warning("[dedup] 拦下本 run 的第二次生图调用（一次请求只出一张）")
                     result = _REPEAT_IMAGE_NOTE
@@ -1270,16 +1556,30 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
             if aborted:
                 break
 
+            # 追问轮被拦下生图：已有文字回答（或暂存的解释）→ 直接收尾，不再多调
+            # 一轮模型（否则会再补一段“抱歉没画”之类的废话）。
+            if question_image_blocked and not image_used_in_run:
+                if reported_any or interim_text:
+                    break
+            # 模型连续两轮只吐工具块、被拦后仍不回答问题 → 用兜底话术收尾，
+            # 绝不让它无限重试或偷偷把用户问题拖成一张新图。
+            if question_image_blocked >= 2 and not reported_any:
+                fallback = ("我先不提交新图，也不扣积分。你刚才是在问原因/反馈问题，"
+                            "我先回答；如果要我按这个改，请明确说「重画」或「按这个改」。")
+                history.append({"role": "assistant", "content": fallback})
+                yield {"type": "assistant", "content": fallback}
+                reported_any = True
+                break
+
             # 生图已提交 → 掐断循环（2026-10-04 用户要求）：生图 agent 的活干完
             # 就收工——图一进队列，模型不该再迭代（它每轮都会再吐一遍「收到，
             # 就一条…」，群里看着就是复读）。图由 worker 画好后自己发回原会话，
             # 不需要模型再说话；模型**本轮已经吐出的正文照发**（那几句「排上队了、
             # 前面还有 N 张」正是要留的提示）。
             if image_used_in_run:
-                # 群里不能一声不响：本轮模型一个字正文都没说（典型是被空头
-                # 承诺守卫退回来重来的那次），补一句他能看懂的「已排上队」；
-                # 已经说过话的就别画蛇添足。
-                if not reported_any:
+                # 群里不能一声不响：本轮一个字正文都没说、也没有暂存的过程叙述
+                # （典型是被空头承诺守卫退回来重来的那次），补一句排队提示。
+                if not reported_any and not interim_text:
                     note = _queued_note_for_user(image_last_result)
                     if note:
                         yield {"type": "assistant", "content": note}
@@ -1304,6 +1604,7 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
             # 文案交给 _error_reply：额度耗尽要明确告诉用户去切模型，而不是
             # 丢一句"出错了"让人去翻日志。
             yield {"type": "assistant", "content": _error_reply(e)}
+            reported_any = True
             break
 
     if aborted:
@@ -1315,6 +1616,12 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
         })
         yield {"type": "aborted", "content": _ABORT_NOTE}
         return
+
+    # 整轮没有最终答复时（例如只调了工具就收尾、或追问轮拦截后只暂存了解释），
+    # 把最后一段过程叙述补发，别让用户一个字都收不到。
+    if not reported_any and interim_text:
+        yield {"type": "assistant", "content": interim_text}
+        reported_any = True
 
     if turn_count >= MAX_TURNS:
         yield {"type": "assistant", "content": f"⚠️ 已达到最大轮次限制 ({MAX_TURNS} 轮)，请继续提问。"}

@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
 <title>MOSS 跑图台 · 画风库</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='12' fill='%237c5cff'/></svg>">
 <link rel="stylesheet" href="/moss_pad.css">
@@ -11,6 +11,8 @@
 <div class="app">
   <header class="topbar">
     <h1>MOSS 跑图台</h1>
+    <button class="tab m-only" type="button" id="mBaseBtn">底模</button>
+    <button class="tab m-only" type="button" id="mStyleBtn">已有画风</button>
     <a class="tab" href="/moss_pad">作品集</a>
     <a class="tab on" href="/moss_styles">画风库</a>
     <span class="spacer"></span>
@@ -34,6 +36,7 @@
       </div>
       <div class="body scroll" id="styles"></div>
     </aside>
+    <div class="side-bg" id="sideBg"></div>
   </div>
 </div>
 <script src="/moss_pad.js"></script>
@@ -47,7 +50,7 @@
   let bases = [], styles = [], base = null, cards = [], cur = null;
 
   const lora = M.loraPanel();
-  const comp = M.composer(lora.root, gen);
+  const comp = M.composer(lora.root, gen, { baseSwitch: true, onBase: onBasePick });
   document.getElementById('mid').append(comp.root);
   const poll = M.poller(() => cards, refresh);
 
@@ -62,10 +65,31 @@
     paintBases();
   }
 
+  // 换一次采样底模（2026-12-20）：复制预设 / 选了画风之后改底模，不再把已套用
+  // 的 LoRA 全重置掉——按文件名映射到新底模的槽位，模板里没有的那几条去掉。
+  function switchBase(id) {
+    const next = bases.find((b) => b.id === id);
+    if (!next || !base || next.id === base.id) return;
+    const curOn = lora.get().filter((s) => s.on);
+    const mapped = M.remapLoras(curOn, next);
+    cur = null;                         // 换底模后视为临时组合，不算画风库选中的画风
+    setBase(next.id, mapped.loras);
+    lora.open();
+    paintStyles();
+    if (mapped.dropped.length) {
+      M.toast('已换到 ' + next.label + '，新底模模板没有的 LoRA 已去掉：' +
+        mapped.dropped.join('、'), 'err');
+    } else {
+      M.toast('一次采样底模已换到 ' + next.label);
+    }
+    if (isMobile()) closeDrawers();
+  }
+  function onBasePick(id) { switchBase(id); }
+
   function paintBases() {
     basesBox.replaceChildren(...bases.map((b) => M.el('button', {
       class: 'base' + (base && base.id === b.id ? ' on' : ''), type: 'button',
-      onclick: () => { cur = null; setBase(b.id); paintStyles(); } },
+      onclick: () => switchBase(b.id) },
     M.el('span', { text: b.label }),
     M.el('small', { text: b.width + '×' + b.height + ' · ' + b.steps + ' 步 · CFG ' + b.cfg }))));
   }
@@ -78,7 +102,14 @@
   }
 
   function openPicker() {
+    if (isMobile()) closeDrawers();
     M.stylePicker(cur, (s) => loadStyle(s), baseLabel, bases, {
+      onChange: (s) => {             // 改名 / 收藏后：右栏和顶上入口跟着换字
+        if (cur && cur.id === s.id) cur = Object.assign({}, cur, s);
+        const i = styles.findIndex((x) => x.id === s.id);
+        if (i >= 0) styles[i] = Object.assign({}, styles[i], s);
+        paintStyles();
+      },
       onDel: async (s) => {
         await M.api('/api/mosspad/styles/' + s.id, { method: 'DELETE' });
         if (cur && cur.id === s.id) cur = null;
@@ -121,7 +152,7 @@
 
   async function delStyle(s) {
     const ok = await M.confirmDlg('删除这个画风？',
-      '只删画风库里的登记和封面，已经存下来的图不受影响。', '删除');
+      '会同时从画风库和 QQ 跑图台渠道移除，已经存下来的图不受影响。', '删除');
     if (!ok) return;
     try {
       await M.api('/api/mosspad/styles/' + s.id, { method: 'DELETE' });
@@ -140,9 +171,10 @@
 
   async function saveStyle(c) {
     try {
-      await M.api('/api/mosspad/styles', { method: 'POST',
+      const d = await M.api('/api/mosspad/styles', { method: 'POST',
         body: { base: c.base, loras: c.loras, col: 'pad', no: c.no } });
-      M.toast('已存为新画风');
+      M.toast(d.warning ? d.warning : ('已存为新画风' + (d.channel ? '，QQ 渠道 ' + d.channel.toUpperCase() + ' 已生效' : '')),
+        d.warning ? 'err' : '');
       await loadStyles();
       paintStyles();
     } catch (e) { M.toast(e.message, 'err'); }
@@ -159,6 +191,57 @@
     paintStyles();
     M.toast('已套用这张图的预设 · ' +
       (c.loras && c.loras.length ? c.loras.length + ' 个 LoRA，可继续调强度' : '这张图没开 LoRA'));
+  }
+
+  // 2026-12-20：进预设空间前记下画风库滚到哪了，回来时钉回原位；读一次就删，
+  // 从别的页面正常点进画风库还是从头开始。
+  const ANCHOR_KEY = 'mosspad.styles.anchor';
+  function saveAnchor() {
+    const lib = document.querySelector('.lib');
+    try {
+      sessionStorage.setItem(ANCHOR_KEY, JSON.stringify({
+        cards: cardsBox.scrollTop, bases: basesBox.scrollTop, styles: stylesBox.scrollTop,
+        lib: lib ? lib.scrollTop : 0,
+      }));
+    } catch (e) { /* 隐私模式 / 不支持 sessionStorage */ }
+  }
+  function restoreAnchor() {
+    let v = null;
+    try {
+      v = JSON.parse(sessionStorage.getItem(ANCHOR_KEY) || 'null');
+      sessionStorage.removeItem(ANCHOR_KEY);
+    } catch (e) { /* 隐私模式 */ }
+    if (!v) return;
+    const lib = document.querySelector('.lib');
+    const apply = () => {
+      cardsBox.scrollTop = v.cards || 0;
+      basesBox.scrollTop = v.bases || 0;
+      stylesBox.scrollTop = v.styles || 0;
+      if (lib) lib.scrollTop = v.lib || 0;
+    };
+    apply();
+    requestAnimationFrame(() => requestAnimationFrame(apply));   // 等首帧排版完再钉一次
+  }
+  window.addEventListener('pageshow', (e) => { if (e.persisted) restoreAnchor(); });
+
+  // 预设空间（2026-12-20）：点进某张卡片的专属空间，锁死这张的预设专门跑图。
+  // 没有空间就现建一个（后端在 画风库/预设空间/ 下建文件夹），有就直接进。
+  async function openPresetSpace(c) {
+    try {
+      const d = await M.api('/api/mosspad/col/pad/card/' + c.no + '/preset-space',
+        { method: 'POST' });
+      saveAnchor();
+      location.href = '/moss_preset?cid=' + encodeURIComponent(d.space.id);
+    } catch (e) { M.toast(e.message, 'err'); }
+  }
+
+  function presetBtn(c) {
+    const info = c.preset_space || null;
+    const kids = ['预设空间'];
+    if (info) kids.push(M.el('i', { class: 'psn', text: String(info.count || 0) }));
+    return M.el('button', { class: 'btn ps', type: 'button', onclick: () => openPresetSpace(c),
+      title: info ? '进入 ' + c.no + ' 号的预设空间（里面已有 ' + (info.count || 0) + ' 张图）'
+        : '基于这张的预设建一个预设空间，锁死预设专门跑图' }, ...kids);
   }
 
   function upsert(c) {
@@ -188,7 +271,8 @@
           Math.max(0, list.findIndex((c) => c.no === no)),
           { onCmp: saveCmp, bases: bases, cid: 'pad' });
       },
-      extra: (c) => [M.el('button', { class: 'btn', type: 'button', text: '复制预设',
+      extra: (c) => [presetBtn(c),
+        M.el('button', { class: 'btn', type: 'button', text: '复制预设',
         title: '把这张图的底模 + LoRA 组合直接套到下面输入栏，不用先存画风',
         onclick: () => applyPreset(c) }),
       M.el('button', { class: 'btn primary', type: 'button',
@@ -203,6 +287,29 @@
     render();
   }
 
+  // ── 手机端：底模 / 现有画风各是一个左右抽屉；桌面端保持两栏可收起 ──
+  const mqMobile = window.matchMedia('(max-width: 768px)');
+  const isMobile = () => mqMobile.matches;
+  const leftSide = document.getElementById('left');
+  const rightSide = document.getElementById('right');
+  const sideBg = document.getElementById('sideBg');
+  function closeDrawers() {
+    leftSide.classList.remove('open');
+    rightSide.classList.remove('open');
+    sideBg.classList.remove('show');
+  }
+  function toggleDrawer(side) {
+    const isOpen = side.classList.contains('open');
+    closeDrawers();
+    if (!isOpen) {
+      side.classList.add('open');
+      sideBg.classList.add('show');
+    }
+  }
+  document.getElementById('mBaseBtn').onclick = () => toggleDrawer(leftSide);
+  document.getElementById('mStyleBtn').onclick = () => toggleDrawer(rightSide);
+  sideBg.onclick = closeDrawers;
+
   // ── 两栏可收起 ──────────────────────────────────────
   function bindToggle(id, key, openArrow, closedArrow) {
     const side = document.getElementById(id);
@@ -210,11 +317,18 @@
     let closed = false;
     try { closed = localStorage.getItem(key) === '1'; } catch (e) { /* 隐私模式 */ }
     const apply = () => {
+      if (isMobile()) {
+        side.classList.remove('closed');
+        btn.textContent = '✕';
+        return;
+      }
       side.classList.toggle('closed', closed);
       btn.textContent = closed ? closedArrow : openArrow;
     };
     apply();
+    if (mqMobile.addEventListener) mqMobile.addEventListener('change', apply);
     btn.onclick = () => {
+      if (isMobile()) { closeDrawers(); return; }
       closed = !closed;
       apply();
       try { localStorage.setItem(key, closed ? '1' : '0'); } catch (e) { /* 隐私模式 */ }
@@ -226,6 +340,7 @@
   (async function init() {
     try {
       bases = (await M.api('/api/mosspad/bases')).bases || [];
+      M.setBases(bases);
       await loadStyles();
       cards = (await M.api('/api/mosspad/col/pad')).cards;
       let saved = null;
@@ -234,6 +349,7 @@
       paintStyles();
       render();
       poll.kick();
+      restoreAnchor();
     } catch (e) { M.toast(e.message, 'err'); }
   })();
 })();

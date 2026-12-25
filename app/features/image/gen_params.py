@@ -388,6 +388,35 @@ def normalize_ratio(value):
     return "%d:%d" % (a, b), None
 
 
+# 自然语言比例（2026-12-22）：QQ 对话里说「横屏」/「16:9」也要能定比例。
+# 只认白名单里的常见比例，避免把「12:30」这类时间误判成画布比例。
+_RATIO_TEXT_RE = re.compile(r"(?<!\d)(\d{1,2})\s*[:：]\s*(\d{1,2})(?!\d)")
+_RATIO_TEXT_ALIAS = {k: v for k, v in _RATIO_ALIAS.items()
+                     if re.search(r"[\u4e00-\u9fff]", k)}
+_RATIO_TEXT_ALIAS.update({"横向": "16:9", "横构图": "16:9", "宽屏": "16:9"})
+_RATIO_TEXT_ALIAS_RE = re.compile(
+    "|".join(re.escape(k) for k in
+             sorted(_RATIO_TEXT_ALIAS, key=len, reverse=True)))
+
+
+def ratio_from_text(text):
+    """从用户原话里认出目标比例；认不出返回 None。
+
+    显式数字比例（`16:9` / `16：9`）优先于中文说法（`横屏` / `竖屏` / `方图`）。
+    """
+    s = str(text or "").strip()
+    if not s:
+        return None
+    for m in _RATIO_TEXT_RE.finditer(s):
+        norm, _err = normalize_ratio(m.group(1) + ":" + m.group(2))
+        if norm in RATIOS:
+            return norm
+    m = _RATIO_TEXT_ALIAS_RE.search(s)
+    if m:
+        return _RATIO_TEXT_ALIAS[m.group(0)]
+    return None
+
+
 def ratio_size(w0, h0, ratio):
     """保面积把 `w0×h0` 换成目标比例，返回 `(w, h)`；认不出返回 None。
 

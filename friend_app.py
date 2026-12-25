@@ -41,12 +41,18 @@ from app.gateways import friend_auth
 from app.gateways import guest_view
 from app.gateways import visitor
 from app.config import WEB_DIR, WORKSHOP_HTML
+from app.core import admin_auth
 from app.core.logsetup import setup as log_setup
 
 log = logging.getLogger("friend_app")
 
 PORT = int(os.getenv("FRIEND_PORT", "5175"))
 BACKEND = os.getenv("FRIEND_BACKEND", "http://127.0.0.1:5174").rstrip("/")
+# 管理/Agent Web 上游（2026-12-25 改直连）：只有一条隧道指向 5175，5176 不再
+# 经过。5175 本地 admin_auth 是唯一鉴权闸，转发直连本机 5174，带内部令牌，
+# 不带群友 qq。群友能访问的只有画廊那一组公开路由，其余 5174 界面/接口全
+# 是站主专属，未带 ad_sess 一律 401 / 跳登录页。
+ADMIN_UPSTREAM = os.getenv("ADMIN_PROXY_UPSTREAM", "http://127.0.0.1:5174").rstrip("/")
 
 # 游客逛画廊（2026-11-04 用户要）：只读，没有「我的」和「自定义预设」，
 # 但能从这里转去角色扮演。标记放在 5175 自己的 cookie 里，不进 5174 的
@@ -288,7 +294,9 @@ def _gate():
             # 新界面的样式和脚本也在 /workspace/ 下，不能一起挡回 /play，
             # 否则 index.html 发出去但 css/js 全被重定向成 HTML。
             # `_ws_page` 同时覆盖 `/workspace` 与 `/workspace/<任意子路径>`。
-            and not _ws_page):
+            # 管理白名单路径也豁免：否则带 fr_solo 的浏览器会被弹回 /play。
+            and not _ws_page
+            and not _is_admin_path(p)):
         return redirect(SOLO_PATH)
     return None
 
@@ -617,12 +625,11 @@ def guest_entry():
 @app.route("/")
 @app.route("/index.html")
 def page():
-    """根路径 = 画廊（2026-11-01 用户拍板：画廊是核心，预设降成二级入口）。
-
-    未登录仍旧回 `friend.html`——它本身就是登录页（`#login` 和 `#app` 两态
-    同一个文件），登录成功后由前端 `location.reload()` 回来，服务器这时
-    才看得到 cookie，才会发画廊。带游客标记的人直接进画廊（只读）。
+    """根路径分流（2026-12-25）：带有效 ad_sess 的站主 → 5174 Agent Web 首页；
+    其余访客/群友 → 画廊（未登录仍是登录页 friend.html，登录/游客进画廊）。
     """
+    if _admin_logged_in():
+        return _admin_relay("")
     if not _logged_in() and not _guest_in():
         return send_from_directory(WEB_DIR, "friend.html")
     return send_from_directory(WEB_DIR, "gallery.html")
@@ -1067,11 +1074,11 @@ def proxy_gen(sub):
     不套 `/api/friend` 那一份 per-QQ 额度——那是群友页 LoRA 面板专用的，
     它要求请求里带 qq；新界面这条只借用「提清单 + 提交 + 轮询」的最小面。
 
-    `imgsign`（2026-11-24）：工作区要把图存进浏览器本地缓存，取字节时用的是
-    `no-cors` 请求（带不了 cookie）。所以这个签名口子**不要求登录**——它只
-    下发一个「本站页面」的签名，不带任何身份；没有它，登录态之外的取图请求
-    全都会被 5174 的令牌校验挡掉，缓存那套就白做了。
+    站主管理态（ad_sess）直连 5174（2026-12-25）：不进群友登录/访客闸，
+    也不按群友 qq 记归属。
     """
+    if _admin_logged_in():
+        return _admin_relay("api/gen/" + sub)
     # `img`（2026-11-24）：只读一张图，和 `/api/gal/img/<id>` 同性质，
     # 所以登录态和「站点签名（`k=`）」都放行。要它放行签名，是因为工作区
     # 要把图存进浏览器本地缓存——那条路用 `no-cors` 取字节，带不了 cookie。
@@ -1219,6 +1226,11 @@ def proxy_gal(sub):
     # 没有「隐藏」按钮）。5174 那边靠这个标记区分「这是工作台」和「这是
     # 管理页」，见 `gallery.routes._jf`。漏带这个标记，站长一登录工作台就会
     # 看见半透明的已隐藏大图、左右滑到它、下载也拿得到。
+    #
+    # 2026-12-25：`pin/gate` 是 Agent Web 首页的敏感入口密码门，管理态直连
+    # 5174；其余画廊接口仍是群友公开代理。
+    if sub == "pin/gate" and _admin_logged_in():
+        return _admin_relay("api/gal/pin/gate")
     return _forward("/api/gal", sub, allow_guest=_guest_in(), jf=True)
 
 
@@ -1295,7 +1307,12 @@ def comic_providers():
     群友只需要知道「有哪些渠道、叫什么、默认哪个」。
 
     `scope=comic` 照原样透传，否则漫画台专用的那几个中转站不会出现。
+
+    站主管理态（ad_sess）走直连 5174 完整版：Agent Web 的模型下拉需要全量
+    渠道，这里不再裁剪。
     """
+    if _admin_logged_in():
+        return _admin_relay("api/providers")
     try:
         r = requests.get(BACKEND + "/api/providers",
                          params={"scope": "comic"}, timeout=10)
@@ -1315,7 +1332,11 @@ def comic_models():
     只放行带 `provider` 的那种（返回该渠道当前可用的对话模型）。不带
     provider 的用法是「代理本机 Ollama 的 /api/tags」，那个会按请求里的
     `baseUrl` 去连任意地址，不能开给公网。
+
+    站主管理态（ad_sess）直连 5174，不卡 provider 参数。
     """
+    if _admin_logged_in():
+        return _admin_relay("api/models")
     pid = (request.args.get("provider") or "").strip()
     if not pid:
         return jsonify({"ok": False, "error": "缺少 provider"}), 400
@@ -1568,6 +1589,275 @@ def char_intros():
     if not (_logged_in() or _guest_in()):
         return "", 404
     return send_from_directory(WEB_DIR, "char_intros.json")
+
+
+# ─── 站主专属：Agent Web / 管理页反代（2026-12-25）─────────────
+# 只有一条 Cloudflare 隧道（指向 5175）。5174 上挂着 Agent Web 聊天台、管理
+# 面板、输出管理、agent 会话等几乎无鉴权的界面，不能随隧道一起送人。这里把
+# 白名单内的页面/接口直连本机 5174 转发；本地先过一道 admin_auth 闸。群友
+# 公开路由（画廊 / 漫画台 / 角色扮演 / 小说 / 跑图台 / 换装 / 展示页…）一行
+# 不动。/comic、/novel、/persona 仍是群友公开页，不在白名单。
+
+ADMIN_PAGE_PATHS = {
+    "/admin", "/admin/login", "/admin/logout",
+    "/status", "/comic_admin", "/comic_works", "/moss",
+    "/moss_pad", "/moss_styles", "/moss_preset",
+    "/novel_admin", "/persona_admin", "/output", "/characters",
+    "/review", "/migrate", "/card", "/gen",
+}
+
+# 管理接口前缀。/api/comic/admin、/api/comic/works、/api/novel/admin/ 与公开
+# 群友接口重名，下面用显式路由单独放行；公开的 /api/comic/<path>、
+# /api/novel/<path> 通配不受影响。/api/gen、/api/chat/<归档>、/api/providers、
+# /api/models 已有公开显式路由，只在管理态分支绕过去（见对应 handler）。
+ADMIN_API_PREFIXES = (
+    "/api/usage", "/api/qq_bill", "/api/agents", "/api/history",
+    "/api/vision", "/api/llm/", "/api/stop", "/api/clear", "/api/documents",
+    "/api/skills", "/api/characters", "/api/status",
+    "/api/agent/", "/api/output/", "/api/card/", "/api/gen/",
+    "/api/lora/", "/api/persona_admin/", "/api/novel/admin/",
+    "/api/comic/admin", "/api/comic/works", "/api/migrate/",
+    "/api/review/", "/api/image_review/",
+    "/api/moss/write", "/api/moss/save", "/api/moss/render",
+    "/api/moss/loras", "/api/moss/status", "/api/moss/list",
+    "/api/moss_pad/", "/api/moss_styles/", "/api/moss_preset/",
+    "/api/image/", "/api/review/image/",
+)
+
+# 已由公开路由转发的图片目录，不能被管理前缀 `/api/image/` 兜住。
+_ADMIN_PUBLIC_IMG = ("/api/image/web/", "/api/image/角色扮演生图/")
+
+# 主站聊天主接口（精确路径，不带 `/archive` 后缀）；公开 `/api/chat/<sub>` 是
+# 工作台聊天记录归档，仍归群友公开代理。providers/models/friend_url/pin/gate
+# 同样已有公开代理，管理态在各自 handler 里分支直连 5174。
+_ADMIN_EXACT_API = {"/api/chat", "/api/providers", "/api/models",
+                    "/api/friend_url", "/api/gal/pin/gate"}
+
+# 长流式响应：NDJSON / SSE / 图片视频 PDF 都按流式透传，不在网关层整包缓冲。
+_ADMIN_STREAM_PREFIXES = (
+    "/api/chat", "/api/vision", "/api/output/", "/api/card/img",
+    "/api/gen/img", "/api/review/image/", "/api/image/",
+)
+
+_ADMIN_STREAM_CTYPES = ("image/", "video/", "application/pdf",
+                        "application/x-ndjson", "text/event-stream",
+                        "text/plain")
+
+# 转发时必须剔掉的 CF 系头：带到 5174 会被 `_tunnel_guard` 当成公网隧道请求，
+# 管理接口直接 404（同 5176 的做法）。
+_ADMIN_DROP_HEADERS = ("CF-Connecting-IP", "CF-Ray", "CF-IPCountry",
+                       "CF-Visitor")
+
+
+def _is_admin_path(path):
+    p = (path or "").rstrip("/") or "/"
+    if p in ADMIN_PAGE_PATHS:
+        return True
+    if any(p.startswith(x) for x in _ADMIN_PUBLIC_IMG):
+        return False
+    if p in _ADMIN_EXACT_API:
+        return True
+    return any(p.startswith(x) for x in ADMIN_API_PREFIXES)
+
+
+def _admin_logged_in():
+    return bool(admin_auth.check_cookie(
+        request.cookies.get(admin_auth.COOKIE_NAME)))
+
+
+# ── 站主登录（本地签发，不走 5176）─────────────────────────
+
+_ADMIN_RL = {}
+_ADMIN_RL_LOCK = threading.Lock()
+
+
+def _admin_rate_ok():
+    """登录校验防暴力破解：每 IP 10 分钟 10 次。"""
+    limit, window = 10, 600
+    now = time.time()
+    key = ("login", client_ip())
+    with _ADMIN_RL_LOCK:
+        hits = [t for t in _ADMIN_RL.get(key, []) if now - t < window]
+        if len(hits) >= limit:
+            _ADMIN_RL[key] = hits
+            return False
+        hits.append(now)
+        _ADMIN_RL[key] = hits
+    return True
+
+
+_ADMIN_LOGIN_HTML = """<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>管理页登录</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;min-height:100%;background:#06111a;color:#e8e4d8;font-family:-apple-system,"Microsoft YaHei",sans-serif;-webkit-text-size-adjust:100%}
+body{display:grid;place-items:center;padding:1.5rem}
+.card{width:min(24rem,100%);background:#0e2331;border:1px solid rgba(151,185,199,.4);border-radius:6px;padding:1.8rem}
+h1{margin:0 0 .3rem;font-size:1.25rem}.sub{margin:0 0 1.4rem;color:#91a7b3;font-size:.85rem}
+label{display:block;margin:.9rem 0 .35rem;font-size:.85rem;color:#cfd6d2}
+input{width:100%;padding:.7rem .8rem;background:#061019;border:1px solid rgba(151,185,199,.4);border-radius:4px;color:#e8e4d8;font-size:1rem}
+button{width:100%;margin-top:1.4rem;padding:.75rem;background:#f3b35f;border:0;border-radius:4px;color:#07131d;font-weight:700;font-size:1rem;cursor:pointer}
+button:disabled{opacity:.5;cursor:not-allowed}.err{margin-top:1rem;color:#ff9684;font-size:.85rem;min-height:1.2rem}
+.foot{margin-top:1.4rem;color:#91a7b3;font-size:.75rem;line-height:1.6}
+</style></head><body>
+<div class="card">
+<h1>管理页登录</h1>
+<p class="sub">输入账号密码后进入 Agent Web 工作台</p>
+<form id="f">
+<label for="u">账号</label><input id="u" name="user" autocomplete="username" autofocus>
+<label for="p">密码</label><input id="p" name="password" type="password" autocomplete="current-password">
+<button id="b" type="submit">登录</button>
+<div class="err" id="e"></div>
+</form>
+<div class="foot">仅限站主访问 · 登录状态保留 12 小时</div>
+</div>
+<script>
+var f=document.getElementById('f'),e=document.getElementById('e'),b=document.getElementById('b');
+f.addEventListener('submit',function(ev){
+ev.preventDefault();e.textContent='';b.disabled=true;b.textContent='登录中…';
+fetch('/admin/login/check',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({user:document.getElementById('u').value,password:document.getElementById('p').value})})
+.then(function(r){return r.json().then(function(j){return {ok:r.ok,j:j}})})
+.then(function(x){if(x.ok&&x.j.ok){location.href='/'}else{e.textContent=x.j.error||'登录失败';b.disabled=false;b.textContent='登录'}})
+.catch(function(){e.textContent='网络错误，稍后再试';b.disabled=false;b.textContent='登录'});
+});
+</script></body></html>"""
+
+
+@app.route("/admin/login", methods=["GET"])
+def admin_login_page():
+    if _admin_logged_in():
+        return redirect("/")
+    return Response(_ADMIN_LOGIN_HTML, content_type="text/html; charset=utf-8")
+
+
+@app.route("/admin/login/check", methods=["POST"])
+def admin_login_check():
+    if not admin_auth.configured():
+        return jsonify({"ok": False, "error": "还没设置管理员账号，请先运行初始化脚本"}), 503
+    if not _admin_rate_ok():
+        return jsonify({"ok": False, "error": "试太多次了，等一会儿再试"}), 429
+    data = request.get_json(silent=True) or {}
+    ok, msg = admin_auth.verify_password(data.get("user"), data.get("password"))
+    if not ok:
+        return jsonify({"ok": False, "error": msg}), 401
+    resp = make_response(jsonify({"ok": True}))
+    resp.set_cookie(admin_auth.COOKIE_NAME,
+                    admin_auth.issue_cookie(str(data.get("user"))),
+                    max_age=admin_auth.COOKIE_TTL, httponly=True,
+                    samesite="Lax", secure=_cookie_secure(), path="/")
+    return resp
+
+
+@app.route("/admin/logout", methods=["POST", "GET"])
+def admin_logout():
+    resp = make_response(jsonify({"ok": True}))
+    resp.delete_cookie(admin_auth.COOKIE_NAME, path="/")
+    return resp
+
+
+def _admin_relay(sub):
+    """把站主白名单请求直连转给本机 5174；不注入群友 qq。
+
+    本地 admin_auth 闸先过：没有有效 ad_sess 直接跳登录页 / 401，不把请求
+    送到 5174。内部蓝图只认 X-Friend-Token，照 5176 的口径带上；CF 系头剔除，
+    避免被 5174 的 _tunnel_guard 当成公网隧道请求挡掉。
+    """
+    if sub not in ("login", "login/check", "logout") and not _admin_logged_in():
+        if request.method == "GET" and not request.path.startswith("/api/"):
+            return redirect("/admin/login")
+        return jsonify({"ok": False, "error": "未登录"}), 401
+
+    url = ADMIN_UPSTREAM + "/" + sub
+    skip = {h.lower() for h in _ADMIN_DROP_HEADERS} | {
+        "host", "content-length", "connection", "accept-encoding"}
+    headers = {"X-Friend-Token": friend_auth.secret()}
+    for k, v in request.headers:
+        if k.lower() not in skip:
+            headers[k] = v
+
+    sess = _new_session()
+    try:
+        files = None
+        form = None
+        body = None
+        if request.method not in ("GET", "HEAD"):
+            if request.mimetype == "multipart/form-data":
+                files = [(k, (f.filename, f.stream, f.mimetype))
+                         for k, f in request.files.items(multi=True)]
+                form = request.form.to_dict()
+            else:
+                body = request.get_json(silent=True)
+        streaming = request.path.startswith(_ADMIN_STREAM_PREFIXES)
+        r = sess.request(
+            request.method, url, params=dict(request.args),
+            json=body if isinstance(body, dict) else None,
+            data=form, files=files, headers=headers,
+            timeout=(10, 600), stream=streaming)
+    except requests.RequestException as e:
+        sess.close()
+        log.warning("管理反代转发失败 %s：%s", sub, e)
+        return jsonify({"ok": False, "error": "后台没响应，稍后再试"}), 502
+
+    ctype = r.headers.get("Content-Type") or "application/octet-stream"
+    keep = ("Content-Length", "Content-Range", "Accept-Ranges", "ETag",
+            "Last-Modified", "Cache-Control", "Content-Disposition")
+    if streaming and ctype.startswith(_ADMIN_STREAM_CTYPES):
+        def _pump():
+            try:
+                for chunk in r.iter_content(64 * 1024):
+                    if chunk:
+                        yield chunk
+            finally:
+                r.close()
+                sess.close()
+        resp = Response(stream_with_context(_pump()), status=r.status_code,
+                        content_type=ctype)
+        for h in keep:
+            if r.headers.get(h):
+                resp.headers[h] = r.headers[h]
+    else:
+        try:
+            content = r.content
+        except Exception:
+            sess.close()
+            return jsonify({"ok": False, "error": "后台返回看不懂"}), 502
+        sess.close()
+        resp = Response(content, status=r.status_code, content_type=ctype)
+        for h in keep:
+            if r.headers.get(h):
+                resp.headers[h] = r.headers[h]
+    return resp
+
+
+@app.route("/api/comic/admin", methods=["GET", "POST", "DELETE"])
+def admin_proxy_comic_admin():
+    return _admin_relay("api/comic/admin")
+
+
+@app.route("/api/comic/works", methods=["GET"])
+def admin_proxy_comic_works():
+    return _admin_relay("api/comic/works")
+
+
+@app.route("/api/novel/admin/<path:sub>", methods=["GET", "POST", "DELETE"])
+def admin_proxy_novel_admin(sub):
+    return _admin_relay("api/novel/admin/" + sub)
+
+
+@app.route("/<path:sub>", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
+def admin_proxy(sub):
+    # 顶层静态资源（moss_pad.css/js 等）：5175 本地 WEB_DIR 直出，和 5174 同源
+    # 同文件；不走过道，避免被管理闸挡掉。send_from_directory 自带路径穿越防护。
+    if "/" not in sub and os.path.splitext(sub)[1].lower() in (
+            ".css", ".js", ".svg", ".ico", ".png"):
+        if os.path.isfile(os.path.join(WEB_DIR, sub)):
+            return send_from_directory(WEB_DIR, sub)
+        return jsonify({"ok": False, "error": "not found"}), 404
+    if not _is_admin_path("/" + sub):
+        return jsonify({"ok": False, "error": "not found"}), 404
+    return _admin_relay(sub)
 
 
 def run():

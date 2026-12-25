@@ -28,6 +28,7 @@ import app.core.agents as agents
 import app.config as config
 from app.features.image import jobs as image_jobs
 from app.features.image import quota as image_quota
+from app.features.image import balance as image_balance
 import app.main as main
 from app.features.qq import api as qq_api
 from app.tools.normal import generate_image
@@ -47,6 +48,13 @@ class StateIsolationTest(unittest.TestCase):
             os.path.join(config.BASE_DIR, "state"),
             "测试进程的账本路径落在真实 state/ 下了，跑测试会写脏真实额度")
 
+    def test_balance_path_is_not_the_real_ledger(self):
+        """余额账本是更贵的真账（老赞助折算来的张数），同样不能碰真实的。"""
+        self.assertNotEqual(
+            os.path.dirname(image_balance.PATH),
+            os.path.join(config.BASE_DIR, "state"),
+            "测试进程的余额账本路径落在真实 state/ 下了")
+
 
 class _TempQuota(unittest.TestCase):
     """把账本拨到临时目录的公共夹具（不碰真实 state/）。"""
@@ -58,29 +66,39 @@ class _TempQuota(unittest.TestCase):
                               os.path.join(self.tmp.name, "quota.json"))
         p.start()
         self.addCleanup(p.stop)
+        p = mock.patch.object(image_balance, "PATH",
+                              os.path.join(self.tmp.name, "balance.json"))
+        p.start()
+        self.addCleanup(p.stop)
         image_quota.reset()
         self.addCleanup(image_quota.reset)
 
     def write_ledger(self, date, used):
         """直接写账本文件，模拟「别的进程写的」或「跨天了」。"""
         with open(image_quota.PATH, "w", encoding="utf-8") as f:
-            json.dump({"date": date, "used": used}, f)
+            json.dump({"date": date, "used": used, "unit": "points"}, f)
+
+    def write_balance(self, balances, alias=None, pending=None):
+        """铺一份余额账本（模拟运营初始化的张数）。"""
+        with open(image_balance.PATH, "w", encoding="utf-8") as f:
+            json.dump({"unit": "points", "balances": balances,
+                       "alias": alias or {}, "pending": pending or {}}, f)
 
 
 class QuotaCounterTest(_TempQuota):
     """账本本身：扣、退、跨天归零、坏文件。"""
 
     def test_charge_counts_up(self):
-        self.assertEqual(image_quota.charge("42"), 1)
-        self.assertEqual(image_quota.charge("42"), 2)
-        self.assertEqual(image_quota.used("42"), 2)
+        self.assertEqual(image_quota.charge("42"), 5)
+        self.assertEqual(image_quota.charge("42"), 10)
+        self.assertEqual(image_quota.used("42"), 10)
 
     def test_people_are_counted_separately(self):
         image_quota.charge("42")
         image_quota.charge("43")
         image_quota.charge("43")
-        self.assertEqual(image_quota.used("42"), 1)
-        self.assertEqual(image_quota.used("43"), 2)
+        self.assertEqual(image_quota.used("42"), 5)
+        self.assertEqual(image_quota.used("43"), 10)
 
     def test_refund_never_goes_negative(self):
         """退多了不能变负——负账等于额度凭空变多。"""
@@ -93,14 +111,14 @@ class QuotaCounterTest(_TempQuota):
         """机器人重启后额度不能归零——否则重启一下就能刷图。"""
         image_quota.charge("42")
         image_quota.reset()                  # 模拟进程重启，内存镜像清空
-        self.assertEqual(image_quota.used("42"), 1)
+        self.assertEqual(image_quota.used("42"), 5)
 
     def test_disk_is_authoritative_for_other_processes(self):
         """管理页是**另一个进程**、只读不写。它自己的内存镜像从来没被谁扣过，
         所以每次都得先拉磁盘——否则会一整天显示 0。"""
         image_quota.charge("42")
         image_quota.reset()
-        self.assertEqual(image_quota.snapshot(), {"42": 1})
+        self.assertEqual(image_quota.snapshot(), {"42": 5})
 
     def test_date_rollover_resets_everything(self):
         """跨天归零不靠定时任务：读的时候发现日期不是今天就清空。"""
@@ -113,12 +131,12 @@ class QuotaCounterTest(_TempQuota):
             f.write("{ 这不是 JSON")
         image_quota.reset()
         self.assertEqual(image_quota.used("42"), 0)
-        self.assertEqual(image_quota.charge("42"), 1)   # 还能继续记账
+        self.assertEqual(image_quota.charge("42"), 5)   # 还能继续记账
 
     def test_missing_file_is_fine(self):
         os.remove(image_quota.PATH) if os.path.exists(image_quota.PATH) else None
         self.assertEqual(image_quota.used("42"), 0)
-        self.assertEqual(image_quota.charge("42"), 1)
+        self.assertEqual(image_quota.charge("42"), 5)
 
     def test_blank_id_is_a_noop(self):
         self.assertEqual(image_quota.charge(""), 0)
@@ -166,7 +184,33 @@ class QuotaGateTest(_TempQuota):
             image_quota.charge("42")
         ok, why = self.allowed()
         self.assertFalse(ok)
-        self.assertIn("3/3", why)
+        # 2026-12-22 用户原话：「你的额度已耗尽，这样就行了，不要把多少钱告诉用户」
+        self.assertIn("你的额度已耗尽", why)
+        self.assertNotIn("元", why)
+
+    # ── 张数余额（2026-12-22：免费 20 张用完后扣余额）──
+
+    def test_at_limit_with_balance_is_allowed(self):
+        self.settings = {"private_image_daily_limit": 3}
+        for _ in range(3):
+            image_quota.charge("42")
+        self.write_balance({"42": 5})
+        self.assertEqual(self.allowed(), (True, ""))
+
+    def test_at_limit_with_zero_balance_is_refused(self):
+        self.settings = {"private_image_daily_limit": 3}
+        for _ in range(3):
+            image_quota.charge("42")
+        self.write_balance({"42": 0})
+        ok, _why = self.allowed()
+        self.assertFalse(ok)
+
+    def test_alias_account_shares_the_same_balance(self):
+        """糕手不是糕手 + 温一壶月光是同一个人的两个号，共用一个池子。"""
+        self.settings = {"private_image_daily_limit": 1}
+        image_quota.charge("3972249400")
+        self.write_balance({"455242826": 5}, alias={"3972249400": "455242826"})
+        self.assertEqual(self.allowed(target_id="3972249400"), (True, ""))
 
     # ── 免额名单 ──
 
@@ -201,28 +245,29 @@ class QuotaGateTest(_TempQuota):
 
     # ── 默认值与坏值 ──
 
-    def test_default_limit_is_ten(self):
-        self.assertEqual(agents.PRIVATE_IMAGE_DAILY_LIMIT_DEFAULT, 10)
-        self.assertEqual(agents.private_image_daily_limit("qq"), 10)
+    def test_default_limit_is_100_points(self):
+        self.assertEqual(agents.PRIVATE_IMAGE_DAILY_POINTS_DEFAULT, 100)
+        self.assertEqual(agents.private_image_daily_points("qq"), 100)
 
     def test_broken_limit_falls_back_to_default_not_unlimited(self):
         """手滑写成字符串时回落默认 10，**不是**回落「不限」——否则限流会被
         一个 typo 悄悄关掉，而用户还以为开着。"""
-        self.settings = {"private_image_daily_limit": "十张"}
-        self.assertEqual(agents.private_image_daily_limit("qq"), 10)
+        self.settings = {"private_image_daily_points": "十积分"}
+        self.assertEqual(agents.private_image_daily_points("qq"), 100)
 
     def test_raw_limit_keeps_the_number_when_switch_is_off(self):
         """管理页输入框要回显原始数字，开关关掉也不能变成 0。"""
-        self.settings = {"private_image_daily_limit": 7,
+        self.settings = {"private_image_daily_points": 7,
                          "private_image_quota_on": False}
-        self.assertEqual(agents.private_image_daily_limit("qq"), 0)
-        self.assertEqual(agents.private_image_daily_limit_raw("qq"), 7)
+        self.assertEqual(agents.private_image_daily_points("qq"), 0)
+        self.assertEqual(agents.private_image_daily_points_raw("qq"), 7)
 
     def test_quota_info_for_admin_page(self):
-        self.settings = {"private_image_daily_limit": 5}
+        self.settings = {"private_image_daily_points": 5}
         image_quota.charge("42")
         self.assertEqual(agents.private_image_quota_info("qq", "42"),
-                         {"limit": 5, "used": 1, "whitelisted": False})
+                         {"limit": 5, "used": 5, "whitelisted": False,
+                          "balance": 0})
 
 
 class QuotaLineTest(_TempQuota):
@@ -272,11 +317,11 @@ class QuotaLineTest(_TempQuota):
         self.assertIn("限流关掉", self.line())
 
     def test_under_limit_says_how_many_left(self):
-        self.settings = {"private_image_daily_limit": 3}
+        self.settings = {"private_image_daily_points": 10}
         image_quota.charge("42")
         s = self.line()
-        self.assertIn("1/3", s)
-        self.assertIn("还能画 2 张", s)
+        self.assertIn("5/10", s)
+        self.assertIn("免费剩 5 积分", s)
 
     def test_under_limit_says_the_charge_is_at_submit_time(self):
         """「已用 2/3」里有扣了但图还没回来的。不点明，对方一说「没收到图」
@@ -349,8 +394,10 @@ class ChargeWiringTest(_TempQuota):
     def test_private_job_is_charged_and_marked(self):
         job = image_jobs.Job("private", "42", {}, skill="anima_clear")
         generate_image._charge_quota(job, "private", "42")
-        self.assertEqual(image_quota.used("42"), 1)
+        self.assertEqual(image_quota.used("42"), 5)
         self.assertTrue(job.quota_charged)
+        self.assertEqual(job.quota_source, "free")
+        self.assertEqual(job.quota_free_charged, 5)
 
     def test_group_job_is_not_charged(self):
         job = image_jobs.Job("group", "1", {}, skill="anima_clear")
@@ -374,7 +421,7 @@ class QuotaReceiptTailTest(_TempQuota):
 
     def setUp(self):
         super().setUp()
-        self.settings = {"private_image_daily_limit": 3}
+        self.settings = {"private_image_daily_points": 15}
         p = mock.patch.object(agents, "load_settings",
                               side_effect=lambda aid: dict(self.settings))
         p.start()
@@ -383,17 +430,17 @@ class QuotaReceiptTailTest(_TempQuota):
     def test_charge_returns_the_fresh_balance(self):
         job = image_jobs.Job("private", "42", {}, skill="anima_clear")
         tail = generate_image._charge_quota(job, "private", "42")
-        self.assertIn("1/3", tail)
-        self.assertIn("剩 2 张", tail)
+        self.assertIn("5/15", tail)
+        self.assertIn("剩 10 积分", tail)
 
     def test_second_submit_in_the_same_turn_shows_the_new_number(self):
         """这一条就是它存在的理由：同轮两张，回执里的数必须往前走。"""
-        for used, left in ((1, 2), (2, 1), (3, 0)):
+        for used, left in ((5, 10), (10, 5), (15, 0)):
             job = image_jobs.Job("private", "42", {}, skill="anima_clear")
             tail = generate_image._charge_quota(job, "private", "42")
             with self.subTest(used=used):
-                self.assertIn("%d/3" % used, tail)
-                self.assertIn("剩 %d 张" % left, tail)
+                self.assertIn("%d/15" % used, tail)
+                self.assertIn("剩 %d 积分" % left, tail)
 
     def test_group_and_web_get_an_empty_tail(self):
         for target, tid in (("group", "9"), (None, None)):
@@ -424,7 +471,7 @@ class QuotaReceiptTailTest(_TempQuota):
                                   lambda t, tid, x: sent.append((t, tid, x))):
             out = generate_image._enqueue_nai("a girl", "private", "42")
         self.assertIn("任务已提交", out)
-        self.assertIn("剩 2 张", out)
+        self.assertIn("剩 10 积分", out)
         self.assertEqual([(t, tid) for t, tid, _ in sent], [("private", "42")])
 
     def test_comfyui_receipt_carries_the_balance(self):
@@ -455,8 +502,8 @@ class QuotaReceiptTailTest(_TempQuota):
                                return_value=("private", "42")):
             out = gi.tool["function"](prompt="a cat", skill="anima_clear")
         self.assertIn("任务已提交", out)
-        self.assertIn("剩 2 张", out)
-        self.assertEqual(image_quota.used("42"), 1)
+        self.assertIn("剩 10 积分", out)
+        self.assertEqual(image_quota.used("42"), 5)
 
 
 class QqGateMessageTest(_TempQuota):
@@ -517,7 +564,7 @@ class RefundOnFailureTest(_TempQuota):
         job = self._job()
         job.skill_done = True
         image_jobs._finish(job)
-        self.assertEqual(image_quota.used("42"), 1)
+        self.assertEqual(image_quota.used("42"), 5)
 
     def test_undelivered_image_also_refunds(self):
         """图出来了但没发回会话（对方不是好友）——对用户等于没画，要退。
@@ -538,7 +585,7 @@ class RefundOnFailureTest(_TempQuota):
         job = self._job(charged=False)
         job.error = RuntimeError("boom")
         image_jobs._finish(job)
-        self.assertEqual(image_quota.used("42"), 1)
+        self.assertEqual(image_quota.used("42"), 5)
 
     def test_successful_job_leaves_others_untouched(self):
         image_quota.charge("42")
@@ -546,7 +593,7 @@ class RefundOnFailureTest(_TempQuota):
         job = self._job()
         job.skill_done = True
         image_jobs._finish(job)
-        self.assertEqual(image_quota.snapshot(), {"42": 1, "43": 1})
+        self.assertEqual(image_quota.snapshot(), {"42": 5, "43": 5})
 
 
 class QuotaAdminApiTest(unittest.TestCase):
@@ -658,18 +705,7 @@ class PrivateSendFailureTest(unittest.TestCase):
 
 
 class QuotaReceiptLineTest(_TempQuota):
-    """回执里**给用户看**的那行额度（2026-12-06 用户拍板）。
-
-    背景：额度原来只拼给模型看（`_quota_balance`，句子里带「别照本轮开头那行
-    额度说」这种元指令），用户在回执里根本看不到自己还剩几张。用户原话
-    「回执那边的话，是不是就得告诉用户你还剩下多少张的额度」——于是另起
-    `_quota_user_line`，只讲事实，插在回执**第二行**。
-
-    为什么不能挂末尾：默认那段渠道清单 12 行，额度掉到最后等于没写。
-
-    赞助用户（免额名单）只报 `N/∞`，不解释——用户原话「不用多说什么多余的
-    话」。用 ∞ 而不是写死数字：以后上限改成多少它都不会过期。
-    """
+    """回执里给用户看的积分行（2026-12-06 加，2026-12-23 改积分制）。"""
 
     def setUp(self):
         super().setUp()
@@ -679,50 +715,87 @@ class QuotaReceiptLineTest(_TempQuota):
         p.start()
         self.addCleanup(p.stop)
 
-    def line(self, target_id="42"):
-        return generate_image._quota_user_line(target_id)
+    def line(self, target_id="42", source="", free_amt=0, bal_amt=0):
+        return generate_image._quota_user_line(target_id, source,
+                                               free_amt, bal_amt)
 
     def seed(self, used):
-        """把账本直接铺成「今天已经画了 used 张」。"""
+        """把账本直接铺成今天已经用了 used 积分。"""
         self.write_ledger(image_quota._today(), {"42": used})
-        image_quota.reset()          # 清内存镜像，强制下次从磁盘读
+        image_quota.reset()
 
     def test_first_image_of_the_day_states_the_rule_once(self):
-        """当天第一张把「每天免费 30 张，0 点重置」讲一次，之后不再念。"""
-        self.settings = {"private_image_daily_limit": 30}
+        self.settings = {"private_image_daily_points": 30}
         self.seed(0)
         image_quota.charge("42")
-        self.assertEqual(self.line(), "今日额度 1/30（每天免费 30 张，0 点重置）")
+        self.assertEqual(self.line(),
+                         "今日免费 5/30（每天免费 30 积分，先扣免费的，0 点重置）")
 
     def test_middle_of_the_day_is_short(self):
-        self.settings = {"private_image_daily_limit": 30}
-        self.seed(6)
+        self.settings = {"private_image_daily_points": 30}
+        self.seed(5)
         image_quota.charge("42")
-        self.assertEqual(self.line(), "今日额度 7/30，剩 23 张")
+        self.assertEqual(self.line(),
+                         "今日免费 10/30（每天免费 30 积分，先扣免费的，0 点重置）")
 
     def test_the_last_one_says_it_is_full(self):
-        self.settings = {"private_image_daily_limit": 30}
-        self.seed(29)
+        self.settings = {"private_image_daily_points": 30}
+        self.seed(25)
         image_quota.charge("42")
-        self.assertEqual(self.line(), "今日额度 30/30，已用满，明天 0 点恢复")
+        self.assertEqual(self.line(),
+                         "今日免费积分已用完，你的额度已耗尽，明天 0 点恢复")
+
+    def test_balance_user_under_free_quota_sees_free_and_balance(self):
+        self.settings = {"private_image_daily_points": 100}
+        self.seed(5)
+        self.write_balance({"42": 1450})
+        image_quota.charge("42")
+        self.assertEqual(
+            self.line(source="free"),
+            "今日免费 10/100 · 余额 1450 积分（每天免费 100 积分，先扣免费的）")
+
+    def test_balance_user_on_last_free_image_is_told_balance_starts_next(self):
+        self.settings = {"private_image_daily_points": 100}
+        self.seed(95)
+        self.write_balance({"42": 1455})
+        image_quota.charge("42")
+        s = self.line(source="free")
+        self.assertIn("今日免费 100/100", s)
+        self.assertIn("余额 1455 积分", s)
+        self.assertIn("下一张起扣余额", s)
+
+    def test_balance_user_charged_from_balance_sees_one_deducted(self):
+        self.settings = {"private_image_daily_points": 100}
+        self.seed(100)
+        self.write_balance({"42": 1455})
+        image_balance.charge("42", 5)
+        self.assertEqual(self.line(source="balance", bal_amt=5),
+                         "今日免费 100/100 · 本次扣余额 5 积分，剩余 1450 积分")
+
+    def test_balance_exhausted_tells_you_its_gone_without_price(self):
+        self.settings = {"private_image_daily_points": 100}
+        self.seed(100)
+        s = self.line(source="free")
+        self.assertIn("你的额度已耗尽", s)
+        self.assertNotIn("元", s)
+        self.assertNotIn("分钱", s)
 
     def test_sponsor_sees_infinity_and_no_explanation(self):
-        self.settings = {"private_image_daily_limit": 30,
+        self.settings = {"private_image_daily_points": 30,
                          "private_image_quota_whitelist": ["42"]}
         self.seed(999)
         image_quota.charge("42")
-        self.assertEqual(self.line(), "今日额度 1000/∞")
+        self.assertEqual(self.line(), "今日积分 1004/∞")
 
     def test_switch_off_has_no_number_to_report(self):
-        """限流被关掉时返回空串：确实没数可报，硬写「不限」像在卖关子。"""
-        self.settings = {"private_image_daily_limit": 30,
+        self.settings = {"private_image_daily_points": 30,
                          "private_image_quota_on": False}
-        self.seed(6)
+        self.seed(5)
         self.assertEqual(self.line(), "")
 
     def test_receipt_carries_the_line_right_under_the_first_row(self):
-        self.settings = {"private_image_daily_limit": 30}
-        self.seed(6)
+        self.settings = {"private_image_daily_points": 30}
+        self.seed(5)
         image_quota.charge("42")
         job = type("J", (), {"skill": "miao", "comfy_down": False})()
         sent = []
@@ -732,14 +805,14 @@ class QuotaReceiptLineTest(_TempQuota):
              mock.patch.object(generate_image, "_split_for", return_value=None), \
              mock.patch.object(generate_image, "_receipt_links", return_value=""):
             generate_image._qq_receipt(job, "private", "42", quota_tail="")
-        self.assertTrue(sent, "回执没发出去，这条用例就没意义了")
+        self.assertTrue(sent)
         rows = sent[0].split("\n")
         self.assertTrue(rows[0].startswith("任务已提交"))
-        self.assertEqual(rows[1], "今日额度 7/30，剩 23 张")
+        self.assertEqual(rows[1],
+                         "今日免费 10/30（每天免费 30 积分，先扣免费的，0 点重置）")
 
     def test_group_receipt_has_no_quota_row(self):
-        """群聊不限额（2026-09-30 口径），回执里不该多出这行。"""
-        self.settings = {"private_image_daily_limit": 30}
+        self.settings = {"private_image_daily_points": 30}
         job = type("J", (), {"skill": "miao", "comfy_down": False})()
         sent = []
         with mock.patch.object(generate_image, "_send_receipt",
@@ -748,7 +821,8 @@ class QuotaReceiptLineTest(_TempQuota):
              mock.patch.object(generate_image, "_split_for", return_value=None), \
              mock.patch.object(generate_image, "_receipt_links", return_value=""):
             generate_image._qq_receipt(job, "group", "1107177708", quota_tail="")
-        self.assertNotIn("今日额度", sent[0])
+        self.assertNotIn("今日免费", sent[0])
+        self.assertNotIn("余额", sent[0])
 
 
 class QuotaClearTest(_TempQuota):
@@ -799,7 +873,7 @@ class QuotaResetApiTest(_TempQuota):
 
     def setUp(self):
         super().setUp()
-        self.settings = {"private_image_daily_limit": 30,
+        self.settings = {"private_image_daily_points": 150,
                          "private_image_quota_whitelist": ["1486431795"]}
         p = mock.patch.object(agents, "load_settings",
                               side_effect=lambda aid: dict(self.settings))
@@ -819,7 +893,7 @@ class QuotaResetApiTest(_TempQuota):
         # 免额名单里的人今天 0 张也要在（不然管理员不知道他还在名单里）
         self.assertEqual(qs, {"1294417693", "3239389658", "1486431795"})
         self.assertEqual(d["total_used"], 6)
-        self.assertEqual(d["limit"], 30)
+        self.assertEqual(d["limit"], 150)
         self.assertTrue(d["quota_on"])
 
     def test_board_puts_heavy_users_first_and_sponsors_last(self):
@@ -851,6 +925,291 @@ class QuotaResetApiTest(_TempQuota):
         """重置只清账，不改上限、不动名单——否则「重置一下」会把配置弄丢。"""
         self.seed({"42": 9})
         self.c.post("/api/agent/qq/image_quota/reset", json={"all": True})
-        self.assertEqual(agents.private_image_daily_limit("qq"), 30)
+        self.assertEqual(agents.private_image_daily_points("qq"), 150)
         self.assertEqual(agents.private_image_quota_whitelist("qq"),
                          {"1486431795"})
+
+    def test_board_shows_balance(self):
+        """2026-12-22：看板要能看到张数余额（老赞助折算来的）。"""
+        self.seed({"1294417693": 4})
+        self.write_balance({"1294417693": 500})
+        rows = self.c.get("/api/agent/qq/image_quota/board").get_json()["rows"]
+        row = [r for r in rows if r["qq"] == "1294417693"][0]
+        self.assertEqual(row["balance"], 500)
+
+    def test_board_shows_alias_balance_for_small_account(self):
+        """小号行也要显示共用池余额（不能因为 snapshot 合并成主号就显示 0）。"""
+        self.seed({"1537383132": 1})
+        self.write_balance({"3860141682": 1200},
+                           alias={"1537383132": "3860141682"})
+        rows = self.c.get("/api/agent/qq/image_quota/board").get_json()["rows"]
+        alt = [r for r in rows if r["qq"] == "1537383132"][0]
+        main = [r for r in rows if r["qq"] == "3860141682"][0]
+        self.assertEqual(alt["balance"], 1200)
+        self.assertEqual(main["balance"], 1200)
+
+
+class BalanceLedgerTest(_TempQuota):
+    """张数余额账本本身（2026-12-22）：扣、退、alias、坏文件、挂账。"""
+
+    def test_missing_file_means_zero(self):
+        self.assertEqual(image_balance.get("42"), 0)
+
+    def test_charge_and_balance_goes_down(self):
+        self.write_balance({"42": 2})
+        self.assertEqual(image_balance.charge("42"), (True, 1))
+        self.assertEqual(image_balance.charge("42"), (True, 0))
+        self.assertEqual(image_balance.get("42"), 0)
+
+    def test_charge_at_zero_refuses(self):
+        self.write_balance({"42": 0})
+        self.assertEqual(image_balance.charge("42"), (False, 0))
+        self.assertEqual(image_balance.get("42"), 0)
+
+    def test_refund_adds_one(self):
+        self.write_balance({"42": 3})
+        image_balance.charge("42")
+        self.assertEqual(image_balance.refund("42"), 3)
+        self.assertEqual(image_balance.get("42"), 3)
+
+    def test_alias_shares_one_pool(self):
+        """两号共用一池：小号扣的也记在主号头上。"""
+        self.write_balance({"455242826": 5},
+                           alias={"3972249400": "455242826"})
+        self.assertEqual(image_balance.get("3972249400"), 5)
+        self.assertEqual(image_balance.charge("3972249400"), (True, 4))
+        self.assertEqual(image_balance.get("455242826"), 4)
+        self.assertEqual(image_balance.snapshot(), {"455242826": 4})
+
+    def test_alias_refund_goes_to_main_account(self):
+        self.write_balance({"455242826": 5},
+                           alias={"3972249400": "455242826"})
+        image_balance.refund("3972249400")
+        self.assertEqual(image_balance.get("455242826"), 6)
+
+    def test_pending_is_readable_but_not_chargeable(self):
+        """没有 QQ 号的挂账（老大加油）不参与自动扣费。"""
+        self.write_balance({"42": 1}, pending={"老大加油": 200})
+        self.assertEqual(image_balance.pending(), {"老大加油": 200})
+        self.assertEqual(image_balance.get("老大加油"), 0)
+
+    def test_corrupt_file_is_treated_as_empty_and_still_usable(self):
+        with open(image_balance.PATH, "w", encoding="utf-8") as f:
+            f.write("{ 这不是 JSON")
+        self.assertEqual(image_balance.get("42"), 0)
+        self.assertEqual(image_balance.charge("42"), (False, 0))
+        self.assertEqual(image_balance.refund("42"), 1)
+
+    def test_survives_a_restart(self):
+        """没有内存镜像、每次读盘，所以「重启」不影响余额（永不过期）。"""
+        self.write_balance({"42": 7})
+        image_balance.charge("42")
+        self.assertEqual(image_balance.get("42"), 6)
+
+
+class BalanceChargeFlowTest(_TempQuota):
+    """免费积分 → 余额的扣费顺序与失败原路退（2026-12-23 积分制）。"""
+
+    def setUp(self):
+        super().setUp()
+        self.settings = {"private_image_daily_points": 10}
+        p = mock.patch.object(agents, "load_settings",
+                              side_effect=lambda aid: dict(self.settings))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _job(self):
+        return image_jobs.Job("private", "42", {}, skill="anima_clear")
+
+    def test_free_first_then_balance(self):
+        """每天免费 10 积分先用完，第 3 张（5 积分）才动余额。"""
+        self.write_balance({"42": 10})
+        for _ in range(2):
+            job = self._job()
+            generate_image._charge_quota(job, "private", "42")
+            self.assertEqual(job.quota_source, "free")
+            self.assertEqual(job.quota_free_charged, 5)
+        self.assertEqual(image_quota.used("42"), 10)
+        self.assertEqual(image_balance.get("42"), 10)
+        job = self._job()
+        tail = generate_image._charge_quota(job, "private", "42")
+        self.assertEqual(job.quota_source, "balance")
+        self.assertTrue(job.quota_charged)
+        self.assertEqual(job.quota_balance_charged, 5)
+        self.assertEqual(image_balance.get("42"), 5)
+        self.assertEqual(image_quota.used("42"), 10)
+        self.assertIn("余额剩 5 积分", tail)
+
+    def test_balance_failure_refunds_balance_not_free(self):
+        self.write_ledger(image_quota._today(), {"42": 10})
+        image_quota.reset()
+        self.write_balance({"42": 10})
+        job = self._job()
+        generate_image._charge_quota(job, "private", "42")
+        self.assertEqual(job.quota_source, "balance")
+        self.assertEqual(image_balance.get("42"), 5)
+        job.error = RuntimeError("boom")
+        image_jobs._finish(job)
+        self.assertEqual(image_balance.get("42"), 10)
+        self.assertEqual(image_quota.used("42"), 10)
+
+    def test_free_failure_refunds_free_not_balance(self):
+        self.write_balance({"42": 10})
+        job = self._job()
+        generate_image._charge_quota(job, "private", "42")
+        self.assertEqual(image_quota.used("42"), 5)
+        job.error = RuntimeError("boom")
+        image_jobs._finish(job)
+        self.assertEqual(image_quota.used("42"), 0)
+        self.assertEqual(image_balance.get("42"), 10)
+
+    def test_gate_allows_balance_holder_and_blocks_when_both_empty(self):
+        self.write_ledger(image_quota._today(), {"42": 10})
+        image_quota.reset()
+        self.write_balance({"42": 5})
+        self.assertEqual(agents.image_quota_allowed("qq", "private", "42"),
+                         (True, ""))
+        job = self._job()
+        generate_image._charge_quota(job, "private", "42")
+        ok, why = agents.image_quota_allowed("qq", "private", "42")
+        self.assertFalse(ok)
+        self.assertEqual(why, "你的额度已耗尽，明天 0 点恢复")
+
+    def test_model_line_mentions_balance_after_free_is_gone(self):
+        self.write_ledger(image_quota._today(), {"42": 10})
+        image_quota.reset()
+        self.write_balance({"42": 50})
+        s = agents.image_quota_line("qq", "private", "42")
+        self.assertIn("余额 50 积分", s)
+        self.assertIn("可以接单", s)
+
+    def test_model_line_says_exhausted_without_price(self):
+        self.write_ledger(image_quota._today(), {"42": 10})
+        image_quota.reset()
+        s = agents.image_quota_line("qq", "private", "42")
+        self.assertIn("已经用满", s)
+        self.assertNotIn("元", s)
+
+    def test_nai_also_charges_balance_after_free(self):
+        """NAI 跟本机同一条积分规则（一起算）。"""
+        self.write_ledger(image_quota._today(), {"42": 10})
+        image_quota.reset()
+        self.write_balance({"42": 5})
+        job = image_jobs.Job("private", "42", {}, skill="nai")
+        with mock.patch.object(image_jobs, "enqueue", return_value=(job, None)), \
+                mock.patch.object(image_jobs, "_send_text",
+                                  lambda t, tid, x: None):
+            generate_image._enqueue_nai("a girl", "private", "42")
+        self.assertEqual(job.quota_source, "balance")
+        self.assertEqual(image_balance.get("42"), 0)
+
+    def test_agent_mode_charges_seven_points_and_mixed_refund(self):
+        """Agent 模式 7 积分/张：免费剩 5 时混扣 5 免费 + 2 余额，失败原路退。"""
+        self.write_ledger(image_quota._today(), {"42": 5})
+        image_quota.reset()
+        self.write_balance({"42": 20})
+        job = self._job()
+        with mock.patch.object(qq_api, "current_agent_mode", return_value=True):
+            generate_image._charge_quota(job, "private", "42")
+        self.assertEqual(job.quota_cost, 7)
+        self.assertEqual(job.quota_source, "mixed")
+        self.assertEqual(job.quota_free_charged, 5)
+        self.assertEqual(job.quota_balance_charged, 2)
+        self.assertEqual(image_quota.used("42"), 10)
+        self.assertEqual(image_balance.get("42"), 18)
+        job.error = RuntimeError("boom")
+        image_jobs._finish(job)
+        self.assertEqual(image_quota.used("42"), 5)
+        self.assertEqual(image_balance.get("42"), 20)
+
+    def test_api_mode_costs_five_agent_costs_seven(self):
+        self.assertEqual(agents.private_image_cost(False), 5)
+        self.assertEqual(agents.private_image_cost(True), 7)
+
+
+class LedgerMigrationTest(_TempQuota):
+    """旧「张」账本首次读到按 1 张 = 5 积分迁移，且只乘一次。"""
+
+    def test_legacy_today_quota_multiplies_once(self):
+        import json
+        with open(image_quota.PATH, "w", encoding="utf-8") as f:
+            json.dump({"date": image_quota._today(),
+                       "used": {"42": 20}}, f)
+        image_quota.reset()
+        self.assertEqual(image_quota.used("42"), 100)
+        with open(image_quota.PATH, encoding="utf-8") as f:
+            d = json.load(f)
+        self.assertEqual(d["unit"], "points")
+        self.assertEqual(d["used"]["42"], 100)
+        image_quota.reset()
+        self.assertEqual(image_quota.used("42"), 100)
+
+    def test_legacy_old_date_quota_resets_to_zero(self):
+        import json
+        with open(image_quota.PATH, "w", encoding="utf-8") as f:
+            json.dump({"date": "2000-01-01", "used": {"42": 20}}, f)
+        image_quota.reset()
+        self.assertEqual(image_quota.used("42"), 0)
+
+    def test_legacy_balance_multiplies_once_including_pending(self):
+        import json
+        with open(image_balance.PATH, "w", encoding="utf-8") as f:
+            json.dump({"balances": {"42": 500},
+                       "alias": {"43": "42"},
+                       "pending": {"老大加油": 200}}, f)
+        self.assertEqual(image_balance.get("42"), 2500)
+        self.assertEqual(image_balance.get("43"), 2500)
+        self.assertEqual(image_balance.pending(), {"老大加油": 1000})
+        image_balance.refund("42", 5)
+        self.assertEqual(image_balance.get("42"), 2505)
+
+
+class AgentModeReceiptHintTest(_TempQuota):
+    """回执里的 /agent 提示只给赞助/白名单用户看，并写明 7 积分更贵。"""
+
+    def setUp(self):
+        super().setUp()
+        self.settings = {"private_image_daily_points": 100}
+        p = mock.patch.object(agents, "load_settings",
+                              side_effect=lambda aid: dict(self.settings))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _receipt(self, uid, agent_mode=False):
+        job = type("J", (), {
+            "skill": "miao", "comfy_down": False,
+            "quota_source": "free", "quota_free_charged": 5,
+            "quota_balance_charged": 0, "quota_agent_mode": agent_mode,
+        })()
+        sent = []
+        with mock.patch.object(generate_image, "_send_receipt",
+                               side_effect=lambda t, i, text: (sent.append(text), True)[1]), \
+             mock.patch.object(image_jobs, "ahead_of", return_value=0), \
+             mock.patch.object(generate_image, "_split_for", return_value=None), \
+             mock.patch.object(generate_image, "_receipt_links", return_value=""):
+            generate_image._qq_receipt(job, "private", uid, quota_tail="")
+        return sent[0]
+
+    def test_whitelisted_api_user_sees_agent_slash_hint(self):
+        self.settings["private_agent_users"] = ["42"]
+        self.write_ledger(image_quota._today(), {"42": 0})
+        image_quota.reset()
+        text = self._receipt("42")
+        self.assertIn("/agent", text)
+        self.assertIn("7 积分", text)
+        self.assertIn("更贵", text)
+
+    def test_whitelisted_agent_user_sees_api_slash_hint(self):
+        self.settings["private_agent_users"] = ["42"]
+        self.write_ledger(image_quota._today(), {"42": 0})
+        image_quota.reset()
+        text = self._receipt("42", agent_mode=True)
+        self.assertIn("/api", text)
+        self.assertIn("7 积分", text)
+
+    def test_non_whitelisted_user_never_sees_slash_hint(self):
+        self.write_ledger(image_quota._today(), {"43": 0})
+        image_quota.reset()
+        text = self._receipt("43")
+        self.assertNotIn("/agent", text)
+        self.assertNotIn("Agent 模式", text)

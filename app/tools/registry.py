@@ -77,6 +77,15 @@ from app.config import QQ_ENABLE, rag_enabled
 # 没装就整套 RAG 工具都不注册——注册一个必然失败的工具，模型会反复去试。
 _HAS_RAG = rag_enabled()
 
+if QQ_ENABLE:
+    # QQ 私聊 Agent 的用户专属纠错记录 Agent.md：只读写 state/agent_md/，不开放通用写文件
+    from app.tools.normal.agent_md import (
+        tool_read as _agent_md_read_tool,
+        tool_update as _agent_md_update_tool,
+    )
+    register_tool(**_agent_md_read_tool)
+    register_tool(**_agent_md_update_tool)
+
 if QQ_ENABLE and _HAS_RAG:
     from app.tools.normal.send_qq_message import tool as _send_qq_tool
     register_tool(**_send_qq_tool)

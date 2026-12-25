@@ -249,6 +249,18 @@ class RestoreQueuedTest(unittest.TestCase):
         self.assertEqual(image_jobs._restore_queued(), 0)
         self.assertEqual(len(self._chan().queue), 0)
 
+    def test_skip_submitted_in_ledger(self):
+        """已提交到 ComfyUI、等 resume_pending 补发的单不许再重排。"""
+        from app.features.image import job_ledger
+        queue_store.save(_rec("HT-S1"))
+        pending = {"HT-S1": {"tag": "HT-S1", "prompt_id": "pid-1",
+                             "state": "submitted"}}
+        with mock.patch.object(job_ledger, "load", return_value=pending):
+            self.assertEqual(image_jobs._restore_queued(), 0)
+        self.assertEqual(len(self._chan().queue), 0)
+        self.assertEqual(len(queue_store.load_all()), 1,
+                         "存档留给补发流程处理，不在这里删")
+
     def test_drop_broken_workflow(self):
         queue_store.save(_rec("HT-B1", workflow=None))
         self.assertEqual(image_jobs._restore_queued(), 0)

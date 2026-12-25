@@ -73,9 +73,11 @@ def is_moss(skill):
 
     只认 `moss` 本身和 `moss-` 前缀：以后再加 `moss-xxx` 变体不用回来补词表，
     而 `mossy` 这种只是开头的别的渠道不会被误伤。
+    2026-12-19：MOSS 画风库编号渠道（`rs-XX` / `gf-XX` / `yume-XX`，
+    见 `tools/sync_moss_style_channels.py`）也是 moss 骨架，一并算 moss 系。
     """
     s = str(skill or "").strip().lower()
-    return s == "moss" or s.startswith("moss-")
+    return s == "moss" or s.startswith(("moss-", "rs-", "gf-", "yume-"))
 
 
 def _strip_exact(text, words):

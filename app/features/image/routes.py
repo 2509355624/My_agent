@@ -49,6 +49,7 @@ from app.features.image import jobs as image_jobs
 from app.features.image import out as image_out
 from app.features.image import gen_steps
 from app.features.image import gen_params
+from app.features.image import moss_hires
 from app.core.cancel import Cancelled
 from app.config import COMFYUI_URL, NAI_API_KEY, NAI_VISIBLE, WEB_DIR, state_path
 from app.config import QQ_AGENT_ID, WORKSPACE_LOWRES
@@ -228,8 +229,12 @@ def _nai_prompt(prompt, prefix):
 # 分工：只翻译**读不懂中文的渠道**。qwen / moss 本来就能吃中文，翻过去反而
 # 丢信息，还白烧一次 token，所以放行。
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
-# 这些渠道原生认中文（qwen 系、moss 系），不用翻。
-_CN_NATIVE_PREFIX = ("qwen", "moss")
+# 这些渠道原生认中文（qwen 系、moss 系）。2026-12-19 加的 MOSS 画风库编号渠道
+# （`tools/sync_moss_style_channels.py`：底模族前缀 + 编号）也是 moss 骨架。
+# ⚠️ 同一组前缀在 `jobs.HEAVY_SKILL_PREFIXES` 与 `moss_prompt.is_moss` 也认，
+# 改前缀要三处一起改。
+MOSS_STYLE_PREFIXES = ("rs-", "gf-", "yume-")
+_CN_NATIVE_PREFIX = ("qwen", "moss") + MOSS_STYLE_PREFIXES
 _TRANSLATE_TIMEOUT = 30
 
 
@@ -295,8 +300,11 @@ def _size_editable(skill):
     `LatentUpscaleBy` / `ImageUpscaleWithModel`，填多少就出多少。其余渠道
     带放大链，改底图会让最终像素和填写值对不上（silver 填 1024×1536 实际出
     2048×3072），不想让人误以为能精确控制。要放开哪个渠道，加在这里。
+
+    2026-12-19：`rs-XX` / `gf-XX` / `yume-XX`（MOSS 画风库编号渠道）也是 moss
+    骨架、无放大链，一并放开（`MOSS_STYLE_PREFIXES`）。
     """
-    return str(skill or "").startswith("moss")
+    return str(skill or "").startswith(("moss",) + MOSS_STYLE_PREFIXES)
 
 
 # ─── 渠道分组（2026-12-17，站主拍板）─────────────────────────────
@@ -313,6 +321,10 @@ def _size_editable(skill):
 _CHANNEL_GROUPS = (
     ("anima", "anima"),
     ("moss", "moss"),
+    # 2026-12-19：MOSS 画风库 37 条固定画风渠道（rs-XX / gf-XX / yume-XX）单独
+    # 一个标签，免得把 moss 组原本 4 张底模/点名卡冲散。渠道 skill.md 里
+    # 写了 `group: moss-style`，这里管标签文案和顺序。
+    ("moss-style", "MOSS画风"),
     ("krea2", "krea2"),
     ("sty", "画风"),
     ("hd", "高清"),
@@ -326,6 +338,9 @@ _GROUP_PREFIX = (
     ("_anima", "anima"),
     ("rs29", "anima"),
     ("moss", "moss"),
+    ("rs-", "moss-style"),
+    ("gf-", "moss-style"),
+    ("yume-", "moss-style"),
     ("krea2", "krea2"),
     ("k2-", "krea2"),
     ("sty-", "sty"),
@@ -623,6 +638,8 @@ def _out_dir_for(job):
     2026-11-28 用户拍板分家：「工作台那边跑的图会串到我跑图台这一边……
     不要串台了，就是 Web 这个页面，它是我自己用的」。
 
+    · 任务显式带了 `out_dir`（2026-12-20：MOSS 跑图台用自己的
+      `web/moss跑图台/_staging`）→ 优先听它的，不再借道 `web/生图页`。
     · 跑图台（`src == "genpad"`）→ `web/生图页/<渠道>/`，进站主自己的 `web/`。
       `comfy_out.session_base` 的注释里本来就是这么写的（「web/ 从此只放站主
       自己的东西（他本人跑图台）」），但网页侧 target=None 一律被推到了
@@ -630,6 +647,9 @@ def _out_dir_for(job):
     · 工作台 / 群友 / 访客 → 不给（照旧 `工作台/生图页/<渠道>/`）。
     · NAI / 图生图那两个分支不在这里拼渠道，见 `_run` 里各自的调用。
     """
+    out = str(job.get("out_dir") or "").strip()
+    if out:
+        return out
     return "web/生图页" if job.get("src") == "genpad" else None
 
 
@@ -774,6 +794,21 @@ def _run(job):
                 else:
                     log.info("跑图台 %s：渠道 %s 不降档（%s）",
                              job["id"], job["skill"], pl.get("why"))
+            # MOSS 二次采样（2026-12-19）：MOSS 跑图台自定义参数里可选的 hires。
+            # 放在步数 / CFG / 尺寸都改完之后——第二段有自己的步数（默认 15）、
+            # 所选底模的原生 cfg 与采样器，不能被上面的「全采样器统一改」盖掉。
+            if job.get("hires") and job["hires"].get("on"):
+                n_hi = moss_hires.apply(wf, job["hires"], job["seed"])
+                if n_hi:
+                    steps_label = gen_steps.describe(wf)
+                    base_size = gen_params.describe_size(wf)
+                    if base_size:
+                        size_label = "%s → ×%g" % (base_size, moss_hires.SCALE_BY)
+                    log.info("跑图台 %s：%s", job["id"],
+                             moss_hires.describe(job["hires"]))
+                else:
+                    log.warning("跑图台 %s：渠道 %s 插不进二次采样，按单段跑",
+                                job["id"], job["skill"])
             # _submit_retry 只对超时重试；其余错误一次抛清。
             # with_entry=True：拿 history entry 算 ComfyUI 真跑这张图的耗时。
             #
@@ -1935,6 +1970,8 @@ def _enqueue_job(spec, owner, user_text="", lowres_on=False, src="workspace"):
     `src`（2026-11-28）标记这条任务**从哪个页面发起的**：
       · `"genpad"` = 本站跑图台 `/gen`（用户自己的台子，图落 `web/生图页`，
         历史账本只显示它自己的）；
+      · `"mosspad"` = MOSS 跑图台（2026-12-20：图落任务自带的 `out_dir`
+        暂存目录，收尾后由 MOSS 自己接管；不混进 `/gen` 的账本）；
       · `"workspace"` = 工作台 / 群友页 / 群友漫画台（图落 `工作台/生图页`）。
     用户原话：「工作台那边跑的图会串到我跑图台这一边……不要串台了」。
     默认 workspace：任何没带标记的入口（旧页面、群友网关）都当工作台处理，
@@ -1942,7 +1979,8 @@ def _enqueue_job(spec, owner, user_text="", lowres_on=False, src="workspace"):
     """
     limit, _peak_label, _window = image_jobs.inflight_limit()
     skill = spec["skill"]
-    src = "genpad" if str(src or "") == "genpad" else "workspace"
+    _src = str(src or "").strip()
+    src = _src if _src in ("genpad", "mosspad") else "workspace"
     # 同一条记录重复打进来就回同一个任务（2026-11-29）：前端在「提交」那一段
     # 拿不到回执时会再发一次，两次都真的建了任务，用户看到一张卡变成两张图
     # （实测 22:33:30 / 22:33:46 两次 ask 相隔 16 秒，各建了一个 GP-）。
@@ -1980,6 +2018,9 @@ def _enqueue_job(spec, owner, user_text="", lowres_on=False, src="workspace"):
         job = {"id": _new_job_id(), "owner": owner,
                # 哪台页子发的（见上面 `src` 说明）：决定落哪个目录、进哪本历史。
                "src": src,
+               # 任务级输出目录（不含渠道那层）。目前只有 MOSS 跑图台会带：
+               # 落自己的 `_staging`，不再借道 `web/生图页`（2026-12-20）。
+               "out_dir": str(spec.get("out_dir") or "").strip(),
                # 这条任务对应**哪个聊天记录**（2026-11-26 服务端兜底写档用）。
                # 前端提交时带上自己的记录 id；「直达」那几条拿不到（记录是回执
                # 之后才建的），所以写档时还会退回按任务号认，见 chat.routes.write_back。
@@ -1994,6 +2035,9 @@ def _enqueue_job(spec, owner, user_text="", lowres_on=False, src="workspace"):
                "steps": spec.get("steps"), "steps_label": "",
                "cfg": spec.get("cfg"), "negative": spec.get("negative"),
                "width": spec.get("width"), "height": spec.get("height"),
+               # MOSS 二次采样（2026-12-19）：只有 MOSS 跑图台会带；别的入口
+               # 是 None → `_run` 不插第二段，行为一个字节不变。
+               "hires": spec.get("hires") or None,
                "landscape": bool(spec.get("landscape")),
                # 工作台低分辨率档：这条任务出图前画布降一档、倍率补回来。
                "lowres": bool(lowres_on),

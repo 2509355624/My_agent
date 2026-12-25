@@ -342,5 +342,56 @@ class BackendSealedTest(unittest.TestCase):
         self.assertEqual({"qwen_image_v1": 1.0}, gi.I2I_DENOISE_BY_SKILL)
 
 
+class ExplicitRatioLandscapeTest(unittest.TestCase):
+    """显式比例优先于原话里的「横屏」（2026-12-21 RS-35 16:9 被翻成 9:16）。"""
+
+    def setUp(self):
+        qq_api.clear_context()
+        self.addCleanup(qq_api.clear_context)
+        gi.image_jobs._reset()
+        self.addCleanup(gi.image_jobs._reset)
+
+    def _enqueue_kwargs(self, text, **kw):
+        seen = {}
+
+        def fake_apply(skill, prompt, workflow, **k):
+            return workflow, prompt
+
+        def fake_enqueue(*args, **k):
+            seen.update(k)
+            if len(args) > 2:
+                seen["workflow"] = args[2]
+            return None, "测试截断"
+
+        wf = {"60": {"class_type": "EmptyFlux2LatentImage",
+                     "inputs": {"width": 896, "height": 1344}}}
+        with mock.patch.object(gi, "is_cancelled", lambda: False), \
+                mock.patch.object(gi, "_qq_gate", lambda: None), \
+                mock.patch.object(gi.char_guard, "check", lambda p: None), \
+                mock.patch.object(gi, "load_skill",
+                                  lambda skill: {"workflow": wf, "path": "skills/x"}), \
+                mock.patch("app.features.image.char_loras.apply",
+                           side_effect=fake_apply), \
+                mock.patch.object(gi.image_jobs, "find_pending_duplicate",
+                                  lambda *a, **k: None), \
+                mock.patch.object(gi.image_jobs, "comfy_alive", lambda: False), \
+                mock.patch.object(gi.image_jobs, "enqueue",
+                                  side_effect=fake_enqueue):
+            qq_api.bind_context("group_9", "group", "9", user_text=text)
+            gi._generate_image(prompt="a cat", skill="silver",
+                               _skip_confirm=True, **kw)
+        return seen
+
+    def test_explicit_ratio_disables_landscape_swap(self):
+        kw = self._enqueue_kwargs("横屏画只猫", ratio="16:9")
+        self.assertIs(kw.get("landscape"), False)
+        self.assertEqual(kw["workflow"]["60"]["inputs"]["width"], 1464)
+        self.assertEqual(kw["workflow"]["60"]["inputs"]["height"], 824)
+
+    def test_no_ratio_keeps_old_landscape_behavior(self):
+        kw = self._enqueue_kwargs("横屏画只猫")
+        self.assertIsNone(kw.get("landscape"))
+
+
 if __name__ == "__main__":
     unittest.main()

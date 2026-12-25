@@ -119,7 +119,8 @@ _turn_seq = itertools.count(1)
 
 def bind_context(session_key, target, target_id, quoted_images=None,
                  own_images=None, user_text=None, quoted_text=None,
-                 message_id=None, sender_uin=None, quoted_from_bot=None):
+                 message_id=None, sender_uin=None, quoted_from_bot=None,
+                 agent_mode=False):
     """绑定当前线程正在处理的 QQ 会话。target 取 "private" / "group"。
 
     quoted_images 是**本轮**消息引用（reply）到的图片直链，按被引消息里出现
@@ -162,6 +163,7 @@ def bind_context(session_key, target, target_id, quoted_images=None,
     _local.message_id = str(message_id or "")
     _local.sender_uin = sender_uin
     _local.turn_id = next(_turn_seq)
+    _local.agent_mode = bool(agent_mode)
     if user_text is not None:
         _local.user_text = str(user_text)
 
@@ -170,7 +172,7 @@ def clear_context():
     """摘掉绑定。worker 线程是复用的，不清理会把上一个会话带进下一轮。"""
     for attr in ("session_key", "target", "target_id", "quoted_images",
                  "own_images", "turn_id", "user_text", "quoted_text",
-                 "message_id", "sender_uin", "quoted_from_bot"):
+                 "message_id", "sender_uin", "quoted_from_bot", "agent_mode"):
         if hasattr(_local, attr):
             delattr(_local, attr)
 
@@ -222,6 +224,14 @@ def current_sender_uin():
 def current_session_key():
     """本轮绑定的会话键（如 group_123 / private_456）；网页 / 单测里为 None。"""
     return getattr(_local, "session_key", None)
+
+
+def current_agent_mode():
+    """本轮 QQ 私聊是否走 Agent 模式（由 qq_bot 在 bind_context 时告知）。
+
+    生图工具靠它决定扣 5 还是 7 积分；网页 / 单测没绑定时按普通 API 模式。
+    """
+    return bool(getattr(_local, "agent_mode", False))
 
 
 def current_own_images():

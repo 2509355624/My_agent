@@ -116,8 +116,11 @@
                     white-space: nowrap; }
   .quota-row .qq { font-size: 11px; color: var(--text-mute); }
   .quota-row .qused { font-size: 11px; color: var(--text-dim);
-                      white-space: nowrap; }
+                      white-space: nowrap; text-align: right; line-height: 1.35; }
+  .quota-row .qused .qbal { display: block; font-size: 10px; color: var(--text-mute); }
+  .quota-row .qused .qbal.has { color: #8fd18f; }
   .quota-row .qused.full { color: #ff8a8a; }
+  .quota-row .qused.over { color: #ffcf7a; }
   .quota-row > button { padding: 2px 8px; font-size: 11px; flex: 0 0 auto; }
   /* 右栏的看板要撑满剩余高度（左栏那张免额名单表限高 300 就够） */
   .sessPane .quota-table { flex: 1; min-height: 0; max-height: none; }
@@ -713,7 +716,7 @@ textarea { min-height: 180px; }
         </div>
       </div>
 
-      <div class="card card--wide" data-view="private">
+      <div class="card card--wide" data-view="private" id="privateCard">
         <h2>私聊</h2>
 <div class="hint" style="font-weight:600;margin:8px 0 4px;">总开关</div>
         <div class="sess-foot" style="margin-bottom: 8px;">
@@ -747,30 +750,30 @@ textarea { min-height: 180px; }
           可查审核状态。点行内「审核·开/关」直接改，和会话列表里的开关是同一个。
           热生效，不用重启。</div>
         <div class="sess-foot" style="margin-bottom: 8px;">
-          <button class="toggle" id="privQuotaOn">生图额度·开</button>
+          <button class="toggle" id="privQuotaOn">生图积分·开</button>
           <label class="hint" for="privQuotaLimit">每人每天</label>
-          <input id="privQuotaLimit" type="number" min="0" max="9999" step="1"
-                 style="width:76px;" />
-          <span class="hint">张</span>
+          <input id="privQuotaLimit" type="number" min="0" max="99999" step="1"
+                 style="width:88px;" />
+          <span class="hint">积分</span>
           <button class="ghost" id="privQuotaSave">保存</button>
-          <span class="hint">0 = 不限量。只算私聊，群聊一张都不占。</span>
+          <span class="hint">0 = 不限量。API 5 积分/张，Agent 7 积分/张。</span>
+        </div>
+        <div class="sess-foot" style="margin-bottom: 8px;">
+          <button class="toggle" id="privAgentOn">Agent 模式·开</button>
+          <span class="hint">总开关（默认开）：关掉 = 所有人即使发 /agent 也不能用，全部回 API 模式。热生效。</span>
         </div>
         <div class="sess-foot" style="margin-bottom: 6px;">
-          <label class="hint" for="privQuotaUser">免额名单</label>
-          <input id="privQuotaUser" placeholder="QQ 号" style="width:110px;"
+          <label class="hint" for="privAgentUser">Agent 模式白名单</label>
+          <input id="privAgentUser" placeholder="QQ 号" style="width:110px;"
                  spellcheck="false" autocomplete="off">
-          <button class="ghost" id="privQuotaAdd">添加</button>
-          <span class="hint" id="privQuotaWlCount"></span>
+          <button class="ghost" id="privAgentAdd">添加</button>
+          <span class="hint" id="privAgentCount"></span>
         </div>
-        <!-- 2026-12-06：原来是「QQ 号 ×」的小按钮堆，用户说点 × 删的方式太别扭，
-             改成一张表罗列：昵称 / QQ / 今天画了几张 / 移除。 -->
-        <div id="privQuotaWl" class="quota-table"></div>
-        <div class="hint" style="margin:0 0 8px 2px;">名单里的 QQ 私聊生图不限量；
-          其余人每天最多上面那个张数。跑失败的那张会退还，跨天自动归零（按本机日期）。
-          额度是「接单就扣」，所以连点刷队列也拦得住。
-          这里管的是「谁生图不限量」，跟上面的私聊白名单（管「谁能私聊」）是两回事，
-          刻意没合并。热生效，不用重启。</div>
-              </div>
+        <div id="privAgentList" class="quota-table"></div>
+        <div class="hint" style="margin:0 0 8px 2px;">名单里是赞助用户：他们默认仍走 API 模式，
+          可自己发 /agent 开启 Agent 模式（每张扣 7 积分，API 5 积分），发 /api 切回；
+          只有名单里的人能在任务回执里看到斜杠提示。移除后立刻回到 API 直达管道。热生效，不用重启。</div>
+      </div>
 
       <div class="card card--wide" data-view="audit">
         <h2>审核、识图、附言</h2>
@@ -941,8 +944,9 @@ textarea { min-height: 180px; }
         </div>
         <div class="quota-table" id="quotaBoardList"></div>
         <div class="hint" style="font-size:11px;color:var(--text-mute);">
-          数据来自账本（今天真画过图的人 + 免额名单），不是会话列表。
-          「重置」只把今天已用清零，上限、免额名单、开关都不动；
+          数据来自账本（今天真画过图的人 + 有余额的人 + 免额名单），不是会话列表。
+          每行第二行是积分余额（每天免费 100 积分先扣，用完才扣余额，永久有效；API 5 积分/张，Agent 7 积分/张）。
+          「重置」只把今天已用清零，上限、免额名单、开关、余额都不动；
           机器人每次扣额前都读盘，所以点完立刻从 0 算。
         </div>
       </div>
@@ -1225,7 +1229,23 @@ function renderMeta() {
   $('meta').textContent = parts.join(' · ') + '　（白名单不在此页编辑，改 agent.json）';
 }
 
+function syncPrivateTab() {
+  const isQQ = cur === 'qq';
+  const card = $('privateCard');
+  if (card) card.style.display = isQQ ? '' : 'none';
+  const tab = document.querySelector('#adminTabs [data-view="private"]');
+  if (tab) tab.style.display = isQQ ? '' : 'none';
+  if (!isQQ) {
+    const active = document.querySelector('#adminTabs button.on');
+    if (active && active.getAttribute('data-view') === 'private') {
+      const basic = document.querySelector('#adminTabs [data-view="basic"]');
+      if (basic) basic.click();
+    }
+  }
+}
+
 async function loadDetail() {
+  syncPrivateTab();
   detail = await api('/api/agent/' + encodeURIComponent(cur));
   $('prompt').value = detail.prompt || '';
   $('promptFile').textContent = detail.prompt_file || '';
@@ -1622,12 +1642,15 @@ function buildTools(s) {
         const badge = document.createElement('span');
         badge.className = 'hint';
         if (q.limit <= 0) {
-          badge.textContent = '生图不限量';
+          badge.textContent = '生图不限积分';
         } else if (q.whitelisted) {
           badge.textContent = '今日 ' + q.used + '/∞（赞助）';
         } else {
-          badge.textContent = '今日 ' + q.used + '/' + q.limit;
-          if (q.used >= q.limit) badge.style.color = 'var(--danger, #e24b4a)';
+          badge.textContent = '今日 ' + q.used + '/' + q.limit + ' 积分'
+            + (q.balance > 0 ? ' · 余额 ' + q.balance + ' 积分' : '');
+          if (q.used >= q.limit) {
+            badge.style.color = q.balance > 0 ? '#d9a441' : 'var(--danger, #e24b4a)';
+          }
         }
         row.appendChild(badge);
       }
@@ -2084,9 +2107,12 @@ async function loadSessions() {
     privState.wlOn = d.private_whitelist_on !== false;
     privState.list = d.private_whitelist || [];
     privState.quotaOn = d.private_image_quota_on !== false;
-    privState.quotaLimit = d.private_image_daily_limit != null
-      ? d.private_image_daily_limit : 10;
+    privState.quotaLimit = d.private_image_daily_points != null
+      ? d.private_image_daily_points
+      : (d.private_image_daily_limit != null ? d.private_image_daily_limit : 100);
     privState.quotaList = d.private_image_quota_whitelist || [];
+    privState.agentOn = d.private_agent_enabled !== false;
+    privState.agentUsers = d.private_agent_users || [];
     renderPrivate();
     $('coolAll').value = d.interject_cooldown != null ? d.interject_cooldown : '';
     $('chanceAll').value = d.interject_chance != null ? d.interject_chance : '';
@@ -3069,7 +3095,8 @@ async function editImageFmt(s, btn) {
 // 总开关 + 白名单，都存 settings.json，热生效。空名单 = 谁都私聊不了。
 
 let privState = { on: true, wlOn: true, list: [],
-                  quotaOn: true, quotaLimit: 10, quotaList: [] };
+                  quotaOn: true, quotaLimit: 100, quotaList: [],
+                  agentOn: true, agentUsers: [] };
 // 白名单管理列表的搜索 / 审核筛选状态（2026-10-05 用户要求：列表化 + 搜索 +
 // 按审核状态快速区分）。'all' | 'on' | 'off'；'off' 只算明确关了的会话，
 // 未聊过（没有会话记录）哪个筛选都不进，只在「全部」里出现。
@@ -3181,13 +3208,103 @@ function renderPrivate() {
   wlBtn.disabled = false;
   renderPrivateWlList();
   renderPrivateQuota();
+  renderPrivateAgentUsers();
 }
 
-// 私聊每日生图额度（2026-09-30 加）。跟上面的私聊白名单是两套独立配置。
+function renderPrivateAgentUsers() {
+  const box = $('privAgentList');
+  if (!box) return;
+  const onBtn = $('privAgentOn');
+  if (onBtn) {
+    onBtn.className = 'toggle' + (privState.agentOn ? ' on' : '');
+    onBtn.textContent = privState.agentOn ? 'Agent 模式·开' : 'Agent 模式·关';
+    onBtn.disabled = false;
+  }
+  const list = privState.agentUsers || [];
+  const cnt = $('privAgentCount');
+  if (cnt) cnt.textContent = list.length ? '共 ' + list.length + ' 人' : '';
+  box.textContent = '';
+  if (!list.length) {
+    box.innerHTML = '<div class="quota-row"><span class="qmain" '
+      + 'style="color:var(--text-mute);">（空 = 没人走 Agent 模式）</span></div>';
+    return;
+  }
+  const byQq = {};
+  ((quotaBoard && quotaBoard.rows) || []).forEach(function (r) { byQq[r.qq] = r; });
+  list.forEach(function (uid) {
+    const info = byQq[uid] || null;
+    const row = document.createElement('div');
+    row.className = 'quota-row';
+    const main = document.createElement('div');
+    main.className = 'qmain';
+    const nm = document.createElement('div');
+    nm.className = 'qnm';
+    nm.textContent = (info && info.name) ? info.name : ('QQ ' + uid);
+    const sub = document.createElement('div');
+    sub.className = 'qq';
+    sub.textContent = uid;
+    main.appendChild(nm);
+    main.appendChild(sub);
+    row.appendChild(main);
+    const del = document.createElement('button');
+    del.className = 'ghost';
+    del.textContent = '移除';
+    del.title = '把 ' + uid + ' 移出 Agent 模式名单';
+    del.addEventListener('click', function () { agentUserEdit('remove', uid); });
+    row.appendChild(del);
+    box.appendChild(row);
+  });
+}
+
+async function agentUserEdit(op, uid) {
+  if (op === 'add') {
+    uid = String($('privAgentUser').value || '').trim();
+    if (!/^\d+$/.test(uid)) {
+      sessStatus('先填 QQ 号（纯数字）再点添加', 'err');
+      return;
+    }
+  }
+  try {
+    await api('/api/agent/qq/private_agent_users/' + encodeURIComponent(uid),
+      { method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: op === 'add' }) });
+    const set = new Set(privState.agentUsers || []);
+    if (op === 'add') set.add(uid); else set.delete(uid);
+    privState.agentUsers = Array.from(set).sort();
+    if (op === 'add') $('privAgentUser').value = '';
+    renderPrivateAgentUsers();
+    sessStatus('Agent 模式名单已' + (op === 'add' ? '添加 ' : '移除 ')
+      + uid + '，立即生效', 'ok');
+  } catch (e) {
+    sessStatus(e.message, 'err');
+  }
+}
+
+async function togglePrivateAgent() {
+  const target = !privState.agentOn;
+  const btn = $('privAgentOn');
+  btn.disabled = true;
+  try {
+    const d = await api('/api/agent/qq/private_agent_enabled',
+      { method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: target }) });
+    privState.agentOn = d.private_agent_enabled !== false;
+    renderPrivateAgentUsers();
+    sessStatus('私聊 Agent 模式已' + (target ? '开启' : '关闭')
+      + '（还要在名单里的 QQ 才会走 Agent），立即生效', 'ok');
+  } catch (e) {
+    sessStatus(e.message, 'err');
+    btn.disabled = false;
+  }
+}
+
+// 私聊每日免费积分（2026-09-30 加）。跟上面的私聊白名单是两套独立配置。
 function renderPrivateQuota() {
   const btn = $('privQuotaOn');
   btn.className = 'toggle' + (privState.quotaOn ? ' on' : '');
-  btn.textContent = privState.quotaOn ? '生图额度·开' : '生图额度·关';
+  btn.textContent = privState.quotaOn ? '生图积分·开' : '生图积分·关';
   btn.disabled = false;
   const inp = $('privQuotaLimit');
   // 正在输入时别抢——renderPrivate 会在这轮刷新里被调，覆盖掉用户没敲完的数字很烦
@@ -3272,6 +3389,7 @@ async function loadQuotaBoard() {
   quotaBoardLoading = false;
   renderQuotaBoard();
   renderQuotaWhitelist();
+  renderPrivateAgentUsers();
 }
 
 function renderQuotaBoard() {
@@ -3279,7 +3397,11 @@ function renderQuotaBoard() {
   if (!box || !quotaBoard) return;
   const d = quotaBoard;
   const cnt = $('quotaBoardCount');
-  if (cnt) cnt.textContent = '今日共 ' + d.total_used + ' 张 · ' + d.rows.length + ' 人';
+  if (cnt) {
+    const balTotal = d.rows.reduce(function (a, r) { return a + (r.balance || 0); }, 0);
+    cnt.textContent = '今日已用 ' + d.total_used + ' 积分 · 余额共 ' + balTotal
+      + ' 积分 · ' + d.rows.length + ' 人';
+  }
   box.textContent = '';
   if (!d.rows.length) {
     box.innerHTML = '<div class="quota-row"><span class="qmain" '
@@ -3301,9 +3423,16 @@ function renderQuotaBoard() {
     main.appendChild(sub);
     row.appendChild(main);
     const used = document.createElement('span');
+    const bal = r.balance || 0;
     used.className = 'qused'
-      + ((!r.whitelisted && r.limit && r.used >= r.limit) ? ' full' : '');
+      + ((!r.whitelisted && r.limit && r.used >= r.limit)
+        ? (bal > 0 ? ' over' : ' full') : '');
     used.textContent = quotaUsedText(r);
+    // 第二行：积分余额（老赞助按 1 张 = 5 积分平移，永久有效）
+    const bl = document.createElement('span');
+    bl.className = 'qbal' + (bal > 0 ? ' has' : '');
+    bl.textContent = bal > 0 ? ('余额 ' + bal + ' 积分') : '无余额';
+    used.appendChild(bl);
     row.appendChild(used);
     const btn = document.createElement('button');
     btn.className = 'ghost';
@@ -3325,7 +3454,7 @@ async function resetQuotaFor(qq, btn) {
       { method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ target_id: qq }) });
-    qStatus('已重置 ' + qq + '（清掉 ' + d.cleared + ' 张），今日剩 '
+    qStatus('已重置 ' + qq + '（清掉 ' + d.cleared + ' 积分），今日剩 '
       + d.total_used + ' 张', 'ok');
     await loadQuotaBoard();
   } catch (e) {
@@ -3346,7 +3475,7 @@ async function resetQuotaAll() {
       { method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ all: true }) });
-    qStatus('已全部重置（清掉 ' + d.cleared + ' 张），现在从 0 开始算', 'ok');
+    qStatus('已全部重置（清掉 ' + d.cleared + ' 积分），现在从 0 开始算', 'ok');
     await loadQuotaBoard();
   } catch (e) {
     qStatus(e.message, 'err');
@@ -3366,10 +3495,11 @@ async function togglePrivateQuota() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled: target }) });
     privState.quotaOn = d.private_image_quota_on !== false;
-    privState.quotaLimit = d.private_image_daily_limit;
+    privState.quotaLimit = d.private_image_daily_points != null
+      ? d.private_image_daily_points : d.private_image_daily_limit;
     renderPrivate();
-    sessStatus('私聊生图额度已'
-      + (target ? '开启（每人每天 ' + (privState.quotaLimit || '不限') + ' 张）'
+    sessStatus('私聊生图积分已'
+      + (target ? '开启（每人每天 ' + (privState.quotaLimit || '不限') + ' 积分）'
                 : '关闭（不限量）') + '，立即生效', 'ok');
   } catch (e) {
     sessStatus(e.message, 'err');
@@ -3390,10 +3520,11 @@ async function savePrivateQuotaLimit() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ limit: Number(raw) }) });
     privState.quotaOn = d.private_image_quota_on !== false;
-    privState.quotaLimit = d.private_image_daily_limit;
+    privState.quotaLimit = d.private_image_daily_points != null
+      ? d.private_image_daily_points : d.private_image_daily_limit;
     renderPrivate();
-    sessStatus('私聊生图上限已设为 '
-      + (privState.quotaLimit === 0 ? '不限量' : privState.quotaLimit + ' 张/人/天')
+    sessStatus('私聊每日免费积分已设为 '
+      + (privState.quotaLimit === 0 ? '不限量' : privState.quotaLimit + ' 积分/人/天')
       + '，立即生效', 'ok');
   } catch (e) {
     sessStatus(e.message, 'err');
@@ -3639,7 +3770,7 @@ async function removeSession(s, btn) {
 
 async function boot() {
   try {
-    const d = await api('/api/agents');
+    const d = await api('/api/agents?all=1');
     agents = d.agents || [];
     if (!agents.length) {
       status('agents/ 下没有可管理的 agent', 'err');
@@ -3747,12 +3878,13 @@ $('privWlFOff').addEventListener('click', () => {
 });
 $('privQuotaOn').addEventListener('click', togglePrivateQuota);
 $('privQuotaSave').addEventListener('click', savePrivateQuotaLimit);
-$('privQuotaAdd').addEventListener('click', () => quotaWlEdit('add'));
 // 额度看板（右栏，只在私聊页显示）
 $('quotaBoardAll').addEventListener('click', resetQuotaAll);
 $('quotaBoardReload').addEventListener('click', () => loadQuotaBoard());
-$('privQuotaUser').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') quotaWlEdit('add');
+$('privAgentOn').addEventListener('click', togglePrivateAgent);
+$('privAgentAdd').addEventListener('click', () => agentUserEdit('add'));
+$('privAgentUser').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') agentUserEdit('add');
 });
 $('privUser').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') privEdit('add');
@@ -3765,6 +3897,10 @@ $('gapAllSave').addEventListener('click', () =>
   saveNumericAll('gapAll', '/interject_min_gap', 'min_gap', '判断间隔',
                  ' 秒', 0, 3600));
 $('provider').addEventListener('change', () => {
+  // 2026-12-19：切回「继承全局」= provider 和 model 一起继承。后端 agent_config()
+  // 在 provider 为空时会把 model 一并清零（否则会拼出不存在的组合），所以这里
+  // 也把 model 框清掉，别让界面留着上一个模型名让人误以为还会用它。
+  if (!$('provider').value) $('model').value = '';
   const pid = $('provider').value || chainHead();
   $('model').placeholder = '默认 ' + (defaultModelOf(pid) || '—');
   renderEffective();
@@ -3773,9 +3909,17 @@ $('provider').addEventListener('change', () => {
 $('modelPick').addEventListener('change', () => {
   const v = $('modelPick').value;
   if (!v) return;
+  // 2026-12-19 修：以前在「继承全局」下从清单里点 1017，保存后 model 被后端
+  // 清空、生效又变回链头默认 1214（用户实际踩到）。清单本来就是链头那家的，
+  // 点具体模型 = 要单独钉这一家 → 自动把 provider 切到出清单的那家。
+  if (!$('provider').value) {
+    const pid = chainHead();
+    $('provider').value = pid;
+    $('model').placeholder = '默认 ' + (defaultModelOf(pid) || '—');
+    status('已改用「' + labelOf(pid) + '」单独配置，点保存生效', 'ok');
+  }
   $('model').value = v;
   renderEffective();
-  status('');
 });
 $('model').addEventListener('input', renderEffective);
 $('prompt').addEventListener('input', () => status(''));

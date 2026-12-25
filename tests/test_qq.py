@@ -1002,8 +1002,12 @@ class BorrowedTurnTest(unittest.TestCase):
     回一句话，被借的 agent 一个工具都没跑过。confirm_gate 与扮演态同理。
     """
 
-    def _turn(self, borrowed, batch=None, active_card=None):
-        runner = qq_bot.SessionRunner(None, "group_9", "group", "9")
+    def _turn(self, borrowed, batch=None, active_card=None,
+              private_agent=False, decide_return="QUICK REPLY"):
+        if private_agent:
+            runner = qq_bot.SessionRunner(None, "private_42", "private", "42")
+        else:
+            runner = qq_bot.SessionRunner(None, "group_9", "group", "9")
         seen = {"called": False, "agent_id": None}
 
         def fake_stream(text, history, agent_id=None, **kw):
@@ -1011,7 +1015,10 @@ class BorrowedTurnTest(unittest.TestCase):
             seen["agent_id"] = agent_id
             return iter(())
 
-        eff = (lambda k: "main") if borrowed else (lambda k: qq_bot.QQ_AGENT_ID)
+        if private_agent:
+            eff = lambda k: qq_bot.QQ_AGENT_MODE_ID
+        else:
+            eff = (lambda k: "main") if borrowed else (lambda k: qq_bot.QQ_AGENT_ID)
         batch = batch or [{"text": "看下你的 skills", "sender": "233",
                            "images": [], "quotes": []}]
         with mock.patch.object(qq_bot, "_effective_agent", eff), \
@@ -1029,7 +1036,7 @@ class BorrowedTurnTest(unittest.TestCase):
              mock.patch.object(qq_bot.image_jobs, "recent_line",
                                return_value=""), \
              mock.patch.object(qq_bot.direct_gen, "decide",
-                               return_value="QUICK REPLY") as decide, \
+                               return_value=decide_return) as decide, \
              mock.patch.object(qq_bot.confirm_gate, "consume_if_confirmed",
                                return_value=None) as confirm, \
              mock.patch.object(qq_bot.persona, "active_card",
@@ -1057,6 +1064,14 @@ class BorrowedTurnTest(unittest.TestCase):
         seen, decide, _c, _card, _pt = self._turn(False)
         decide.assert_called_once()
         self.assertFalse(seen["called"], "默认线不该多跑一次 agent 循环")
+
+    def test_private_agent_turn_skips_direct_gen_llm_and_goes_to_agent_loop(self):
+        seen, decide, _c, _card, _pt = self._turn(
+            False, private_agent=True, decide_return=None)
+        decide.assert_called_once()
+        self.assertTrue(decide.call_args.kwargs.get("skip_llm"))
+        self.assertTrue(seen["called"], "私聊 Agent 模式必须进 agent 循环")
+        self.assertEqual(seen["agent_id"], qq_bot.QQ_AGENT_MODE_ID)
 
 
 class StickerCollectTest(unittest.TestCase):

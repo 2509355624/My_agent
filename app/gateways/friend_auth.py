@@ -444,6 +444,7 @@ def parse_outfit_token(k):
 # 出图 → 结果推回原会话」，免登录、令牌即凭证。TTL 同换装 6 小时。
 
 RUNBENCH_TTL = 6 * 3600
+RUNBENCH_DEVICE_DAYS = 30       # 私聊本机长期令牌：30 天滚动续期
 _RUNBENCH_SIGN_DOMAIN = "runbench:"
 
 
@@ -462,6 +463,18 @@ def make_runbench_token(target, target_id, exp_hours=None):
     exp = int(_now() + (exp_hours * 3600 if exp_hours else RUNBENCH_TTL))
     sig = _runbench_sign(target, target_id, exp)
     return "%s.%s.%d.%s" % (target, target_id, exp, sig)
+
+
+def make_runbench_device_token(target, target_id):
+    """私聊本机长期令牌（存浏览器 localStorage，30 天滚动续期）。
+
+    只给 private 签；群聊仍用 6 小时短链接。签名格式与普通跑图台令牌一致，
+    parse_runbench_token 照常验签、验过期。
+    """
+    if str(target or "").strip().lower() != "private":
+        return ""
+    return make_runbench_token("private", target_id,
+                               exp_hours=RUNBENCH_DEVICE_DAYS * 24)
 
 
 def parse_runbench_token(k):
