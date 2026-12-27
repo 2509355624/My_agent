@@ -27,6 +27,22 @@
   const fmtN = (v) => (Math.round(Number(v) * 100) / 100).toString();
   const fmtSecs = (s) => (s === null || s === undefined ? '' : (Math.round(s * 10) / 10) + 's');
 
+  // 图片比例选项（跟跑图台 runbench 同一套；空串 = 按底模模板，不碰尺寸）。
+  const RATIO_LIST = [["", "按渠道"], ["1:1", "1:1"], ["4:5", "4:5"], ["3:4", "3:4"],
+    ["2:3", "2:3"], ["9:16", "9:16"], ["16:9", "16:9"]];
+  const RATIO_KEY = "mosspad.ratio";
+  const _RATIO_PAIR = { "1:1": [1, 1], "4:5": [4, 5], "3:4": [3, 4], "2:3": [2, 3],
+    "9:16": [9, 16], "16:9": [16, 9] };
+  const SIZE_LO = 256, SIZE_HI = 4096, SIZE_ALIGN = 8;
+  // 保面积换算（对齐后端 gen_params.ratio_size）：面积不变、//8 对齐、钳进边界。
+  function ratioSize(w0, h0, ratio) {
+    const pair = _RATIO_PAIR[ratio];
+    if (!pair || !w0 || !h0 || w0 <= 0 || h0 <= 0) return null;
+    const area = w0 * h0, [aw, ah] = pair;
+    const al = (v) => Math.min(SIZE_HI, Math.max(SIZE_LO, Math.round(v / SIZE_ALIGN) * SIZE_ALIGN));
+    return [al(Math.sqrt(area * aw / ah)), al(Math.sqrt(area * ah / aw))];
+  }
+
   // 底模清单（/api/mosspad/bases）：底部「一次采样底模」下拉要用；各页加载完后
   // 调 setBases 塞进来。三套底模槽位排布不完全相同（1~3 号槽不同），所以跨底模
   // 套预设时按 LoRA 文件名重新映射槽位，不按旧槽号硬套。
@@ -988,6 +1004,39 @@
       sd, hiBox);
     const num = (i) => { const v = parseFloat(i.value); return isNaN(v) ? null : v; };
     let curKey = '', curBase = '';
+
+    // 比例选择条（2026-12-26）：平铺在画风条同行左侧；选比例按当前底模基准保面积
+    // 换算填进下面宽高框，自定义分辨率框保留可手改。换算口径同后端 ratio_size。
+    let curRatio = "";
+    try { curRatio = localStorage.getItem(RATIO_KEY) || ""; } catch (e) { /* 隐私模式 */ }
+    const rchips = el('div', { class: 'rchips' });
+    const rbar = el('div', { class: 'ratiobar' },
+      el('span', { class: 'rlabel', text: '比例' }), rchips);
+    const baseSize = () => {
+      const b = BASES.find((x) => x.id === curBase);
+      if (b && b.width && b.height) return [b.width, b.height];
+      return [num(w), num(h)];
+    };
+    const paintRatios = () => {
+      rchips.replaceChildren(...RATIO_LIST.map(([v, t]) =>
+        el('button', { type: 'button', class: 'rchip' + (v === curRatio ? ' on' : ''),
+          dataset: { ratio: v }, text: t })));
+    };
+    const applyRatio = (v) => {
+      curRatio = v || "";
+      try { localStorage.setItem(RATIO_KEY, curRatio); } catch (e) { /* 隐私模式 */ }
+      if (curRatio) {
+        const sz = ratioSize(...baseSize(), curRatio);
+        if (sz) { w.value = sz[0]; h.value = sz[1]; save(); }
+      }
+      paintRatios();
+    };
+    rchips.addEventListener('click', (e) => {
+      const t = e.target && e.target.closest ? e.target.closest('.rchip') : null;
+      if (!t) return;
+      applyRatio(t.dataset.ratio || "");
+    });
+    paintRatios();
     const syncBaseOptions = () => {
       if (!bsMo) return;
       const list = getBases();
@@ -1024,6 +1073,7 @@
     }
     return {
       root,
+      ratioRoot: rbar,
       set(d, opt) {
         curKey = d.id || '';
         curBase = d.id || '';
@@ -1046,6 +1096,10 @@
         const v = saved || d;
         w.value = v.width || '';
         h.value = v.height || '';
+        if (curRatio) {
+          const sz = ratioSize(...baseSize(), curRatio);
+          if (sz) { w.value = sz[0]; h.value = sz[1]; }
+        }
         st.value = v.steps || '';
         cf.value = (v.cfg === null || v.cfg === undefined) ? '' : v.cfg;
         const hv = v.hires || hi.default || { on: false, steps: 15, model: 'rs' };
@@ -1088,7 +1142,8 @@
         el('span', { text: isStyleTop ? '提示词与参数' : '生成设置' }),
         el('span', { class: 'spacer' }), closeBtn),
       el('div', { class: 'sheet-body' },
-        top, ta, el('div', { class: 'bar' }, prm.root, btn)));
+        el('div', { class: 'top-row' }, prm.ratioRoot, top),
+        ta, el('div', { class: 'bar' }, prm.root, btn)));
     const mbar = el('div', { class: 'm-bar' }, mStyle, mPrompt, mGo);
     const root = el('section', { class: 'composer' }, mbar, sheetBg, sheet);
     const openSheet = (focus) => {

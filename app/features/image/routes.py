@@ -977,8 +977,8 @@ def _build_i2i(job):
     wf = json.loads(json.dumps(i2i).replace(
         json.dumps("__SOURCE_IMAGE__"), json.dumps(_I2I_PLACEHOLDER)).replace(
         json.dumps("__DENOISE__"), json.dumps("%.2f" % gi._i2i_denoise(skill))))
-    wf = json.loads(gi.apply_prompt_placeholders(
-        json.dumps(wf), job["prompt"], job["seed"] or 0))
+    wf = gi.apply_prompt_placeholders(
+        json.dumps(wf), job["prompt"], job["seed"] or 0)
     if job.get("loras"):
         lora_slots.apply_slots(wf, job["loras"])
     return wf, fitted
@@ -1501,7 +1501,9 @@ def _web_decide(text, skill, hist, ctx):
     if ctx.get("qq_sync"):
         body["qq_sync"] = True
         body["qq"] = ctx.get("qq") or ""
-    if got.get("source_image"):
+    # 「本轮传没传图」用请求里的图片硬事实（网页轻模板不回 source_image 字段）；
+    # 意图和渠道白名单仍由 guard 把关。
+    if dg._i2i_guard(text, out, bool(ctx.get("images"))):
         # 模型判「要垫这张图」（图生图 / 照着画 / 复刻）。前端把图以 data
         # URL 交回来，`_enqueue_job` → `_run` 会带着它进 `generate_image`。
         body["source_images"] = ctx["images"]

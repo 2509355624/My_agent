@@ -131,8 +131,10 @@ _I2I_LLLITE_SKILLS = ("silver", "silver-hd") + tuple(
 _I2I_SKILLS = ("qwen_image_v1", "qwen-restore",
                # 2026-11-18 用户拍板：krea2 只给极光做**同渠道图生图试点**。
                # 其余 krea2 目录没有 workflow_i2i.json，填了会自动退回文生图。
-               "krea2-jiguang")
-# ⚠️ 2026-12-05 三度收紧：这里**只剩这三个**。下面是**封存名单**——骨架文件
+               "krea2-jiguang",
+               # 2026-12-26 姿势实验：qinggan 两段采样，垫火柴人骨架测重绘锁姿势。
+               "sty-qinggan")
+# ⚠️ 2026-12-05 三度收紧：封存名单下面是**封存名单**——骨架文件
 # 还在 skills/ 里（`_I2I_ANIMA_SKILLS` 12 档、`_I2I_LLLITE_SKILLS` 6 档、
 # `anima-real` / `anima-line` / `anima-2s` / `rs29` 四条真垫图），但**不再放行**：
 # 群友实测这些渠道垫图后脸和配色被自家 LoRA 重画，改一张废一张。
@@ -154,7 +156,7 @@ _I2I_SKILLS = ("qwen_image_v1", "qwen-restore",
 # 其余渠道仍走 `I2I_DENOISE`（源图 VAEEncode 的真实重绘）。
 # 漫画加气泡用另一个 `workflow_i2i.json`（denoise 1、不加 LoRA），两套互不影响。
 I2I_DENOISE = 0.6
-I2I_DENOISE_BY_SKILL = {"qwen_image_v1": 1.0}
+I2I_DENOISE_BY_SKILL = {"qwen_image_v1": 1.0, "sty-qinggan": 0.9}
 
 
 def _i2i_denoise(skill):

@@ -292,6 +292,11 @@ def _build_workflow(target_name, source_name, mode):
         # 1024 面积档 + 20 步折算 ≈110s，余量足够；姿势 LoRA 在低步数下仍然认型。
         if "30" in wf and "steps" in wf["30"].get("inputs", {}):
             wf["30"]["inputs"]["steps"] = POSE_STEPS
+        # 本次姿势实验：换姿势档重绘强度 0.9（2026-12-26）；换衣服档仍保持
+        # 骨架原值 1.0，不动。这条是 qwen 编辑模型、latent 由条件自身初始化，
+        # denoise 含义与普通 i2i 不同，这里先按 0.9 测遵循度。
+        if "30" in wf and "denoise" in wf["30"].get("inputs", {}):
+            wf["30"]["inputs"]["denoise"] = 0.9
     s = json.dumps(wf)
     s = s.replace('"__OUTFIT_TARGET__"', json.dumps(target_name))
     s = s.replace('"__OUTFIT_SOURCE__"', json.dumps(source_name))

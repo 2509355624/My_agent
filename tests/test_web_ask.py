@@ -164,6 +164,17 @@ class ImageToImageTest(_Base):
         job = self._run("照着画", images=["data:image/png;base64,AA"])
         self.assertEqual(job["source_images"], [])
 
+    def test_whitelist_channel_with_explicit_intent_pads_image(self):
+        """白名单渠道 + 明确改图意图 + 本轮真传了图 → 挂底图进 i2i。
+
+        「本轮传没传图」用请求里的图片硬事实（轻模板不回 source_image 字段）；
+        意图和渠道白名单仍由 guard 把关。
+        """
+        job = self._run("图生图，在这张骨架上重绘",
+                        skill="qwen_image_v1",
+                        images=["data:image/png;base64,AA"])
+        self.assertEqual(job["source_images"], ["data:image/png;base64,AA"])
+
     def test_ui_channel_wins_over_model(self):
         job = self._run("改一下", skill="silver",
                         images=["data:image/png;base64,AA"])
@@ -290,6 +301,19 @@ class BuildI2iTest(unittest.TestCase):
             R._build_i2i({"skill": "moss", "prompt": "x", "seed": 1,
                           "source_images": ["data:image/png;base64,AA"]})
         self.assertIn("图生图", str(ctx.exception))
+
+    def test_i2i_workflow_builds_as_dict(self):
+        """白名单渠道 i2i 工作流必须落成 dict，不能再套一层 json.loads。
+
+        历史 bug：`apply_prompt_placeholders` 已经返回 dict，外层又包
+        `json.loads(dict)`，worker 入队即抛「JSON object must be str…not dict」。
+        """
+        png = ("data:image/png;base64,"
+               "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0l"
+               "EQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+        wf, _ = R._build_i2i({"skill": "qwen_image_v1", "prompt": "x",
+                               "seed": 1, "source_images": [png]})
+        self.assertIsInstance(wf, dict)
 
 
 class EnqueueJobTest(unittest.TestCase):

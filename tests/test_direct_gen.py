@@ -1162,12 +1162,11 @@ class QuoteImageIntentTest(unittest.TestCase):
         m_gen.assert_called_once_with("1girl, silver hair", skill="silver",
                                       _skip_confirm=True)
 
-    def test_i2i_with_hd3_is_not_silently_downgraded(self):
-        """「三档 图生图」不再被代码悄悄降回动漫档。
+    def test_i2i_with_hd3_drops_pad_but_keeps_channel(self):
+        """非 i2i 渠道被模型误填垫图标记时，渠道保留、垫图标记清掉。
 
-        旧的 `_redraw_capable` 会把渠道换成 `hd_3_clear`——出图风味全变，对方
-        要的是 hd_3，拿到的却是 728×1024。现在渠道照模型/渠道词说的走，
-        **能不能垫图由 generate_image 报错说话**（那里只剩能力判断）。
+        hd_3_clear 没有 i2i 骨架；2026-12-25 收口为：渠道不被静默换掉，
+        但不再把无效 source_image 传下去，避免下游按垫图重绘。
         """
         out, m_gen = self._decide(
             "三档 图生图 把头发修一下",
@@ -1175,7 +1174,7 @@ class QuoteImageIntentTest(unittest.TestCase):
                  ' "source_image": 1}')
         self.assertEqual(out, "")
         self.assertEqual(m_gen.call_args.kwargs["skill"], "hd_3_clear")
-        self.assertEqual(m_gen.call_args.kwargs["source_image"], "1")
+        self.assertNotIn("source_image", m_gen.call_args.kwargs)
 
     def test_qwen_i2i_locks_the_channel_but_the_model_pads(self):
         """点名 qwen 图生图：渠道词由代码认出并锁定，垫图与否仍听模型。
@@ -2454,10 +2453,11 @@ class NamedChannelBeatsComicTest(unittest.TestCase):
         self.assertEqual(m_ask.call_count, 2)            # 补了一次重问
         self.assertIn("不要用 generate_comic", m_ask.call_args[0][0])
 
-    def test_model_filled_seed_survives_translate(self):
+    def test_model_filled_seed_is_dropped_when_not_asked(self):
+        # 用户没点名种子时，模型自己填的 seed 也忽略，避免抄上一张占位种子。
         reply = dict(self.SINGLE, seed=414004422)
         out, _ = self._translate([reply])
-        self.assertEqual(out.get("seed"), 414004422)
+        self.assertNotIn("seed", out)
 
     def test_second_miss_still_uses_the_named_channel(self):
         # 重问还是漫画 → 兜底：按点名渠道出一张（brief 当提示词），渠道不丢。

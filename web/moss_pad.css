@@ -145,6 +145,20 @@ input:focus-visible, textarea:focus-visible, summary:focus-visible {
 .params .hires:not(.on) { opacity: .62; }
 .params input:disabled, .params select:disabled { opacity: .55; }
 
+/* ── 顶部同行：比例选择条 + 画风 / LoRA 条 ── */
+.top-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.top-row .stylebar, .top-row .lora { flex: 1 1 auto; min-width: 0; }
+.ratiobar { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+.rlabel { font-size: 12px; color: var(--dim); flex: none; }
+.rchips { display: flex; align-items: center; gap: 8px; overflow-x: auto;
+  scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+.rchips::-webkit-scrollbar { display: none; }
+.rchip { flex: 0 0 auto; padding: 6px 12px; border-radius: 99px; border: 1px solid var(--line);
+  background: var(--input); color: var(--dim); font-size: 12px; font-weight: 600;
+  font-family: inherit; white-space: nowrap; cursor: pointer; transition: .15s; }
+.rchip:hover { border-color: var(--accent); }
+.rchip.on { border-color: var(--accent); color: var(--text); background: rgba(192,132,252,.16); }
+
 .stylebar { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left;
   background: var(--input); border: 1px solid var(--line); border-radius: var(--rs);
   padding: 8px 12px; }
@@ -511,6 +525,9 @@ dialog.wm[open] { width: min(1080px, 96vw); height: min(92vh, 900px);
   .m-sheet-head .m-close { min-height: 36px; padding: 6px 10px; }
   .sheet-body { display: block; overflow: auto;
     padding: 12px 14px calc(14px + env(safe-area-inset-bottom)); }
+  .top-row { flex-direction: column; align-items: stretch; gap: 10px; }
+  .ratiobar { flex-wrap: wrap; }
+  .rchips { flex: 1 1 auto; }
   .sheet-body .stylebar { min-height: 44px; font-size: 13px; }
   .sheet-body .lora { padding: 8px 10px; }
   .sheet-body .lora summary { min-height: 40px; }

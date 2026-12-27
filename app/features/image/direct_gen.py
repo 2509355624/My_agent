@@ -155,6 +155,30 @@ _FALLBACK_SKILL = IMAGE_DEFAULT_SKILL
 # ⚠️ 模板里写着「没有原渠道就填 qwen_image_v1」，模型通常自己会填，这条兜底只管它漏填。
 _I2I_FALLBACK_SKILL = "qwen_image_v1"
 
+# 与 generate_image.py 的 `_I2I_SKILLS` 保持一致：只有这三条骨架真接垫图。
+_I2I_SKILLS = ("qwen_image_v1", "qwen-restore", "krea2-jiguang", "sty-qinggan")
+_I2I_INTENT_RE = re.compile(
+    r"图生图|i2i|垫图|在这张(?:上|图上)?改|照着画|复刻|改这张|"
+    r"这张图改|原图改|重绘这张|基于这张|以这张为底", re.I)
+_RESTORE_INTENT_RE = re.compile(r"修复|修清楚|去糊|去噪|修图|高清修复", re.I)
+
+
+def _i2i_guard(text, skill, source_image):
+    """模型误填垫图标记时，按明确改图意图和渠道白名单兜底。
+
+    只靠模型 `source_image=1` 不够：弱模型看到引用图就会把“参考画面”误判成
+    “在原图上重绘”。没有明确改图意图，或渠道没有 i2i 骨架，都清掉垫图标记。
+    """
+    if not source_image:
+        return False
+    if skill and skill not in _I2I_SKILLS:
+        log.info("[direct] 忽略模型垫图标记：渠道 %s 不在 i2i 白名单", skill)
+        return False
+    if not (_I2I_INTENT_RE.search(text or "") or _RESTORE_INTENT_RE.search(text or "")):
+        log.info("[direct] 忽略模型垫图标记：原话没有明确改图/修复意图")
+        return False
+    return True
+
 
 def _allowed_skills():
     allowed = set(_FIXED_SKILLS)
@@ -2148,6 +2172,16 @@ _KREA2_RULES = (
 
 _CHANNEL_RULES = _QWEN_RULES + _KREA2_RULES
 
+_NEGATION_RULE = (
+    "### 否定要求不要进正向词\n"
+    "正向 prompt 里每个词都会被模型当成要画出来的东西。打码、审查遮挡、马赛克化"
+    "这类词不属于画面内容：写进去，模型会真在图上糊一块或加遮挡条。\n"
+    "用户说不要某样东西、不要配饰、不要背景、不要额外物件时，不要在正向词里"
+    "复述这个被否定的东西；只写要画出来的正面状态，不需要的物件直接省略。"
+    "想让画面清楚，就写具体可见细节（五官、皮肤质感、衣料纹理），"
+    "这类词和它们的否定式一个都不写。\n"
+)
+
 
 
 
@@ -2204,7 +2238,8 @@ _WEB_TEMPLATE = (
     "另一只手写静止接触（`rests on the table edge` / `behind her back`），"
     "手势落到接触面（`fingers wrapped around the cup` / `palm flat on the wall`），"
     "手侧着放、不朝镜头。\n"
-    "2. 质量词和负面词由渠道工作流内置，正文只写这张画面上看得见的东西。\n"
+    "2. 质量词和负面词由渠道工作流内置，正文只写这张画面上看得见的东西；"
+    "否定要求只保留正面状态或省略，不复述被否定的物件。\n"
     "3. 角色名写 booru 写法（如 `nahida`）；人多时把长相和服装分别写在各自身上。\n"
     "4. 用户没说的细节按常理补满（服装、姿势、光线），别反问——问一句他"
     "就多等一轮。\n"
@@ -2311,8 +2346,7 @@ _MASTER_TEMPLATE = (
     "### 画一张图\n"
     "\n"
     "{{\"tool\": \"generate_image\", \"prompt\": \"英文提示词\", "
-    "\"skill\": \"渠道，可省\", \"character\": \"角色库 key，可省\", "
-    "\"source_image\": 1, \"seed\": 123}}\n"
+    "\"skill\": \"渠道，可省\", \"character\": \"角色库 key，可省\"}}\n"
     "\n"
     "- `prompt` 必填，英文。**全渠道一个写法：骨架句 + 属性锚（2026-12-14 拍板）**——"
     "关系、动作分工、物件先后写成完整句子；发色、服饰材质、镜头参数用短语。"
@@ -2555,13 +2589,8 @@ _MASTER_TEMPLATE = (
     "十个字内，超了印前半句。走 qwen 时换成：文字与加字 / 改字指令直接写中文，"
     "台词一个字不删（排版按行数折行，见 Qwen 专属规则）。\n"
     "\n"
-    "### 只写画面内容\n"
-    "\n"
-    "正向 prompt 里每个词都会被当成「要画的东西」。打码、审查遮挡、马赛克化"
-    "这类词不属于画面内容：写进去，模型会真在图上糊一块或加遮挡条。"
-    "想让画面清楚，就写具体的可见细节（五官、皮肤质感、衣料纹理），"
-    "这类词和它们的否定式一个都不写。\n"
-    "\n"
+    + _NEGATION_RULE
+    + "\n"
     "「重绘 / 高清 / 加强细节」交给渠道参数。一个意思写一个词，重复不加强、"
     "反而稀释别的词。每一轮都是新请求，按这轮重写。\n"
     "\n"
@@ -2742,7 +2771,7 @@ _SEARCH_HEADER = (
 _REVISE_TEMPLATE = (
     "你是生图提示词修正器。用户引用一张图并提出要求（也可能只是让你看看、"
     "或问你点别的）。只输出 JSON 本体，格式：{{\"skill\": \"渠道id\", \"prompt\": "
-    "\"修正后的完整英文提示词\", \"seed\": 123, \"source_image\": 1}}（用不上的参数一律省略；"
+    "\"修正后的完整英文提示词\"}}（用不上的参数一律省略；"
     "用户说同种子 / 相同种子 / 原种子 / 用某个种子重跑时，把种子数字填进 `seed`，"
     "引用自家图时原种子写在下文；没说种子就省略 `seed` 自动换新种子；"
     "**NAI（nai / nai_wide）永远不要填 `seed`**（云端出图不认种子）)\n"
@@ -2978,6 +3007,7 @@ _REVISE_TEMPLATE = (
     # 2026-11-18：改图模板也常驻 Qwen / Krea2 写法——换装、改手势的物理细节
     # 主要在这条管道上用到，和主模板共用同一份固定文案。
     + _CHANNEL_RULES
+    + _NEGATION_RULE
     + "- 禁止权重语法 (tag:1.2)、{{tag}}、::\n"
     "- 具体角色没把握就写外貌特征+作品名，不要编造不存在的角色名\n"
     # 逃逸口**一直开着**：以前代码扫原话认机制词，认到就换成「必须出 prompt」
@@ -3375,9 +3405,13 @@ def _enqueue(skill, prompt, text, source_image=False, seed=None,
         extra["ratio"] = ratio
     if landscape is not None:
         extra["landscape"] = landscape
+    source_image = _i2i_guard(text, skill, source_image)
     if source_image:
         extra["source_image"] = "1"
-    # 兜底：NAI 不认 seed；模型自己从上一张抄来的种子在这里丢掉（用户点名才留）
+    # 原话没点名种子时，模型自填的占位种子一律忽略；NAI 另有不兼容兜底。
+    if _seed_ok(seed) and not _asks_seed(text, seed):
+        log.info("[direct] 原话没点名种子，忽略模型自填 seed=%s", seed)
+        seed = None
     seed = _drop_unasked_nai_seed(skill, text, seed)
     if _seed_ok(seed):
         extra["seed"] = seed
@@ -3903,6 +3937,9 @@ def _translate_body(text, history, skill=None, weighted=False, no_default=False,
             log.warning("[direct] 点名渠道 %s 仍只回话、没出图：%.80s",
                         named, reply)
     seed = data.get("seed")
+    if _seed_ok(seed) and not _asks_seed(text, seed):
+        log.info("[direct] 原话没点名种子，忽略模型自填 seed=%s", seed)
+        seed = None
     if not user_prompt:
         # 模型选择不动手（聊天 / 问答 / 只要提示词）→ 把话原样带出去。
         if not reply:
@@ -4594,12 +4631,16 @@ def _revise(text, data_urls, history, channel=None, at_me=False, doc=None,
     # 就采信，只有它填的不在白名单才回落账本原渠道。
     if skill not in _allowed_skills():
         skill = anchor_skill if anchor_skill in _allowed_skills() else ""
+    seed = data.get("seed")
+    source_image = _i2i_guard(text, skill, source_image)
+    if _seed_ok(seed) and not _asks_seed(text, seed):
+        log.info("[direct] 原话没点名种子，忽略模型自填 seed=%s", seed)
+        seed = None
     if not skill:
         # 判不出渠道 → 按「垫不垫图」分两支兜底（2026-10-17 用户拍板）：
         #   垫图   → `qwen_image_v1`（垫图兜底里最合用的那条）
         #   不垫图 → `_FALLBACK_SKILL`（silver 单图）
         skill = _I2I_FALLBACK_SKILL if source_image else _FALLBACK_SKILL
-    seed = data.get("seed")
     _remember_job(session_key, skill, prompt, seed)
     return _enqueue(skill, prompt, text, source_image=source_image, seed=seed,
                     ratio=ratio)
