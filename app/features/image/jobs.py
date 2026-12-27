@@ -2233,6 +2233,11 @@ def _worker(chan):
         #
         # 失败要**明说**，不能静默跳过：对方以为垫了自己那张图，拿到的却是
         # 凭空画的一张，比直接失败糟得多。字幕出图（quiet）例外，一声不吭。
+        # 严格 `is True`：测试里手搓的 Mock job 访问 .stopped 会返回真值 Mock。
+        if getattr(job, "stopped", False) is True:
+            job.error = Cancelled("用户终止了这个任务")
+            _finish(job)
+            continue
         if not _submit_i2i_source(job):
             if not getattr(job, "quiet", False):
                 _notice(job)
@@ -2243,7 +2248,19 @@ def _worker(chan):
             try:
                 gate = comfy_gate.hold("%s %s" % (job.skill or "?", job.tag or ""),
                                        priority=getattr(job, "priority", False),
-                                       ticket=getattr(job, "ticket", ""))
+                                       ticket=getattr(job, "ticket", ""),
+                                       abort_check=lambda: (
+                                           getattr(job, "stopped", False) is True or
+                                           (isinstance(getattr(job, "cancel", None), threading.Event)
+                                            and job.cancel.is_set())))
+            except comfy_gate.GateAborted:
+                # 等锁阶段点终止（2026-12-27）：立刻放弃等锁并走 _finish 摘 running /
+                # 还名额与 pending / 删票，不再卡在 running 里「等锁」到 30 分钟超时。
+                log.info("等锁期间任务已取消，直接收工（%s %s）",
+                         job.skill or "?", job.tag or "")
+                job.error = Cancelled("用户终止了这个任务")
+                _finish(job)
+                continue
             except TimeoutError as exc:
                 # 等不到锁 = 对方那条队卡了很久。这一张不跑，老实说一声，
                 # 名额照旧还回去（_finish），别把队列堵死。

@@ -560,8 +560,13 @@ class Gate:
         return False
 
 
-def hold(label="", timeout=DEFAULT_WAIT, priority=False, ticket=""):
-    """拿锁（阻塞直到拿到或超时）。返回 Gate；超时抛 TimeoutError。
+class GateAborted(Exception):
+    """等锁期间收到取消回调主动放弃。调用方自行走取消收尾（如 jobs._finish）。"""
+
+
+def hold(label="", timeout=DEFAULT_WAIT, priority=False, ticket="", abort_check=None):
+    """拿锁（阻塞直到拿到或超时/被取消）。返回 Gate；超时抛 TimeoutError，
+    abort_check() 为真抛 GateAborted（票由 finally 摘掉）。
 
     label 只用于日志/排查（`state/comfy.lock/owner.json` 里能看到「谁在跑」）。
 
@@ -586,6 +591,8 @@ def hold(label="", timeout=DEFAULT_WAIT, priority=False, ticket=""):
         ticket = ""
     try:
         while True:
+            if abort_check is not None and abort_check():
+                raise GateAborted("任务已取消，放弃等待 ComfyUI")
             if not ticket_tried:
                 # 只试一次：登记失败（权限/磁盘）就老老实实退回纯抢占，
                 # 别每轮 POLL 都重试一遍把日志刷满。

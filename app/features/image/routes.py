@@ -71,6 +71,15 @@ _session.trust_env = False
 # 刷新页面丢掉进行中任务是可接受的（图还在队列里跑，账本里会出现）。
 _JOBS = {}
 _JOBS_LOCK = threading.Lock()
+# 进程刚启动时 restore_jobs 会延迟几秒重建 _JOBS。这段空窗里跑图台 _reconcile
+# 若按「_JOBS 里没有 jid」判死卡片，会把正在重排的任务误标「已中断」并清掉
+# card["job"]，导致后台重跑完也不落图（2026-12-27 实录 GP-...773）。恢复线程
+# 开始前由 main.py 置 True、finally 里置回 False；普通导入（含测试）默认 False。
+_WEB_RESTORE_PENDING = False
+
+
+def web_restore_pending():
+    return bool(_WEB_RESTORE_PENDING)
 # 跑图台按用户限流，限额复用 image_jobs.inflight_limit()。
 #
 # 2026-12-01 从 40 提到 300，并给「已经结束的」加一条最短保留时间：用户那次

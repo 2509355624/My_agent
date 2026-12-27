@@ -1468,10 +1468,12 @@ def run():
 
     # 上次没跑完的网页任务（2026-12-05）：进程重启后 `_JOBS` 是空的，用户那边
     # 的页面还在按任务号轮询。延迟几秒再重建，别和启动期的初始化抢资源。
+    from app.features.image import routes as image_routes
+    image_routes._WEB_RESTORE_PENDING = True
+
     def _restore_web_jobs():
         try:
             time.sleep(3)
-            from app.features.image import routes as image_routes
             from app.features.image import queue_store
             from app.features.image import jobs as image_jobs
             n = image_routes.restore_jobs()
@@ -1488,8 +1490,14 @@ def run():
             queue_store.prune()
         except Exception:
             logging.getLogger("main").exception("网页任务恢复失败")
+        finally:
+            image_routes._WEB_RESTORE_PENDING = False
 
-    threading.Thread(target=_restore_web_jobs, daemon=True).start()
+    try:
+        threading.Thread(target=_restore_web_jobs, daemon=True).start()
+    except Exception:
+        image_routes._WEB_RESTORE_PENDING = False
+        raise
 
     # 3060 WS 长连接启动预热：进程一起来就建好长连并收 node_status，避免本机忙时
     # 新来的白名单任务卡在「现握手未完成」退回本地。

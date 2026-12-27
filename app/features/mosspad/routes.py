@@ -475,8 +475,8 @@ def _finish(cid, card, file_ref, seed, secs):
 
 
 def _watch(cid, no, job):
-    """盯着这条任务，出结果就把图落到卡片上。进程重启会跟着没，重启后靠
-    `_reconcile` 按账本收尾。"""
+    """盯着这条任务，出结果就把图落到卡片上。进程重启会跟着没，重启后由
+    `_ensure_watch` 补挂、或 `_reconcile` 按账本收尾。"""
     deadline = time.time() + 3600
     while time.time() < deadline:
         if job.get("state") in ("done", "error", "cancelled"):
@@ -502,8 +502,40 @@ def _watch(cid, no, job):
         _save_col(cid, col)
 
 
+_WATCHING = set()
+_WATCH_LOCK = threading.Lock()
+
+
+def _ensure_watch(cid, no, job):
+    """给进行中的 job 挂一个 _watch；同一 (cid, 卡号, job_id) 只挂一个。
+
+    重启后 restore_jobs 只重建 image/routes 的 _JOBS 与 _run 线程，mosspad 的
+    _watch 不会自动回来——不补挂的话任务画完了没人 _finish 落图到卡片。
+    """
+    jid = str(job.get("id") or "")
+    if not jid:
+        return
+    key = (cid, int(no), jid)
+    with _WATCH_LOCK:
+        if key in _WATCHING:
+            return
+        _WATCHING.add(key)
+
+    def _run_watch():
+        try:
+            _watch(cid, no, job)
+        finally:
+            with _WATCH_LOCK:
+                _WATCHING.discard(key)
+
+    threading.Thread(target=_run_watch, daemon=True).start()
+
+
 def _reconcile(cid, col):
     """进程重启过：还挂着「排队/在画」的卡片按账本收尾。返回改没改。"""
+    # 启动头几秒网页任务还没恢复进 _JOBS，不能凭 _JOBS 查不到就判死清 job。
+    if gen_api.web_restore_pending():
+        return False
     changed = False
     for card in col["cards"]:
         if card.get("state") not in ("queued", "running"):
@@ -511,7 +543,8 @@ def _reconcile(cid, col):
         jid = card.get("job") or ""
         job = gen_api._JOBS.get(jid) if jid else None
         if job is not None and job.get("state") in ("queued", "running"):
-            continue                       # 还在跑，watcher 也在
+            _ensure_watch(cid, int(card.get("no") or 0), job)   # 还在跑，确保 watcher 在
+            continue
         row = (gen_api._ledger_find(job=jid, owner=card.get("owner") or "")
                if jid else None)
         if job is not None and job.get("state") == "done" and job.get("file"):
@@ -1550,8 +1583,7 @@ def api_gen():
         card["owner"] = owner
         _save_col(cid, col)
         pub = _pub_card(cid, card)
-    threading.Thread(target=_watch, args=(cid, int(no), job),
-                     daemon=True).start()
+    _ensure_watch(cid, int(no), job)
     return jsonify({"ok": True, "card": pub})
 
 
