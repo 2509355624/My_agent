@@ -499,6 +499,17 @@ IMAGE_GEN_TIMEOUT = int(os.getenv("IMAGE_GEN_TIMEOUT", "180"))
 SKILL_TIMEOUTS = {
     "miao": int(os.getenv("IMAGE_GEN_TIMEOUT_MIAO", "420")),
     "anima_lines": int(os.getenv("IMAGE_GEN_TIMEOUT_ANIMA_LINES", "420")),
+    # anima-real（2026-12-27 从 5070 迁入的同名渠道，双机分流用）：两段 20/20 步、
+    # 两块 5GB 级 UNET（miaomiaoAnimeReality / silvermoonmix）在 6GB 显存里互相换载，
+    # 形态与上面的 anima_lines 相同（149~212s 量级），全局 240s 冷启动太紧。
+    # 想调设 `IMAGE_GEN_TIMEOUT_ANIMA_REAL`。
+    "anima-real": int(os.getenv("IMAGE_GEN_TIMEOUT_ANIMA_REAL", "420")),
+    # sty-mandarin / sty-qinggan（2026-12-27 从 5070 迁入的同名渠道，双机分流用）：
+    # 同为两段双 UNET（anima_aestheticV11 → miaomiaoRealskin_anima13，cfg 3，
+    # 15+10 / 15+15 步），6GB 显存换底模加 6 个 LoRA，全局 240s 冷启动余量偏紧。
+    # 想调设 `IMAGE_GEN_TIMEOUT_STY_MANDARIN` / `IMAGE_GEN_TIMEOUT_STY_QINGGAN`。
+    "sty-mandarin": int(os.getenv("IMAGE_GEN_TIMEOUT_STY_MANDARIN", "420")),
+    "sty-qinggan": int(os.getenv("IMAGE_GEN_TIMEOUT_STY_QINGGAN", "420")),
     # rs35（MOSS-Image INT8 底模 + W4A8 CLIP + 7 个前向 patch LoRA）在 6GB 显存上
     # 冷启动要换入约 12GB 权重、单张耗时高于 miao 的 253s，默认给 600s 余量。
     "rs35": int(os.getenv("IMAGE_GEN_TIMEOUT_RS35", "600")),

@@ -194,6 +194,57 @@ class LanHubTest(unittest.TestCase):
         self.assertFalse(p.exists())
         self.assertNotIn("told", self.hub._tasks)
 
+    def test_can_accept_false_when_local_queue_busy(self):
+        self._hello()
+        for counts in ((1, 0), (0, 2), (1, 3)):
+            self.hub._queue_counts_fn = lambda c=counts: c
+            st = self.hub._node_status()
+            self.assertFalse(st["can_accept"], "本机非空闲时不应允许远程派单: %r" % (counts,))
+            self.hub.handle_message(self.sess, json.dumps({
+                "type": "submit", "task_id": "t_busy_%d_%d" % counts, "skill": "miao",
+                "workflow": {"1": {}},
+            }))
+        self.assertEqual(self.jobs, [], "本机忙碌时 submit 必须在入队前被拒")
+        self.assertTrue(any("忙" in e.get("reason", "") for e in self.sock.of_type("error")))
+
+    def test_default_queue_counts_excludes_remote_jobs(self):
+        from app import image_jobs as _ij
+        remote_running = SimpleNamespace(target=None, target_id="lan5070_abc")
+        local_queued = SimpleNamespace(target="private", target_id="10001")
+        remote_queued = SimpleNamespace(target=None, target_id="lan5070_def")
+        with _ij._lock:
+            old_r, old_q = _ij._running, _ij._queue
+            _ij._running = remote_running
+            _ij._queue = [local_queued, remote_queued]
+        try:
+            # 只有 1 个远程任务在跑、本机排了 1 个 QQ 任务 → local=(0, 1)
+            self.assertEqual(self.hub._default_queue_counts(), (0, 1))
+            with _ij._lock:
+                _ij._queue = [remote_queued]
+            self.assertEqual(self.hub._default_queue_counts(), (0, 0))
+            with _ij._lock:
+                _ij._running = local_queued
+            self.assertEqual(self.hub._default_queue_counts(), (1, 0))
+        finally:
+            with _ij._lock:
+                _ij._running, _ij._queue = old_r, old_q
+
+    def test_local_change_pushes_node_status_once(self):
+        self._hello()
+        state = {"c": (0, 0)}
+        self.hub._queue_counts_fn = lambda: state["c"]
+        self.hub._send_node_status()
+        n0 = len(self.sock.of_type("node_status"))
+        self.hub._push_status_if_local_changed()
+        self.assertEqual(len(self.sock.of_type("node_status")), n0, "计数没变不应重复推送")
+        state["c"] = (1, 0)
+        self.hub._push_status_if_local_changed()
+        self.assertEqual(len(self.sock.of_type("node_status")), n0 + 1)
+        self.assertFalse(self.sock.of_type("node_status")[-1]["can_accept"])
+        state["c"] = (0, 0)
+        self.hub._push_status_if_local_changed()
+        self.assertTrue(self.sock.of_type("node_status")[-1]["can_accept"])
+
 
 if __name__ == "__main__":
     unittest.main()

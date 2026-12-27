@@ -95,6 +95,7 @@ class LanHub:
         self._abort_fn = abort_fn
         self._status_probe_fn = status_probe_fn
         self._queue_counts_fn = queue_counts_fn
+        self._last_local_counts = None
 
     # ─── 默认真实依赖（惰性绑定，测试全注入假实现）──────────────
     def _default_enqueue(self, target, target_id, workflow, skill=None, **kw):
@@ -121,10 +122,19 @@ class LanHub:
             return False, 0.0
 
     def _default_queue_counts(self):
+        """只统计 3060 本地 QQ/网页任务，不把远程 5070 派来的任务算进本机负载。
+
+        远程任务入队时 target 恒为 None（见 _on_submit），本地任务 target 非 None。
+        """
         from app import image_jobs
         with image_jobs._lock:
-            return (1 if image_jobs._running is not None else 0,
-                    len(image_jobs._queue))
+            running = 0
+            cur = image_jobs._running
+            if cur is not None and getattr(cur, "target", None) is not None:
+                running = 1
+            queued = sum(1 for j in image_jobs._queue
+                         if getattr(j, "target", None) is not None)
+            return running, queued
 
     # ─── 会话生命周期与鉴权 ──────────────────────────────────
     def add_session(self, sock, ip: str, auth_header: str):
@@ -212,16 +222,27 @@ class LanHub:
             "vram_free_gb": vram_gb, "local_running": local_running,
             "local_queued": local_queued, "remote_active": remote_active,
             "max_accept": self.max_accept,
-            "can_accept": bool(comfy_up and remote_active < self.max_accept),
+            "can_accept": bool(comfy_up and remote_active < self.max_accept
+                               and local_running == 0 and local_queued == 0),
         }
 
     def _send_node_status(self, target: _Session | None = None) -> None:
         st = self._node_status()
         with self._lock:
+            self._last_local_counts = (st["local_running"], st["local_queued"])
             sessions = list(self._sessions) if target is None else [target]
         for s in sessions:
             if s.ready:
                 s.send_obj(st)
+
+    def _push_status_if_local_changed(self) -> None:
+        """本地队列计数变化时主动广播 node_status（纯内存比对，不变则不触发 HTTP 探活）。"""
+        counts_fn = self._queue_counts_fn or self._default_queue_counts
+        cur = counts_fn()
+        with self._lock:
+            prev = self._last_local_counts
+        if cur != prev:
+            self._send_node_status()
 
     def _ahead(self, job) -> int:
         from app import image_jobs
@@ -339,7 +360,8 @@ class LanHub:
             self._dispatch_event(kind, job)
 
     def run_event_loop(self, stop_event: threading.Event) -> None:
-        """后台常驻事件消费循环：空队列 5 秒醒一次仅做本地未 ack 清理。"""
+        """后台常驻事件消费循环：空队列 5 秒醒一次做未 ack 清理与本地负载同步。"""
+        last_local_check = 0.0
         while not stop_event.is_set():
             try:
                 kind, job = self._event_q.get(timeout=5.0)
@@ -348,6 +370,10 @@ class LanHub:
                 pass
             self.drain_events_once()
             self.sweep_expired()
+            now = time.monotonic()
+            if now - last_local_check >= 2.0:
+                last_local_check = now
+                self._push_status_if_local_changed()
             stop_event.wait(0.05)
 
     def _find_task_by_job(self, job):
