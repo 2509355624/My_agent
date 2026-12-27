@@ -1603,6 +1603,11 @@ def main():
                   "（它会先结束旧进程），或使用 一键启动全部.bat 重启整套。")
         return
     try:
+        from app import lan_ws_server
+        lan_ws_server.start_from_env()
+    except Exception:
+        log.exception("3060 局域网 WS 服务启动失败（不影响 QQ 跑图）")
+    try:
         asyncio.run(QQBot().run())
     except KeyboardInterrupt:
         log.info("已停止")

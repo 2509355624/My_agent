@@ -185,6 +185,8 @@ CLEAN_START_SKILLS = {}
 
 _lock = threading.Lock()
 _queue = collections.deque()      # 待跑的任务（不含正在跑的那个）
+# 局域网远程执行端（lan_ws_server）事件回调；默认 None，QQ/网页原逻辑零影响。
+_EVENT_SINK = None
 _running = None                   # 正在跑的任务（只为可观测 / 算排队位次）
 
 # 最近跑完（含失败）的几张图，按会话可查——给模型回答「刚才那张画好没有」用。
@@ -473,6 +475,33 @@ def find_pending_duplicate(target, target_id, intent):
     return None
 
 
+def _emit_event(job, kind):
+    sink = _EVENT_SINK
+    if sink is not None:
+        try:
+            sink(job, kind)
+        except Exception:
+            log.warning("image_jobs 事件回调失败（%s）", kind, exc_info=True)
+
+
+def remove_queued_job(job):
+    """把仍在队列里未开跑的任务摘掉并归还名额（局域网取消用），返回是否摘掉。"""
+    with _lock:
+        if job not in _queue:
+            return False
+        _queue.remove(job)
+        key = _key(job.target, job.target_id)
+        n = _per_session.get(key, 0) - 1
+        if n > 0:
+            _per_session[key] = n
+        else:
+            _per_session.pop(key, None)
+    job.error = RuntimeError("任务已取消")
+    job.done.set()
+    _emit_event(job, "cancelled")
+    return True
+
+
 def ahead_of(job):
     """这个任务前面还有几张（含正在跑的那张）。已经开跑就返回 0。
 
@@ -663,6 +692,7 @@ def _take_nowait():
         except ValueError:
             return None
         _running = job
+        _emit_event(job, "dequeue")
         return job
 
 
@@ -956,6 +986,7 @@ def process(job):
         job.error = exc
         _notice(job)
         return
+    _emit_event(job, "running")
 
     try:
         # 时限按渠道走：`miao` 实测 253s，全局 180s 会把它每张都掐掉
@@ -1066,6 +1097,7 @@ def _finish(job):
         log.info("这张没出图，退还私聊额度：%s 今日已用 %d 张",
                  job.target_id, left)
     job.done.set()
+    _emit_event(job, "done")
 
 
 def reap_stale_running():
