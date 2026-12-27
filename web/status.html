@@ -267,6 +267,14 @@ h1 { font-size: 20px; }
       </thead>
       <tbody id="tbodyLocalJobs"></tbody>
     </table>
+    <h2 style="margin-top:16px">外部通道 · 3060（局域网并行，不抢 5070 显卡）</h2>
+    <div class="hint">本机队列繁忙时分流给局域网 3060 的任务。「3060 排队 / 推送中」=任务已发给 3060、在它本地队列等位；「3060 采样中」=3060 正在出图。若 3060 超时或掉线，任务会自动回本地队列重跑。</div>
+    <table>
+      <thead>
+        <tr><th>来源</th><th>目标</th><th>渠道</th><th>已等</th><th>已跑</th><th>状态</th><th>提示词</th><th>操作</th></tr>
+      </thead>
+      <tbody id="tbodyGpu3060Jobs"></tbody>
+    </table>
     <h2 style="margin-top:16px">云端通道（NAI，不抢本地卡）</h2>
     <table>
       <thead>
@@ -463,6 +471,46 @@ function renderNaiQueue(d) {
   });
 }
 
+function renderGpu3060Queue(d) {
+  var tbody = document.getElementById("tbodyGpu3060Jobs");
+  tbody.innerHTML = "";
+  var rows = [];
+  [["QQ", d.jobs], ["网页", d.web]].forEach(function (pair) {
+    var src = pair[0], snap = pair[1] && pair[1].gpu3060;
+    if (!snap) return;
+    (snap.running || []).forEach(function (j) { rows.push({ j: j, running: true, src: src }); });
+    (snap.queued || []).forEach(function (j) { rows.push({ j: j, running: false, src: src }); });
+  });
+  if (!rows.length) {
+    tbody.innerHTML = '<tr><td colspan="8" class="empty">3060 外部通道空闲</td></tr>';
+    return;
+  }
+  var stateMap = {
+    "queued": '<span class="tag">3060 排队</span>',
+    "remote": '<span class="tag">推送 3060 中</span>',
+    "running": '<span class="tag" style="color:var(--success)">3060 采样中</span>',
+    "handoff": '<span class="tag" style="color:var(--warn)">回本地重跑</span>'
+  };
+  rows.forEach(function (pair) {
+    var j = pair.j;
+    var tr = document.createElement("tr");
+    var prefix = j.target === "private" ? "私聊 " : (j.target === "group" ? "群 " : "");
+    var who = prefix + (j.name || j.target_id || j.src || "");
+    var whoHtml = (!j.target_id && !j.name) ? whoHtmlOf(j) : esc(who);
+    var stateTag = stateMap[j.remote_state] || (pair.running ? '<span class="tag" style="color:var(--success)">3060 运行中</span>' : '<span class="tag">待派发 3060</span>');
+    tr.innerHTML =
+      '<td class="who">' + esc(pair.src) + '</td>' +
+      '<td class="who">' + whoHtml + '</td>' +
+      '<td class="st">' + esc(j.skill || "—") + '</td>' +
+      '<td class="num">' + fmtAgo(j.age) + '</td>' +
+      '<td class="num">' + fmtAgo(j.run || null) + '</td>' +
+      '<td class="st">' + stateTag + '</td>' +
+      '<td class="preview">' + (j.prompt ? esc(j.prompt) : "—") + '</td>';
+    tr.appendChild(killCell(j.tag || "", pair.src === "QQ" ? "qq" : "web", who));
+    tbody.appendChild(tr);
+  });
+}
+
 function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"]/g, function (c) {
     return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c];
@@ -520,6 +568,7 @@ async function refresh() {
 
   renderSessions(d.sessions);
   renderLocalQueue(d);
+  renderGpu3060Queue(d);
   renderNaiQueue(d);
 }
 

@@ -61,11 +61,22 @@ def reset_client() -> None:
         _CLIENT = None
 
 
-def _write_files(files_meta: list, blobs: list, manifest: dict) -> None:
-    """把远端回传字节原子写入本机 ComfyUI output 目录对应相对路径。
+def _noncolliding_path(p: Path) -> Path:
+    """远端文件名序号与本机独立，同名已存在时改成 _r3060_N 后缀，绝不覆盖已有图。"""
+    if not p.exists():
+        return p
+    for n in range(1, 10000):
+        cand = p.with_name("%s_r3060_%d%s" % (p.stem, n, p.suffix))
+        if not cand.exists():
+            return cand
+    raise FileExistsError("远程回传文件重名过多，无法分配新文件名：%s" % p)
 
-    同时把 entry 里对应图片的 subfolder/filename 对齐到实际落盘的 rel，
-    保证下游 `output_images(entry)` 一定指向刚落盘的文件。
+
+def _write_files(files_meta: list, blobs: list, manifest: dict) -> None:
+    """把远端回传字节原子写入本机 ComfyUI output 目录（同名自动改名不覆盖）。
+
+    同时把 entry 里对应图片的 subfolder/filename 对齐到实际落盘的文件名，
+    保证下游 `output_images(entry)` 一定指向刚落盘的那个文件。
     """
     entry_imgs = []
     for node in ((manifest.get("entry") or {}).get("outputs") or {}).values():
@@ -77,15 +88,15 @@ def _write_files(files_meta: list, blobs: list, manifest: dict) -> None:
         path = comfy_out.local_output_path(rel)
         if not path:
             raise ValueError("远程图片路径不合法：%r" % meta.get("rel"))
-        p = Path(path)
+        p = _noncolliding_path(Path(path))
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = Path(str(p) + ".ws3060.tmp")
+        tmp = p.with_name(".%s.%d.%s.ws3060.tmp" % (p.name, os.getpid(), uuid.uuid4().hex[:8]))
         tmp.write_bytes(blob)
         os.replace(str(tmp), str(p))
         if idx < len(entry_imgs):
             sub, _, name = rel.rpartition("/")
             entry_imgs[idx]["subfolder"] = sub
-            entry_imgs[idx]["filename"] = name
+            entry_imgs[idx]["filename"] = p.name
 
 
 def is_remote_channel(chan) -> bool:

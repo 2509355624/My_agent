@@ -194,6 +194,58 @@ class RemoteProcessTest(unittest.TestCase):
         self.assertEqual(client.cancelled, [job.remote_task_id])
         self.assertEqual(len(image_jobs._COMFY.queue), 0)
 
+class RemoteWriteFilesTest(unittest.TestCase):
+    def _run_write(self, root, files_meta, blobs, manifest):
+        from pathlib import Path as _Path
+
+        def fake_local_output_path(rel):
+            return str(_Path(root) / rel)
+
+        with mock.patch.object(rmod.comfy_out, "local_output_path", fake_local_output_path):
+            rmod._write_files(files_meta, blobs, manifest)
+
+    def test_existing_same_name_file_is_not_overwritten(self):
+        from pathlib import Path as _Path
+
+        with tempfile.TemporaryDirectory() as td:
+            sub = "web/生图页/miao"
+            d = _Path(td) / sub
+            d.mkdir(parents=True)
+            old = d / "a_00001_.png"
+            old.write_bytes(b"LOCAL_ORIGINAL")
+            manifest = {"entry": {"outputs": {"9": {"images": [
+                {"filename": "a_00001_.png", "subfolder": sub, "type": "output"}]}}}}
+            self._run_write(td, [{"rel": sub + "/a_00001_.png"}], [b"REMOTE_BYTES"], manifest)
+
+            self.assertEqual(old.read_bytes(), b"LOCAL_ORIGINAL")
+            img = manifest["entry"]["outputs"]["9"]["images"][0]
+            self.assertEqual(img["subfolder"], sub)
+            new_name = img["filename"]
+            self.assertNotEqual(new_name, "a_00001_.png")
+            self.assertEqual((_Path(td) / sub / new_name).read_bytes(), b"REMOTE_BYTES")
+            # 目录下不留临时文件
+            self.assertEqual(len(list(d.iterdir())), 2)
+
+    def test_batch_internal_duplicate_rel_both_kept(self):
+        from pathlib import Path as _Path
+
+        with tempfile.TemporaryDirectory() as td:
+            sub = "web/生图页/miao"
+            d = _Path(td) / sub
+            d.mkdir(parents=True)
+            (d / "a_00001_.png").write_bytes(b"OLD")
+            rel = sub + "/a_00001_.png"
+            manifest = {"entry": {"outputs": {"9": {"images": [
+                {"filename": "a_00001_.png", "subfolder": sub, "type": "output"},
+                {"filename": "a_00001_.png", "subfolder": sub, "type": "output"},
+            ]}}}}
+            self._run_write(td, [{"rel": rel}, {"rel": rel}], [b"FIRST", b"SECOND"], manifest)
+            imgs = manifest["entry"]["outputs"]["9"]["images"]
+            self.assertEqual(len({i["filename"] for i in imgs}), 2)
+            self.assertEqual((d / "a_00001_.png").read_bytes(), b"OLD")
+            self.assertEqual(
+                {(d / i["filename"]).read_bytes() for i in imgs}, {b"FIRST", b"SECOND"})
+
 
 if __name__ == "__main__":
     unittest.main()
