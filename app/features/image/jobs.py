@@ -829,13 +829,27 @@ def _remote_route_ready():
     return client.is_ready(), bool(st.get("can_accept"))
 
 
+def _local_gpu_busy():
+    """本机显卡是否忙（跨进程口径）。
+
+    agent.py 与 app.qq_bot 各有独立的内存队列 _COMFY，只查 _COMFY.depth()
+    会漏掉另一个进程正在 ComfyUI 跑图/排队的情况：本进程以为本机闲，把白名单
+    任务塞进本地，进跨进程 comfy_gate 才发现前面排着别的进程好几张图。
+    comfy_gate.pending_total() 统计所有存活进程的待跑计数，holder() 覆盖已占锁
+    但 pending 计数以外的间隙。
+    """
+    return (_COMFY.depth() > 0
+            or comfy_gate.pending_total() > 0
+            or comfy_gate.holder() is not None)
+
+
 def _route_channel(skill, workflow=None, i2i_src=None, nai_i2i=None,
                    priority=False):
     """enqueue 的选路入口：NAI 不变；_COMFY 白名单轻图在本地忙时派给 3060。"""
     base = _channel_of(skill)
     if base is not _COMFY or not REMOTE_3060_ENABLED or not REMOTE_3060_TOKEN:
         return base
-    local_busy = _COMFY.depth() > 0
+    local_busy = _local_gpu_busy()
     if not local_busy:
         return base
     ready, can_accept = _remote_route_ready()

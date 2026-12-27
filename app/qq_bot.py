@@ -2631,6 +2631,11 @@ def main():
                   "要重启请先结束旧进程，或改用 一键启动QQ机器人.bat")
         return
     try:
+        from app.features.image import remote_3060
+        remote_3060.prewarm_client()
+    except Exception:                              # noqa: BLE001
+        log.exception("3060 WS 预热启动失败")
+    try:
         asyncio.run(QQBot().run())
     except KeyboardInterrupt:
         log.info("已停止")

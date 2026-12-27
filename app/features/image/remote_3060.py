@@ -54,6 +54,26 @@ def get_client():
     return _CLIENT
 
 
+def prewarm_client() -> bool:
+    """进程启动时后台预热 3060 WS 长连接（非阻塞）。
+
+    未启用远程分流或未配 token 时不做任何事（测试进程 REMOTE_3060_ENABLED=False，
+    因此单测不会拉起真实网络线程）。这样 5070 在跑图时新来的白名单任务不必现等握手。
+    """
+    from app.core.config.image import REMOTE_3060_ENABLED, REMOTE_3060_TOKEN
+    if not (REMOTE_3060_ENABLED and REMOTE_3060_TOKEN):
+        return False
+
+    def _run():
+        try:
+            get_client()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("预热 3060 WS 客户端失败（后续任务触发时会重试）：%s", exc)
+
+    threading.Thread(target=_run, daemon=True, name="remote3060-prewarm").start()
+    return True
+
+
 def reset_client() -> None:
     """测试用：释放当前客户端句柄引用（不断开后台正在跑的会话）。"""
     global _CLIENT

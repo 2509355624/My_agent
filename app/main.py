@@ -1491,6 +1491,14 @@ def run():
 
     threading.Thread(target=_restore_web_jobs, daemon=True).start()
 
+    # 3060 WS 长连接启动预热：进程一起来就建好长连并收 node_status，避免本机忙时
+    # 新来的白名单任务卡在「现握手未完成」退回本地。
+    try:
+        from app.features.image import remote_3060
+        remote_3060.prewarm_client()
+    except Exception:                              # noqa: BLE001
+        logging.getLogger("main").exception("3060 WS 预热启动失败")
+
     # 启动时确保每个 agent 的会话文件都以稳定 system 头开始（prefix cache 锚点）。
     # agents/ 下一个目录都没有时，也要保证默认 agent 可用，否则第一次聊天
     # 会缺 system 头（各路由虽有兜底，但启动时铺好更省事）。

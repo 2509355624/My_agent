@@ -3,6 +3,8 @@
 
 import unittest
 
+from unittest.mock import patch
+
 from app.features.image import dispatch_3060 as disp
 
 
@@ -57,6 +59,73 @@ class DispatchEligibilityTest(unittest.TestCase):
         self.assertFalse(image_cfg.REMOTE_3060_ENABLED)
         self.assertIn("miao", image_cfg.REMOTE_3060_SKILLS)
         self.assertTrue(image_cfg.REMOTE_3060_WS_URL.startswith("ws://"))
+
+
+class RouteChannelCrossProcessTest(unittest.TestCase):
+    """_route_channel 的 local_busy 必须看到别的进程占卡/排队（网页 vs QQ）。"""
+
+    def _route(self, skill, pending_total=0, holder=None, own_depth=0, remote_ok=(True, True)):
+        from app.features.image import jobs
+
+        with patch.object(jobs, "REMOTE_3060_ENABLED", True), \
+             patch.object(jobs, "REMOTE_3060_TOKEN", "tok"), \
+             patch.object(jobs, "REMOTE_3060_SKILLS", ("miao", "hd_3_clear", "rs-35")), \
+             patch.object(jobs._COMFY, "depth", return_value=own_depth), \
+             patch.object(jobs.comfy_gate, "pending_total", return_value=pending_total), \
+             patch.object(jobs.comfy_gate, "holder", return_value=holder), \
+             patch.object(jobs, "_remote_route_ready", return_value=remote_ok):
+            return jobs._route_channel(skill)
+
+    def test_other_process_pending_routes_whitelist_to_3060(self):
+        # 模拟网页 agent.py 正在 ComfyUI 排队，本进程 QQ qq_bot 内存队列为空
+        from app.features.image import jobs
+        ch = self._route("hd_3_clear", pending_total=3, holder=None, own_depth=0)
+        self.assertIs(ch, jobs._GPU3060)
+
+    def test_other_process_holder_without_pending_still_busy(self):
+        from app.features.image import jobs
+        ch = self._route("rs-35", pending_total=0, holder={"pid": 1234}, own_depth=0)
+        self.assertIs(ch, jobs._GPU3060)
+
+    def test_truly_idle_local_keeps_whitelist_on_5070(self):
+        from app.features.image import jobs
+        ch = self._route("hd_3_clear", pending_total=0, holder=None, own_depth=0)
+        self.assertIs(ch, jobs._COMFY)
+
+    def test_moss_rs_base_channel_never_routed_to_3060(self):
+        from app.features.image import jobs
+        # moss-rs 是 RS-MOSS 底模基础渠道，不是 rs-35 画风；3060 未部署，必须留本机
+        ch = self._route("moss-rs", pending_total=3, holder={"pid": 1234}, own_depth=0)
+        self.assertIs(ch, jobs._COMFY)
+
+    def test_busy_local_but_3060_cannot_accept_stays_local(self):
+        from app.features.image import jobs
+        ch = self._route("hd_3_clear", pending_total=3, holder=None, remote_ok=(True, False))
+        self.assertIs(ch, jobs._COMFY)
+
+
+class RemotePrewarmTest(unittest.TestCase):
+    def test_prewarm_noop_when_disabled(self):
+        from app.features.image import remote_3060
+        with patch("app.core.config.image.REMOTE_3060_ENABLED", False), \
+             patch.object(remote_3060, "get_client") as gc:
+            self.assertFalse(remote_3060.prewarm_client())
+            gc.assert_not_called()
+
+    def test_prewarm_starts_background_get_client_when_enabled(self):
+        import threading
+        from app.features.image import remote_3060
+        called = threading.Event()
+
+        def _fake_get():
+            called.set()
+            return object()
+
+        with patch("app.core.config.image.REMOTE_3060_ENABLED", True), \
+             patch("app.core.config.image.REMOTE_3060_TOKEN", "tok"), \
+             patch.object(remote_3060, "get_client", side_effect=_fake_get):
+            self.assertTrue(remote_3060.prewarm_client())
+            self.assertTrue(called.wait(2.0))
 
 
 if __name__ == "__main__":
