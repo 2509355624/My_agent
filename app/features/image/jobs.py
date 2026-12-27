@@ -177,6 +177,7 @@ from app.features.image import comfy_progress
 from app.features.image import comfy_out
 from app.features.image import comfy_gate
 from app.features.image import log as image_log
+from app.features.image import dispatch_3060, job_deliver, remote_3060
 from app.features.image.delivery import (
     _caption, _caption_note_text, _send_image, caption_note_default)
 from app.core import vram_probe
@@ -188,7 +189,11 @@ from app.config import (BASE_DIR, COMFY_MIN_FREE_RAM_GB, COMFY_MIN_FREE_VRAM_GB,
                         COMFY_RESTART_MIN_GAP,
                         COMFY_RESTART_WAIT, COMFY_WAIT_UP, COMFYUI_URL,
                         IMAGE_GEN_TIMEOUT,
-                        QQ_AGENT_ID, QWEN_COOLDOWN, state_path)
+                        QQ_AGENT_ID, QWEN_COOLDOWN, state_path,
+                        REMOTE_3060_ENABLED, REMOTE_3060_TOKEN,
+                        REMOTE_3060_MAX_QUEUE, REMOTE_3060_MAX_INFLIGHT,
+                        REMOTE_3060_SKILLS, REMOTE_3060_QUEUE_TIMEOUT,
+                        REMOTE_3060_MIN_RUN_TIMEOUT)
 from app.core.skills import skill_priority
 
 log = logging.getLogger("image_jobs")
@@ -792,6 +797,11 @@ class _Channel:
 
 
 _COMFY = _Channel("comfy", workers=1, local=True)
+# 3060 远程算力通道：不抢本机显卡、不进 comfy_gate、不触发本机重启/释放。
+# 名额独立（max_queue / max_inflight 不跟本地时段表走），状态里单独一栏。
+_GPU3060 = _Channel("gpu3060", workers=1, local=False,
+                    max_queue=REMOTE_3060_MAX_QUEUE,
+                    max_inflight=REMOTE_3060_MAX_INFLIGHT)
 _NAI = _Channel("nai", workers=NAI_CONCURRENCY, local=False,
                 max_queue=NAI_MAX_QUEUE, max_inflight=NAI_MAX_INFLIGHT)
 
@@ -805,6 +815,39 @@ _recent = collections.deque(maxlen=_RECENT_MAX)
 def _channel_of(skill):
     """这个 skill 该进哪条通道。NAI 的两个渠道名走云端，其余全归本地。"""
     return _NAI if skill in NAI_SKILLS else _COMFY
+
+
+def _channels():
+    """全部任务通道（含 3060 远程算力通道）。"""
+    return (_COMFY, _NAI, _GPU3060)
+
+
+def _remote_route_ready():
+    """返回 (连接就绪, 3060 允许接单)。只读本地缓存，零网络请求。"""
+    client = remote_3060.get_client()
+    st = client.node_status()
+    return client.is_ready(), bool(st.get("can_accept"))
+
+
+def _route_channel(skill, workflow=None, i2i_src=None, nai_i2i=None,
+                   priority=False):
+    """enqueue 的选路入口：NAI 不变；_COMFY 白名单轻图在本地忙时派给 3060。"""
+    base = _channel_of(skill)
+    if base is not _COMFY or not REMOTE_3060_ENABLED or not REMOTE_3060_TOKEN:
+        return base
+    local_busy = _COMFY.depth() > 0
+    if not local_busy:
+        return base
+    ready, can_accept = _remote_route_ready()
+    if dispatch_3060.should_route_remote(
+            skill=skill, enabled=REMOTE_3060_ENABLED,
+            token=REMOTE_3060_TOKEN, allowed_skills=REMOTE_3060_SKILLS,
+            local_busy=local_busy, remote_ready=ready,
+            remote_can_accept=can_accept, remote_depth=_GPU3060.depth(),
+            remote_max_queue=_GPU3060.max_queue, workflow=workflow,
+            i2i_src=i2i_src, nai_i2i=nai_i2i, priority=priority):
+        return _GPU3060
+    return base
 
 
 def _channel_of_job(job):
@@ -876,6 +919,12 @@ class Job:
         # 所属通道（enqueue 时定）。手工构造的 Job 这里是 None，_channel_of_job
         # 会按 skill 反推——测试里那一堆 Job(...) 不用改。
         self.chan = chan
+        # 3060 远程算力通道字段：remote_node='3060' 表示这张图交给了 3060 跑。
+        self.remote_node = ""
+        self.remote_state = ""
+        self.remote_task_id = ""
+        self.remote_retried = False
+        self._per_session_key = None
         # 这张图的种子（提交那一刻就定死，见 generate_image._resolve_seed）。
         # **必须在入队时快照**：worker 线程拿不到工作流里那个数（seed 已经混在
         # 几十个节点里），而 caption 要贴它、账本要存它，两处都得用同一个值。
@@ -1183,13 +1232,13 @@ def inflight_count(target, target_id, who=""):
         return 0
     pkey = _person_key(target, target_id, who)
     with _lock:
-        return sum(c.per_session.get(pkey, 0) for c in (_COMFY, _NAI))
+        return sum(c.per_session.get(pkey, 0) for c in _channels())
 
 
 def queue_depth():
     """两条通道加起来还有几个在等 / 在跑（总量，供测试与状态页用）。"""
     with _lock:
-        return _COMFY.depth() + _NAI.depth()
+        return sum(c.depth() for c in _channels())
 
 
 def queue_view(tag):
@@ -1207,11 +1256,11 @@ def queue_view(tag):
     if not tag:
         return ""
     with _lock:
-        for chan in (_COMFY, _NAI):
+        for chan in _channels():
             for job in chan.running:
                 if getattr(job, "tag", "") == tag:
                     return "running"
-        for chan in (_COMFY, _NAI):
+        for chan in _channels():
             for job in chan.queue:
                 if getattr(job, "tag", "") == tag:
                     return "queued"
@@ -1239,7 +1288,7 @@ def cancel_tag(tag, reason="用户中断了这张"):
     hit_job = None
     running = False
     with _lock:
-        for chan in (_COMFY, _NAI):
+        for chan in _channels():
             for job in list(chan.running):
                 if getattr(job, "tag", "") == tag:
                     hit_job, running = job, True
@@ -1247,7 +1296,7 @@ def cancel_tag(tag, reason="用户中断了这张"):
             if hit_job:
                 break
         if hit_job is None:
-            for chan in (_COMFY, _NAI):
+            for chan in _channels():
                 keep = collections.deque()
                 for job in chan.queue:
                     if hit_job is None and getattr(job, "tag", "") == tag:
@@ -1317,7 +1366,7 @@ def cancel_batch(batch="comic", reason="用户中断了整批渲染"):
     """
     hit = []
     with _lock:
-        for chan in (_COMFY, _NAI):
+        for chan in _channels():
             keep = collections.deque()
             for job in chan.queue:
                 if (job.batch or None) == batch:
@@ -1350,7 +1399,7 @@ def running_batch(batch="comic"):
     两个 worker，所以返回列表而不是单个。
     """
     with _lock:
-        return [job for chan in (_COMFY, _NAI) for job in chan.running
+        return [job for chan in _channels() for job in chan.running
                 if (job.batch or None) == batch]
 
 
@@ -1392,9 +1441,9 @@ def _inflight_of(target, target_id, limit=3, who=""):
     """
     key = _key(target, target_id, who)
     with _lock:
-        items = [(j, "排队中") for c in (_COMFY, _NAI) for j in c.queue
+        items = [(j, "排队中") for c in _channels() for j in c.queue
                  if _job_key(j) == key]
-        for c in (_COMFY, _NAI):
+        for c in _channels():
             items += [(j, "正在跑") for j in c.running
                       if _job_key(j) == key]
     # 按**入队时刻**排，不按 seq：seq 是每条通道各自发号的，跨通道没有可比性。
@@ -1475,7 +1524,7 @@ def recent_activity(target, target_id, within=RECENT_DONE_WINDOW, who=""):
     key = _key(target, target_id, who)
     now = time.time()
     with _lock:
-        n = sum(1 for c in (_COMFY, _NAI)
+        n = sum(1 for c in _channels()
                 for j in list(c.queue) + c.running
                 if _job_key(j) == key)
         n += sum(1 for r in _recent
@@ -1496,7 +1545,7 @@ def find_pending_duplicate(target, target_id, intent, who=""):
         return None
     key = _key(target, target_id, who)
     with _lock:
-        for c in (_COMFY, _NAI):
+        for c in _channels():
             for j in list(c.queue) + c.running:
                 if _job_key(j) == key and j.intent == intent:
                     return j
@@ -1739,6 +1788,8 @@ def snapshot():
                 # 问「这一张你到底认不认识」，前端据此把「画图中」和「掉队了」
                 # 分开——用户报的就是「重启了 ComfyUI，网页还写着画图中」。
                 "pid": getattr(job, "prompt_id", None) or "",
+                "node": "3060" if _channel_of_job(job) is _GPU3060 else "local",
+                "remote_state": getattr(job, "remote_state", "") or "",
             }
 
         def _view(chan, single):
@@ -1759,8 +1810,9 @@ def snapshot():
         out = {
             "running": comfy["running"],
             "queued": comfy["queued"],
-            "depth": _COMFY.depth() + _NAI.depth(),
+            "depth": sum(c.depth() for c in _channels()),
             "nai": _view(_NAI, single=False),
+            "gpu3060": _view(_GPU3060, single=False),
             # 跨进程待跑（2026-11-25 方案 A）：本进程队列上面的 `depth` 只有自己
             # 那一条，别的进程（QQ 机器人 / 漫画台）压着的张数它看不见。
             # 这两个字段是**新增**的，老字段一个没动——管理页拿不拿都行，
@@ -1812,7 +1864,8 @@ def enqueue(target, target_id, workflow, skill=None, nai_i2i=None, prompt=None,
     _LOCAL_SEQ[0] += 1
     key = _key(target, target_id, who)
     pkey = _person_key(target, target_id, who)
-    chan = _channel_of(skill)
+    chan = _route_channel(skill, workflow=workflow, i2i_src=i2i_src,
+                          nai_i2i=nai_i2i, priority=priority)
     weight = skill_priority(skill)
     # 横屏（2026-10-07）：判据**只能在这里**算——入队线程就是 qq_bot 的会话
     # 线程，qq_api 的上下文还绑着；等 worker 拿到这个 job 时线程本地变量早就
@@ -1841,7 +1894,7 @@ def enqueue(target, target_id, workflow, skill=None, nai_i2i=None, prompt=None,
         # 的单盘上也有存档，按 tag 排除避免重复计。
         live_tags = set()
         mem_cur = 0
-        for c in (_COMFY, _NAI):
+        for c in _channels():
             for j in list(c.queue) + list(c.running):
                 if _person_of_job(j) == pkey:
                     mem_cur += 1
@@ -1890,6 +1943,7 @@ def enqueue(target, target_id, workflow, skill=None, nai_i2i=None, prompt=None,
         job.audit_silent = bool(resample_fn)
         chan.queue.append(job)
         chan.per_session[pkey] = chan.per_session.get(pkey, 0) + 1
+        job._per_session_key = pkey
     # 跨进程待跑计数 +1（2026-11-25 方案 A，见 comfy_gate 末尾那一节）。
     # **放在 `_lock` 外面**：这是磁盘 IO，占着队列锁做它会让出队线程白等。
     # 只算本地通道：NAI 走云端，压根不抢 ComfyUI，把它算进去会让 QQ 端对着
@@ -1917,12 +1971,15 @@ def enqueue(target, target_id, workflow, skill=None, nai_i2i=None, prompt=None,
         log.info("重渠道 %s 入队（%s %s，权重 %d，前面 %d 张）",
                  skill, target, target_id, weight, ahead_of(job))
     chan.wake.set()
-    _ensure_worker()
+    if chan is _GPU3060:
+        _ensure_remote_worker()
+    else:
+        _ensure_worker()
     return job, None
 
 
 def _ensure_worker():
-    """确保**每条通道**的 worker 线程都在跑，缺哪条补哪条。
+    """确保本地与 NAI 通道的 worker 线程都在跑，缺哪条补哪条。
 
     保持零参数是刻意的：测试里到处把它替成 `lambda: None`（见
     tests/test_image_jobs.py 的 _COMFY_IO_BLOCKERS），改签名会一次性弄红
@@ -1930,19 +1987,35 @@ def _ensure_worker():
     线程只是每秒醒一次看一眼自己的队列。
     """
     for chan in (_COMFY, _NAI):
+        _spawn_chan_workers(chan)
+
+
+def _ensure_remote_worker():
+    """远程通道 worker 懒启动：无远程任务时不起额外线程，保持老测试线程形状。"""
+    if _GPU3060.worker_started and any(
+            isinstance(t, threading.Thread) and t.is_alive() and t.daemon
+            for t in threading.enumerate()
+            if t.name.startswith("image-worker-gpu3060-")):
+        return
+    if _GPU3060.worker_started and _GPU3060.depth() == 0:
+        return
+    _spawn_chan_workers(_GPU3060)
+
+
+def _spawn_chan_workers(chan):
+    with _lock:
+        if chan.worker_started:
+            return
+        chan.worker_started = True
+    try:
+        for i in range(chan.workers):
+            threading.Thread(
+                target=_worker, args=(chan,), daemon=True,
+                name="image-worker-%s-%d" % (chan.name, i)).start()
+    except Exception:
         with _lock:
-            if chan.worker_started:
-                continue
-            chan.worker_started = True
-        try:
-            for i in range(chan.workers):
-                threading.Thread(
-                    target=_worker, args=(chan,), daemon=True,
-                    name="image-worker-%s-%d" % (chan.name, i)).start()
-        except Exception:
-            with _lock:             # 线程没起来就别占着「已启动」的位
-                chan.worker_started = False
-            raise
+            chan.worker_started = False
+        raise
 
 
 def _next_ready(chan=None):
@@ -2166,18 +2239,19 @@ def _worker(chan):
                 _finish(job)
                 continue
         try:
+            _deferred = False
             try:
-                process(job)
+                _deferred = (process(job) is _DEFERRED_LOCAL)
             except Exception:
                 log.exception("生图任务处理时抛异常 %s %s", job.target, job.target_id)
-            finally:
+            if not _deferred:
                 _finish(job)
             # 用户点了终止（2026-11-23）：process 那边在提交前 / 投递前都会先
             # 看 `stopped` 收工，但「已经交给 ComfyUI、正在采样」那一段没法自己
             # 停——这里补一刀定向 /interrupt + /queue delete。必须**等它退场**
             # 再放下一张：串行队列下不等的话，新的一张会插进一个还在退场的
             # 旧任务后面，看起来就像「终止了还在画」。
-            if getattr(job, "stopped", False):
+            if chan.local and getattr(job, "stopped", False):
                 if job.prompt_id:
                     _abort(job.prompt_id)
                 _wait_comfy_idle()
@@ -3260,6 +3334,98 @@ def _ledger_done(job):
         log.warning("排队存档清理失败（重启后可能重画一张）", exc_info=True)
 
 
+_DEFERRED_LOCAL = remote_3060.DEFERRED_TO_LOCAL
+
+
+def _dec_per_session(chan, job):
+    pkey = getattr(job, "_per_session_key", None) or _person_of_job(job)
+    n = chan.per_session.get(pkey, 0) - 1
+    if n > 0:
+        chan.per_session[pkey] = n
+    else:
+        chan.per_session.pop(pkey, None)
+
+
+def _handoff_remote_to_local(job):
+    """3060 超时/离线：干净交回本地 _COMFY 重跑一次（不重复扣额度、tag 不变）。
+
+    不调用 _finish（本地最终跑完时才统一 _finish），名额从远程通道挪到本地，
+    重新登记 comfy_gate 票号与跨进程待跑计数。
+    """
+    job.remote_retried = True
+    job.remote_node = ""
+    job.remote_state = ""
+    job.prompt_id = None
+    job.comfy_started = None
+    job.started = None
+    job.error = None
+    job.ticket = ""
+    with _lock:
+        if job in _GPU3060.queue:
+            _GPU3060.queue.remove(job)
+        elif job in _GPU3060.running:
+            _GPU3060.running.remove(job)
+        _dec_per_session(_GPU3060, job)
+        job.chan = _COMFY
+        pkey = _person_of_job(job)
+        job._per_session_key = pkey
+        _COMFY.per_session[pkey] = _COMFY.per_session.get(pkey, 0) + 1
+        _COMFY.queue.append(job)
+    job._pending_counted = False
+    job.gseq = comfy_gate.alloc_seq()
+    job.ticket = comfy_gate.register_ticket(
+        job.gseq, priority=getattr(job, "priority", False))
+    job._pending_src = _src_bucket()
+    comfy_gate.add_pending(1, job._pending_src)
+    _store_queued(job)
+    _COMFY.wake.set()
+    _ensure_worker()
+    return True
+
+
+def _remote_fail_notice(job, exc):
+    if not getattr(job, "quiet", False) and not getattr(job, "stopped", False):
+        _notice(job)
+
+
+def _delivery_hooks():
+    from types import SimpleNamespace
+    return SimpleNamespace(
+        output_images=output_images, comfy_body=comfy_out.body_for,
+        send_image=_send_image, notice=_notice,
+        notify_batch_blocked=_notify_batch_blocked,
+        notify_random_blocked=_notify_random_blocked,
+        image_log=image_log, elapsed=_elapsed, process=process)
+
+
+def _deliver_remote_outputs(job, entry):
+    failed = comfy_failure(entry)
+    if failed:
+        node, detail = failed
+        job.error = ComfyFailed(detail=detail, node=node)
+        job.skill_done = False
+        log.warning("3060 远程 ComfyUI 执行失败 %s %s：%s",
+                    job.skill or "?", job.tag or "", detail)
+        if not job.quiet:
+            _notice(job)
+        return None
+    return job_deliver.deliver_outputs(job, entry, _delivery_hooks())
+
+
+def _process_remote_3060(job, quiet):
+    from app.features.image import remote_3060 as rmod
+    deps = rmod.RemoteDeps(
+        landscape_wf=lambda j, wf: landscape_workflow(wf),
+        timeout_for=task_timeout,
+        handoff_local=_handoff_remote_to_local,
+        deliver=_deliver_remote_outputs,
+        fail_notice=_remote_fail_notice,
+        queue_timeout=REMOTE_3060_QUEUE_TIMEOUT,
+        run_timeout_floor=REMOTE_3060_MIN_RUN_TIMEOUT,
+        disconnect_grace=30.0)
+    return rmod.process_remote(job, deps)
+
+
 def process(job):
     """跑一个任务：提交 → 限时等出图 → 发回原会话 / 存给网页侧。
 
@@ -3274,6 +3440,8 @@ def process(job):
     # NAI 云端生图：完全不碰 ComfyUI（token 是群主独立的，图由 NovelAI 出）。
     if job.skill in NAI_SKILLS:
         return _process_nai(job)
+    if _channel_of_job(job) is _GPU3060:
+        return _process_remote_3060(job, quiet)
     # 显存探针（2026-11-29）：从提交前到 `_finish` 全程 200ms 采一次整卡 used。
     # 同一个 job 只挂一次——超时 / 掉线会递归重跑 `process`，重跑期间峰值要
     # 接着算，不能重新开一段（否则峰值只剩最后一段）。NAI 上面已经分流走了。
@@ -3483,125 +3651,7 @@ def process(job):
             _notice(job)
         return
 
-    names = output_images(entry, body=body)
-    if not names:
-        job.error = RuntimeError("跑完了但没找到图片")
-        if not quiet:
-            _notice(job)
-        return
-    # 用户在我们等图的这段时间里点了终止（2026-11-23）：图刚出来、还没投递，
-    # 这时候停最省事——不置 skill_done，不写「已完成」，网页侧看到的是
-    # cancelled 而不是 done，QQ 侧也不会凭空多出这一张。
-    if getattr(job, "stopped", False):
-        job.error = Cancelled("用户终止了这个任务")
-        log.info("图刚要投递时发现已被终止，丢弃（%s %s）",
-                 job.skill or "?", job.tag or "")
-        return
-
-    job.entry = entry
-    job.skill_done = True
-    # 随心配出图完成：把成品图路径补记进「最近一次配方」，/存预设 拿它抓
-    # 刚出的图当预设封面（2026-11-13）。只记第一张，抽卡配方已由 save_last
-    # 落过，这里只补 image_rel，别覆盖配方字段。
-    if job.skill == "_anima_random":
-        try:
-            from app.features.image import anima_random
-            anima_random.save_last_image(names[0])
-        except Exception:
-            log.warning("补记随心配成品图路径失败", exc_info=True)
-    # 静默出图（2026-10-16，扮演态配图）：worker **只负责把图跑出来**，投递交给
-    # 调用方——`persona.draw` 拿到文件名后由 qq_bot 走 `_deliver` 发（发送格式、
-    # 审核闸门、「开过口要重新计时」三件事都在那边）。
-    # ⚠️ 这里**不是**「照样发、只是不带 caption」：那样调用方还会再发一张，
-    # 群里一次冒出两张一模一样的图（2026-10-16 用户实测到的 bug）。
-    if job.target is None or quiet:
-        return                      # 网页侧自己从 job.entry 取
-
-    try:
-        # audit_silent（随机口令）→ _send_image 里审核拦下时**不回话**，
-        # 话术由这里统一管：重抽期间完全静默，重抽尽才回一句软话术。
-        silent = getattr(job, "audit_silent", False)
-        # 多图任务（漫画 10 格 / anima 多图 3 张）：审核提示**按批汇总**，不逐张回。
-        # 2026-10-18 用户报刷屏：一批 10 格全被拦时，群里连出 10 句一模一样的
-        # 「这张图没过审，没发出去。换个描述再试试？」——而且漫画的画面是模型
-        # 自己写的分镜，用户根本没有「换个描述」这个动作可做。
-        # 图仍然逐张过审、逐张进人工二审队列，只是不再逐张说话。
-        batch = len(names) > 1
-        quiet_audit = silent or batch
-        # notify 只在需要静默的 job 上降级——单张普通 job 的调用形态与从前完全
-        # 一致（worker 层有别的 _send_image 替身按老签名接，别无条件加参）。
-        # 每张都挂引用 + @（2026-10-30 用户拍板）：一次点单出 4 张，四张都能
-        # 顺着引用点回他那句话；QQ 会把连续的引用叠在一起显示，不算刷屏。
-        sent = sum(1 for name in names
-                   if _send_image(job.target, job.target_id, name, job.tag,
-                                  skill=job.skill or "", seed=job.seed,
-                                  prompt=job.prompt or "",
-                                  reply_to=getattr(job, "reply_to", "") or "",
-                                  at_user=getattr(job, "at_user", None),
-                                  anima_draw=getattr(job, "anima_draw", None),
-                                  **({"notify": False} if quiet_audit else {})))
-        blocked = len(names) - sent
-        if sent:
-            log.info("生图完成已发回 %s %s：%d/%d 张（编号 %s，渠道 %s，"
-                     "seed %s，耗时 %.1f 秒）",
-                     job.target, job.target_id, sent, len(names), job.tag,
-                     job.skill or "默认", job.seed, _elapsed(job))
-            # 记进账本：编号 → 提示词 + 种子。**只在真发出去之后记**——没发出去的图
-            # 不该有编号可查，否则查出来一句提示词、对方手上却没有那张图。
-            # 落盘失败也不该影响发图（image_log.save 自己吞掉异常）。
-            # seed 存的是**这一个数**：动漫渠道两段采样共用它（见
-            # generate_image 里 __SEED__ 的全局替换），查回来就够复现。
-            image_log.save(job.tag, prompt=job.prompt, file=names[0],
-                           skill=job.skill or "", target=job.target,
-                           target_id=job.target_id,
-                           seed="" if job.seed is None else job.seed)
-            # 「记就是这一张给下一轮」已于 2026-12-04 晚跟补图机制一起下线：
-            # 上一张的 prompt / skill / seed 由 `_last_job` + 生图账本提供，
-            # 不再另存一份会话槽（那份槽正是「画胡桃跑成图生图」的入口）。
-            if blocked and batch:
-                # 部分被拦：这批里发出去了几张、几张没过，一句话说完。
-                _notify_batch_blocked(job.target, job.target_id,
-                                     sent, blocked, len(names))
-        elif silent and getattr(job, "resample_fn", None) and job.retry_left > 0:
-            # 随机口令被拦 → **静默重抽**（2026-10-05 用户拍板）：图是机器人
-            # 自己推的服务，不是用户点的单，回「未过审」没道理。换一条新
-            # 提示词、掷新种子，同 job 重跑——不重新入队（不再扣额度、不占
-            # 新的并发槽，worker 线程内串行重跑没有死锁风险）。tag 保持不变。
-            job.retry_left -= 1
-            new_prompt = job.resample_fn()
-            if new_prompt:
-                from app.tools.normal import generate_image as gi
-                new_seed = random.randint(0, 2 ** 31 - 1)
-                wf = gi.build_t2i_workflow(job.skill, new_prompt, new_seed)
-                if wf is not None:
-                    log.info("随机图被审核拦下，静默重抽（剩 %d 次）%s %s",
-                             job.retry_left, job.target, job.target_id)
-                    job.workflow = wf
-                    job.prompt = new_prompt
-                    job.seed = new_seed
-                    job.error = None
-                    job.started = time.time()
-                    return process(job)
-            # 重抽拿不出新提示词 / 模板没了 → 落到下面的兜底话术
-            _notify_random_blocked(job)
-        elif silent:
-            # 重抽已尽（或拿不出新提示词）：回一句软话术，**不提审核**——
-            # 用户视角这只是机器人自己出的图没画好。
-            _notify_random_blocked(job)
-        else:
-            # 全被审核拦下了。**不当失败处理**：图确实画出来了、也通知过对方了
-            # （image_audit 自己回的那句提示），再走 _notice 就是重复报错，
-            # 而且会让额度退回去——等于给了一条「靠生成违规图刷额度」的路。
-            log.info("生图全部被审核拦下，未发回 %s %s（%d 张）",
-                     job.target, job.target_id, len(names))
-            # 多图：逐张那句被 quiet_audit 关掉了，这里补**一句**汇总。
-            # 单图不说话（allow_send 已经回过一句，重复了）。
-            if blocked and batch:
-                _notify_batch_blocked(job.target, job.target_id,
-                                     0, blocked, len(names))
-    except Exception as exc:
-        job.error = exc
-        _notice(job, stage="send")
+    return job_deliver.deliver_outputs(job, entry, _delivery_hooks())
 
 
 def _finish(job):
@@ -3712,25 +3762,25 @@ def _drain():
     就该先跑——先取本地能让那批老用例的先后关系原样保留。
     """
     while True:
-        job = _take_nowait(_COMFY) or _take_nowait(_NAI)
+        job = (_take_nowait(_COMFY) or _take_nowait(_NAI)
+               or _take_nowait(_GPU3060))
         if job is None:
             return
+        _ret = None
         try:
-            # 垫图的源图在这里传（见 `_submit_i2i_source`）。worker 那边排在
-            # wait_comfy_up 之后，这里不重复等——`_drain` 的语义就是「把它跑完」，
-            # 等待属于 worker。
             if not _submit_i2i_source(job):
                 continue
-            process(job)
+            _ret = process(job)
         finally:
-            _finish(job)
+            if _ret is not _DEFERRED_LOCAL:
+                _finish(job)
 
 
 def _reset():
     """清空两条通道的队列与计数（测试用）。不动 worker_started——测试自己把
     _ensure_worker mock 成空操作，真线程不该被这里牵起来。"""
     with _lock:
-        for chan in (_COMFY, _NAI):
+        for chan in _channels():
             chan.queue.clear()
             chan.per_session.clear()
             chan.running = []

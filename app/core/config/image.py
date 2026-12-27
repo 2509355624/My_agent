@@ -6,6 +6,9 @@ app/image_jobs.py，不在这里。
 
 import os
 
+from app.core.config.env import _env_bool, _env_list
+from app.core.config.paths import _is_test_process
+
 # ─── ComfyUI ────────────────────────────────────────
 # 没装 ComfyUI 的机器设为 false：不再注册 generate_image 工具，
 # 避免 LLM 白白尝试调用一个必然失败的工具
@@ -319,6 +322,19 @@ IMAGE_AUDIT_TIMEOUT = float(os.getenv("IMAGE_AUDIT_TIMEOUT", "30"))
 # ——别再往下砍：明细口径写不下 = 误拦变多，而误拦现在有人二审兜底
 # （见人工审核队列），比少烧几十 token 值钱得多。
 IMAGE_AUDIT_PROMPT_MAX = int(os.getenv("IMAGE_AUDIT_PROMPT_MAX", "3000"))
+
+# ─── 3060 远程算力副卡（WebSocket 长链接派单）────────────────────────────
+# 只在 5070 本机空闲不足时把白名单文生图渠道分流给 3060；未开启 / 单测进程恒关。
+REMOTE_3060_ENABLED = (_env_bool("REMOTE_3060_ENABLED", False)
+                       and not _is_test_process())
+REMOTE_3060_WS_URL = os.getenv("REMOTE_3060_WS_URL", "ws://192.168.0.127:5180/ws")
+REMOTE_3060_TOKEN = os.getenv("REMOTE_3060_TOKEN", "")
+REMOTE_3060_SKILLS = tuple(_env_list("REMOTE_3060_SKILLS") or ("miao", "anima_clear"))
+REMOTE_3060_MAX_QUEUE = int(os.getenv("REMOTE_3060_MAX_QUEUE", "2"))
+REMOTE_3060_MAX_INFLIGHT = int(os.getenv("REMOTE_3060_MAX_INFLIGHT", "2"))
+# 在 3060 内存队列里等开跑的上限（秒）；开跑后按渠道超时与下限取大者。
+REMOTE_3060_QUEUE_TIMEOUT = float(os.getenv("REMOTE_3060_QUEUE_TIMEOUT", "180"))
+REMOTE_3060_MIN_RUN_TIMEOUT = float(os.getenv("REMOTE_3060_MIN_RUN_TIMEOUT", "420"))
 
 
 __all__ = [name for name in globals()
