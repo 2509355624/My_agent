@@ -2446,5 +2446,61 @@ class RecentOutcomesTest(_Base):
         self.assertEqual(image_jobs.recent_line("group", "9"), "")
 
 
+class StaleWorkerWatchdogTest(_Base):
+    """worker 卡死时队列必须能自救。
+
+    2026-11-11 实测：image-worker 停在 `image_out._sweep → os.remove` 上
+    约 67 小时，全局唯一的串行 worker 不取新任务，`_running` 也不清空，
+    状态栏于是一直报「正在画 1 张、排队 2 张」，而 ComfyUI 的 /queue 其实
+    是空的。看门狗要能在没有新消息时（靠状态后台的心跳）也把簿记放开。
+    """
+
+    def _running_job(self, ctx=("private", "455242826"), skill="miao"):
+        job, reason = self._enqueue(ctx, skill=skill)
+        self.assertIsNone(reason)
+        taken = image_jobs._take_nowait()
+        self.assertIs(taken, job)
+        taken.started = 0.0        # 假装 epoch 就开跑了 → 必然超过硬时限
+        return taken
+
+    def test_fresh_running_is_not_touched(self):
+        job, _ = self._enqueue(("private", "9"), skill="miao")
+        taken = image_jobs._take_nowait()
+        taken.started = 9999999999.0    # 未来时刻，别误杀
+        image_jobs.reap_stale_running()
+        self.assertIs(image_jobs._running, taken)
+        self.assertFalse(taken.abandoned)
+
+    def test_stale_running_is_reaped_and_slot_freed(self):
+        job = self._running_job()
+        image_jobs.reap_stale_running()
+        self.assertIsNone(image_jobs._running)
+        self.assertTrue(job.abandoned)
+        self.assertTrue(job.done.is_set())
+        self.assertEqual(image_jobs._per_session, {})
+        # 名额放开后这个会话能再收新单
+        job2, reason = self._enqueue(("private", "455242826"), skill="miao")
+        self.assertIsNone(reason)
+        self.assertIsNotNone(job2)
+
+    def test_finish_after_reap_is_noop(self):
+        """老 worker 缓过来时不能再结一次账（名额减两遍 / 多一条假回执）。"""
+        job = self._running_job()
+        image_jobs.reap_stale_running()
+        recent_count = len(image_jobs._recent)
+        image_jobs._finish(job)
+        self.assertEqual(len(image_jobs._recent), recent_count)
+        self.assertEqual(image_jobs._per_session, {})
+        self.assertIsNone(image_jobs._running)
+
+    def test_enqueue_reaps_before_accepting_new_job(self):
+        job = self._running_job()
+        job2, reason = self._enqueue(("private", "455242826"), skill="miao")
+        self.assertIsNone(reason)
+        self.assertIsNotNone(job2)
+        self.assertTrue(job.abandoned)
+        self.assertIsNone(image_jobs._running)
+
+
 if __name__ == "__main__":
     unittest.main()

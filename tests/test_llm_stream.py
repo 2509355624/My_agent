@@ -206,6 +206,24 @@ class UsageThreadIsolationTest(unittest.TestCase):
         snap["total_tokens"] = 999999
         self.assertEqual(llm.current_usage()["total_tokens"], 100)
 
+    def test_null_miss_tokens_does_not_break_the_cache_log(self):
+        """服务端把 prompt_cache_miss_tokens 回成 null 时，日志的 %d 不能拿到 None。
+
+        2026-11-11 老进程 stderr 里刷了几百条
+        `TypeError: %d format: a real number is required, not NoneType`。
+        logging 会吞掉这个异常并打 traceback，所以「调用没抛异常」根本
+        测不出问题——得把 mock 到的格式化真正跑一遍。
+        """
+        with mock.patch.object(llm.log, "info") as info:
+            llm._record_usage({"prompt_cache_hit_tokens": 18432,
+                               "prompt_cache_miss_tokens": None})
+        self.assertTrue(info.called)
+        args = info.call_args.args
+        formatted = args[0] % args[1:]        # 修之前这里就是 TypeError
+        self.assertIn("18432", formatted)
+        self.assertIn("未命中 0", formatted)
+        self.assertEqual(llm.current_usage()["miss_tokens"], 0)
+
 
 class CallLlmStreamTest(unittest.TestCase):
     class _Resp:

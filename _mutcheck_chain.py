@@ -8,6 +8,8 @@
 背景（2026-10-29 用户拍板）：hfapi 网关（`deepseek-v4.1-flash`）做降级链
 第一优先级；火山 volc 与超算 scnet/scnet2 两家**没 token 了**，从公共链摘掉
 （「我说的是公共的部分哈」——用户私有渠道那条链不动）。
+2026-11-16 用户再指定顺序：① 中转站 hfapi ② DeepSeek 官方 ③ 小米 MiMo；
+本文件里所有硬编码的链片段已同步，否则变异会因「片段对不上原文」静默跳过。
 
 **为什么这类回归值得专门守**：把一家没额度的 provider 写回链头不会有任何
 报错——后面还有兜底，功能看着正常，只是每次请求先白撞一次 429，而 429 会被
@@ -30,21 +32,23 @@ LLM = "app/llm.py"
 ENV = ".env"
 
 # .env 里那条链（改链的变异都打在这里）
+# 2026-11-16 顺序：hfapi 中转站 → DeepSeek 官方 → 小米 MiMo
 ENV_CHAIN = ("LLM_FALLBACK_CHAIN=hfapi:deepseek-v4.1-flash,"
-             "mimo:mimo-v2.6-flash,deepseek:deepseek-flash")
+             "deepseek:deepseek-flash,mimo:mimo-v2.6-flash")
 
 
 def m_env_head_back_to_volc(files):
     """链头换回火山：每次请求先白撞一次 429，然后才轮到 hfapi。"""
     files[ENV] = files[ENV].replace(
-        "hfapi:deepseek-v4.1-flash,mimo", "volc:deepseek-v4-flash-ga-260731,mimo")
+        "hfapi:deepseek-v4.1-flash,deepseek",
+        "volc:deepseek-v4-flash-ga-260731,deepseek")
 
 
 def m_env_scnet_back(files):
     """超算塞回链尾：看着有兜底，实际是永远 429 的死项。"""
     files[ENV] = files[ENV].replace(
-        "mimo:mimo-v2.6-flash,deepseek:deepseek-flash",
-        "mimo:mimo-v2.6-flash,scnet,scnet2,deepseek:deepseek-flash")
+        "deepseek:deepseek-flash,mimo:mimo-v2.6-flash",
+        "deepseek:deepseek-flash,mimo:mimo-v2.6-flash,scnet,scnet2")
 
 
 def m_env_only_hfapi(files):
@@ -56,11 +60,12 @@ def m_env_only_hfapi(files):
 def m_env_head_wrong_model(files):
     """链头模型名少个 .1：parse_chain 照收，但请求 400，第一优先级形同虚设。"""
     files[ENV] = files[ENV].replace(
-        "hfapi:deepseek-v4.1-flash,mimo", "hfapi:deepseek-v4-flash,mimo")
+        "hfapi:deepseek-v4.1-flash,deepseek",
+        "hfapi:deepseek-v4-flash,deepseek")
 
 
 def m_drop_provider(files):
-    """PROVIDERS 里没有 hfapi：parse_chain 直接把它丢掉，链头变成 mimo。"""
+    """PROVIDERS 里没有 hfapi：parse_chain 直接把它丢掉，链头变成 deepseek。"""
     files[CONFIG] = files[CONFIG].replace('    "hfapi": {',
                                           '    "hfapi_disabled": {')
 

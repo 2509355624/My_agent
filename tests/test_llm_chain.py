@@ -345,6 +345,8 @@ class DefaultChainTest(unittest.TestCase):
     2026-10-29 用户拍板：「把这个（hfapi 网关）作为小小怪的降级链路的第一
     优先级，然后火山引擎和超算的降级链路可以去掉了，这两个没 token 了，
     我说的是公共的部分哈」。
+    2026-11-16 用户再指定顺序：① 中转站 hfapi ② DeepSeek 官方 ③ 小米 MiMo
+    （原先是 hfapi → mimo → deepseek，官方与 mimo 对调）。
 
     这条测试锁的就是那句话。它读的是**实际生效**的 `LLM_FALLBACK_CHAIN`
     ——`.env` 里有一条显式值会覆盖 `config.py` 的默认值，两边都必须长这样，
@@ -375,6 +377,18 @@ class DefaultChainTest(unittest.TestCase):
         chain = [c[0] for c in llm.parse_chain(config.LLM_FALLBACK_CHAIN)]
         self.assertIn("mimo", chain)
         self.assertIn("deepseek", chain)
+
+    def test_official_deepseek_ranks_before_mimo(self):
+        """2026-11-16 用户指定：中转站 → DeepSeek 官方 → 小米 MiMo。
+
+        只是两个兜底项对调，写反了不会有任何报错，只会静默改掉 hfapi
+        403/429 之后先走谁——所以得像链头一样锁死顺序。
+        """
+        chain = llm.parse_chain(config.LLM_FALLBACK_CHAIN)
+        self.assertEqual(chain[:3],
+                         [("hfapi", "deepseek-v4.1-flash"),
+                          ("deepseek", "deepseek-flash"),
+                          ("mimo", "mimo-v2.6-flash")])
 
     def test_hfapi_provider_is_registered(self):
         cfg = config.PROVIDERS.get("hfapi")

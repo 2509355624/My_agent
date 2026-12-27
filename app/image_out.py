@@ -55,6 +55,7 @@ import io
 import logging
 import os
 import tempfile
+import threading
 import time
 import uuid
 from urllib.parse import quote
@@ -130,7 +131,11 @@ def _out_dir():
 
 
 def _sweep(d):
-    """清掉过期的旧产物。删不掉的（正被读）跳过就是。"""
+    """清掉过期的旧产物。删不掉的（正被读）跳过就是。
+
+    ⚠️ **同步版只给测试和显式调用用**；发图链路上一律走 `_sweep_async`。
+    原因见下面那条注释——`os.remove` 在 Windows 上是可能无限阻塞的。
+    """
     cutoff = time.time() - KEEP_SECONDS
     try:
         names = os.listdir(d)
@@ -143,6 +148,52 @@ def _sweep(d):
                 os.remove(fp)
         except OSError:
             pass
+
+
+# 清扫间隔（秒）。KEEP_SECONDS 是 24 小时，六小时扫一次绰绰有余。
+SWEEP_MIN_INTERVAL = 21600
+_sweep_lock = threading.Lock()
+_sweep_last_start = 0.0
+_sweep_thread = None
+
+
+def _sweep_async(d):
+    """后台清扫旧产物，**绝不阻塞发图主链路**。
+
+    2026-11-11 抓到一次真实的 3 天卡死：image-worker 线程停在
+    `prepare_for_send → _sweep → os.remove` 上（py-spy 堆栈），Windows 的
+    DeleteFileW 被某个仍握着句柄的读取方卡住后一直不返回。worker 是全局
+    唯一的串行线程，它一停，后面所有生图任务全堵在队列里，而状态栏还照着
+    `_running` 报「正在画 1 张、排队 2 张」——用户看到的就是「队列里压根
+    没有那俩张」。
+
+    清理本来就是「顺手做最好、做不成也不影响」的活，不该和出图共用一条
+    生死线：扔到 daemon 线程里，卡住也只卡它自己。两道闸：
+    - 时间窗（6 小时）：正常情况不必每次发图都扫一遍目录；
+    - 上一个清扫线程还活着就直接跳过：万一它真卡死了，也不会一小时堆一个
+      僵尸线程出来（最多留一个 daemon 线程，不占发图链路）。
+
+    注意：`sitecustomize` 会把 `os.remove` 包一层（临时目录走原生删除），
+    但这层包装不提供超时——所以「加 timeout」这条路在这里走不通，只能隔离。
+    """
+    global _sweep_last_start, _sweep_thread
+    with _sweep_lock:
+        now = time.time()
+        if now - _sweep_last_start < SWEEP_MIN_INTERVAL:
+            return
+        if _sweep_thread is not None and _sweep_thread.is_alive():
+            return
+        _sweep_last_start = now
+
+        def _run():
+            try:
+                _sweep(d)
+            except Exception:
+                log.exception("后台清扫临时发图目录失败 %s", d)
+
+        _sweep_thread = threading.Thread(target=_run, daemon=True,
+                                         name="img-temp-sweep")
+        _sweep_thread.start()
 
 
 def _flatten(im):
@@ -184,7 +235,7 @@ def prepare_for_send(filename, fmt=DEFAULT_FORMAT):
         im.load()
 
         d = _out_dir()
-        _sweep(d)
+        _sweep_async(d)              # 后台清，别拿 os.remove 赌发图主链路
         stem = os.path.splitext(os.path.basename(str(filename)))[0] or "img"
         dst = os.path.join(d, "%s_%s.%s" % (stem, uuid.uuid4().hex[:8], fmt))
         if fmt == "png":
@@ -220,7 +271,7 @@ def save_bytes(data, ext=DEFAULT_FORMAT, stem="img"):
     删早了会发不出去。返回的路径可直接交给 qq_api.send_image。
     """
     d = _out_dir()
-    _sweep(d)
+    _sweep_async(d)              # 同上：NAI 那条也不能被清扫卡住
     dst = os.path.join(d, "%s_%s.%s" % (stem, uuid.uuid4().hex[:8], ext))
     with open(dst, "wb") as f:
         f.write(data)

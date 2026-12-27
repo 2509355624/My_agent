@@ -94,6 +94,10 @@ def snapshot(bot=None):
     # ── 生图队列 ───────────────────────────────────
     try:
         from app import image_jobs
+        # 状态后台每 1~2 秒跑一次，正好当看门狗的心跳：worker 要是卡死在
+        # process() 里（见 2026-11-11 那次 os.remove 卡三天），这里把残留的
+        # _running 摘掉并另起 worker，状态栏才不会一直报假的「正在画」。
+        image_jobs.reap_stale_running()
         jobs = image_jobs.snapshot()
     except Exception as exc:
         log.warning("读生图队列失败：%s", exc)

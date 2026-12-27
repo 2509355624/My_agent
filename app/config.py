@@ -72,10 +72,11 @@ HFAPI_MODEL = os.getenv("HFAPI_MODEL", "deepseek-v4.1-flash")
 # 调用方指定了 provider/model（管理页、agent 配置）时，那一项会排在链头，
 # 链里重复的项自动去掉——所以管理页手动切换依然优先。
 #
-# 本机 2026-10-29 起的顺序：
-#   ① hfapi 网关（`deepseek-v4.1-flash`，1M 上下文 + 原生多模态）→
-#   ② 小米 mimo（按量兜底）→
-#   ③ deepseek 官方（最后保底）。
+# 本机 2026-11-16 起用户指定的顺序：
+#   ① 中转站 hfapi 网关（`deepseek-v4.1-flash`，1M 上下文 + 原生多模态）→
+#   ② DeepSeek 官方（`deepseek-flash`，api.deepseek.com，实测可用且支持读图）→
+#   ③ 小米 mimo（最后按量兜底）。
+# 原先是 hfapi → mimo → deepseek；用户要求把官方提到第二级、mimo 降到最后。
 #
 # **火山 volc 与超算 scnet / scnet2 已经从链里摘掉**（2026-10-29 用户：
 # 「火山引擎和超算的降级链路可以去掉了，这两个没 token 了」）。它们仍然留在
@@ -88,8 +89,8 @@ HFAPI_MODEL = os.getenv("HFAPI_MODEL", "deepseek-v4.1-flash")
 LLM_FALLBACK_CHAIN = os.getenv(
     "LLM_FALLBACK_CHAIN",
     "hfapi:deepseek-v4.1-flash,"
-    "mimo:mimo-v2.6-flash,"
-    "deepseek:deepseek-flash")
+    "deepseek:deepseek-flash,"
+    "mimo:mimo-v2.6-flash")
 
 # 单次尝试的超时。流式下这是「两块数据之间的最大间隔」而不是总时长——
 # 60 秒一个字节都没回就认为卡死，换下一个候选。原先默认 600 秒等于不切。
@@ -498,6 +499,9 @@ IMAGE_GEN_TIMEOUT = int(os.getenv("IMAGE_GEN_TIMEOUT", "180"))
 SKILL_TIMEOUTS = {
     "miao": int(os.getenv("IMAGE_GEN_TIMEOUT_MIAO", "420")),
     "anima_lines": int(os.getenv("IMAGE_GEN_TIMEOUT_ANIMA_LINES", "420")),
+    # rs35（MOSS-Image INT8 底模 + W4A8 CLIP + 7 个前向 patch LoRA）在 6GB 显存上
+    # 冷启动要换入约 12GB 权重、单张耗时高于 miao 的 253s，默认给 600s 余量。
+    "rs35": int(os.getenv("IMAGE_GEN_TIMEOUT_RS35", "600")),
 }
 
 # ─── 按**前缀**覆盖（同一尺寸档的 4 个画风共用一个值）───────────

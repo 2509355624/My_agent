@@ -139,6 +139,13 @@ MAX_HEAVY_IN_QUEUE = 3
 # 单张图从「真正开跑」到出图的时限（秒）。到点还没出图就中断它、让下一个上。
 TASK_TIMEOUT = IMAGE_GEN_TIMEOUT
 
+# 「整张图收尾」的硬宽限（秒），加在 image_timeout(skill) 之上。wait_done
+# 只管「ComfyUI 出没出图」，后面的重编码 / 审核 / QQ 投递不在它的时限里；
+# 这些步骤一旦卡死（2026-11-11 实测：os.remove 被文件句柄卡住，worker 停了
+# 三天），全局唯一的串行 worker 就再也不取新任务，状态栏还会照着残留的
+# _running 一直报「正在画 1 张」。看门狗见 `reap_stale_running()`。
+TASK_HARD_GRACE = 300
+
 # 轮询间隔（秒）
 POLL_INTERVAL = 2
 
@@ -267,6 +274,9 @@ class Job:
         # 只有它为真、且最后**没出图**，_finish 才退还一个名额。默认 False：
         # 网页端和群聊都不扣，测试里手搓的 Job 也不扣。
         self.quota_charged = False
+        # 看门狗判定这张卡死后置 True：老 worker 万一缓过来，_finish 不许
+        # 再动簿记（名额 / 回执已经由看门狗结清了），并直接退出线程。
+        self.abandoned = False
         self.done = threading.Event()
 
     def wait(self, poll=POLL_INTERVAL):
@@ -532,6 +542,8 @@ def enqueue(target, target_id, workflow, skill=None, nai_i2i=None, prompt=None,
     那个已经填好的数），不传就是没种子、caption 上不多那段。
     """
     global _seq
+    # 有人新点单时先看一眼上一张是不是卡死了——卡死就先放开队列再收新单。
+    reap_stale_running()
     key = _key(target, target_id)
     weight = skill_priority(skill)
     with _lock:
@@ -674,6 +686,10 @@ def _worker():
             log.exception("生图任务处理时抛异常 %s %s", job.target, job.target_id)
         finally:
             _finish(job)
+        # 看门狗已经把这张判定为卡死、另起了 worker：老线程缓过来就到此为止，
+        # 别再回 _take() 和新 worker 抢同一条队列（见 reap_stale_running）。
+        if getattr(job, "abandoned", False) is True:
+            return
         # 每跑完一张看一眼内存——ComfyUI 的常驻内存是按张涨的（见
         # _maybe_restart_for_ram）。放在这里而不是 _take 之前：_take 会阻塞
         # 等新任务，在那儿检查就变成每秒一次了。
@@ -1005,6 +1021,11 @@ def process(job):
 def _finish(job):
     """还名额、清 _running、唤醒等结果的网页侧。失败路径也一定要走到。"""
     global _running, _heavy_done_at
+    if getattr(job, "abandoned", False) is True:
+        # 看门狗已经结清了名额 / 回执 / _running，老 worker 不能再动一次，
+        # 否则 _per_session 会被减两遍、_recent 里多一条假的失败回执。
+        job.done.set()
+        return
     refund = False
     with _lock:
         key = _key(job.target, job.target_id)
@@ -1045,6 +1066,78 @@ def _finish(job):
         log.info("这张没出图，退还私聊额度：%s 今日已用 %d 张",
                  job.target_id, left)
     job.done.set()
+
+
+def reap_stale_running():
+    """看门狗：把「跑过头」的那张摘掉，另起一个 worker 让队列继续走。
+
+    worker 是**全局唯一**的串行线程，它卡在 process() 里不退，`_running`
+    就永远不为空：后面所有任务堵在队列里，状态栏（comfy_status.queue_line）
+    还会一直照着这个残留值报「正在画 1 张、排队 N 张」。2026-11-11 那次
+    卡了约 67 小时，用户看到的就是「队列里压根没有那俩张，你在干什么」。
+
+    判据用 `job.started`（process 一进来就打）而不是 `created`（入队时刻），
+    免得把「排队排了很久、刚开跑」的正常任务误杀；时限 =
+    `image_timeout(skill) + TASK_HARD_GRACE`，覆盖重编码 / 审核 / 发图。
+    miao 420+300=720s、anima 180+300=480s，都远宽于实测耗时。
+
+    调用点：`qq_status.snapshot()`（状态后台每 1~2 秒一次，是现成的心跳）
+    和 `enqueue()`（有人新点单时先查一遍）。两处都幂等：没超时直接返回。
+
+    ⚠️ 老 worker 线程**杀不掉**（Python 没有安全的强杀）。这里做的是把队列
+    簿记放开、重新拉一个 worker；老线程万一缓过来，会因为 `job.abandoned`
+    在 `_finish` 里早退并退出循环，不会和新 worker 抢任务。
+    """
+    global _running, _worker_started
+    job = None
+    refund = False
+    with _lock:
+        cur = _running
+        if cur is None:
+            return
+        # 用 `is not None` 而不是 `or`：started 可能是 0.0（测试里手搓的
+        # 假时刻），`or` 会把它当假值、退回 created，看门狗就永远不触发。
+        started = cur.started if cur.started is not None else cur.created
+        limit = image_timeout(cur.skill) + TASK_HARD_GRACE
+        if time.time() - started < limit:
+            return
+        cur.abandoned = True
+        _running = None
+        key = _key(cur.target, cur.target_id)
+        n = _per_session.get(key, 0) - 1
+        if n > 0:
+            _per_session[key] = n
+        else:
+            _per_session.pop(key, None)
+        _recent.append({
+            "target": cur.target,
+            "target_id": cur.target_id,
+            "skill": cur.skill or "",
+            "ok": False,
+            "err": "worker 卡死超过 %ds，被看门狗摘掉" % int(limit),
+            "ts": time.time(),
+        })
+        refund = bool(cur.quota_charged)
+        # 允许新 worker 被拉起（老那个已经不算数了）
+        _worker_started = False
+        job = cur
+
+    log.error("生图任务 %s 卡死（%s %s，渠道 %s，已跑 %.0f 秒 > 硬时限 "
+              "%d 秒）：放开队列并另起 worker",
+              job.tag, job.target, job.target_id, job.skill or "默认",
+              time.time() - (job.started or job.created),
+              image_timeout(job.skill) + TASK_HARD_GRACE)
+    if refund:
+        try:
+            from app import image_quota
+            left = image_quota.refund(job.target_id)
+            log.info("卡死任务退还私聊额度：%s 今日已用 %d 张",
+                     job.target_id, left)
+        except Exception:
+            log.exception("卡死任务退额度失败 %s", job.target_id)
+    _wake.set()
+    _ensure_worker()
+    job.done.set()                 # 网页侧 wait() 别一直挂着
 
 
 def _drain():

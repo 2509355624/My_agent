@@ -28,6 +28,15 @@ from app.config import (PROVIDERS, VISION_MAX_EDGE, VISION_MODEL,
 
 log = logging.getLogger("vision")
 
+# 中转站/上游网关的审核拒答文案（2026-12-21）。拒答不是 HTTP 报错，而是把
+# 一句英文直接当正文返回；命中就按识图失败抛异常，绝不能把它当成图片描述
+# 拼进用户消息、落进 history。
+_GATEWAY_REFUSAL_RE = re.compile(
+    r"Inappropriate\s+input/output\s+rejected\s+for\s+security\s+reasons"
+    r"|The\s+request\s+was\s+rejected\s+because\s+it\s+was\s+considered\s+high\s+risk",
+    re.IGNORECASE,
+)
+
 # 下载图片与调识图接口都不走本机系统代理：本机常驻 Clash 类工具会把代理写进
 # 注册表，代理进程一换端口或被杀，这两个出网口就全挂——图生图取图失败、识图
 # 失败都是它引起的（2026-09-26 实撞：ProxyError 指向没人监听的 65532）。
@@ -463,4 +472,8 @@ def _vision_post(url, headers, payload, timeout, pid="", model=""):
     # 故意不带 `[llm]` 前缀——那个前缀的语义是「一行 = 一次模型调用」，
     # 补一行完成日志不该让它变成两行。
     log.info("识图完成 %.1fs（%d 字）", time.monotonic() - started, len(text))
+    # 网关拒答当正文返回：按失败处理，让 describe 走换渠道/兜底逻辑。
+    if _GATEWAY_REFUSAL_RE.search(text):
+        raise RuntimeError("识图被上游拒答（耗时 %.1fs，%d 字）"
+                           % (time.monotonic() - started, len(text)))
     return text

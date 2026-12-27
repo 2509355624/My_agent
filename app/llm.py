@@ -313,8 +313,11 @@ def _record_usage(usage, elapsed=None, provider="", model="", channel=None):
         pass
     if rate < 0.5:
         mark += "  ⚠冷调用"
+    # hit / miss 服务端可能回成 null（hfapi 偶发），%d 吃到 None 会抛
+    # TypeError；logging 自己吞掉异常、往 stderr 刷 traceback，不影响记账，
+    # 但日志里那一整条 [cache] 行就没了。统一按 0 兜底再交给格式化。
     log.info("[cache] 命中 %d / %d tokens = %.1f%% (未命中 %d)%s%s",
-             hit, total, rate * 100, miss, tail, mark)
+             hit or 0, total, rate * 100, miss or 0, tail, mark)
 
     try:
         from app import usage as usage_stats

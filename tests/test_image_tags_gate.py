@@ -168,6 +168,22 @@ class DsmlParsingTest(unittest.TestCase):
         """剥块后不能把 DSML 标签留在正文里发给用户。"""
         self.assertEqual(agent._strip_tool_blocks(self.FULL).strip(), "")
 
+    def test_accepts_single_fullwidth_pipe(self):
+        """实测 2026-12-22：模型吐过单竖线版本，此前不匹配被当正文发给用户。"""
+        LT, GT = chr(60), chr(62)
+        raw = (LT + "｜DSML｜ calls" + GT + "\n"
+               + LT + '｜DSML｜ invoke name="search_tags"' + GT + "\n"
+               + LT + '｜DSML｜ parameter name="query" string="true"' + GT
+               + "blue hair"
+               + LT + "/｜DSML｜ parameter" + GT + "\n"
+               + LT + "/｜DSML｜ invoke" + GT + "\n"
+               + LT + "/｜DSML｜ calls" + GT)
+        got = agent.parse_tool_calls(raw)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["name"], "search_tags")
+        self.assertEqual(got[0]["args"]["query"], "blue hair")
+        self.assertEqual(agent._strip_tool_blocks(raw).strip(), "")
+
     def test_plain_text_is_untouched(self):
         self.assertEqual(agent._strip_tool_blocks("今天天气不错"), "今天天气不错")
         self.assertEqual(agent.parse_tool_calls("今天天气不错"), [])

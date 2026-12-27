@@ -28,6 +28,12 @@ if not exist "%PY%" (
     exit /b 1
 )
 
+echo [1/2] 清理旧的 QQ 适配层进程
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ts = Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' -and $_.CommandLine -match '(^|\s)-m\s+app\.qq_bot(\s|$)' }; if ($ts) { foreach ($t in $ts) { Write-Host ('      结束旧进程 PID ' + $t.ProcessId); Stop-Process -Id $t.ProcessId -Force -ErrorAction SilentlyContinue } } else { Write-Host '      没有旧进程' }"
+ping -n 2 127.0.0.1 >nul
+echo [2/2] 启动 QQ 适配层
+echo.
+
 %PY% -m app.qq_bot
 set "RC=%ERRORLEVEL%"
 
@@ -35,7 +41,7 @@ echo.
 echo [进程已退出] 退出码 %RC%
 if not "%RC%"=="0" echo              ^(非 0 说明启动或运行出错，看上面的日志^)
 echo.
-echo   提示: 若提示「已有实例在运行」，说明旧进程还在，请用
-echo         一键启动QQ机器人.bat 重启（它会先清理旧进程）。
+echo   提示: 本脚本启动前会自动结束旧的 QQ 适配层进程；
+echo         要整套重启（网页端 + 协议端 + 本适配层），请用 一键启动全部.bat。
 echo.
 pause

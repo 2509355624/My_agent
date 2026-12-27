@@ -65,7 +65,9 @@ _XML_PARAM_RE = re.compile(
     re.DOTALL | re.IGNORECASE)
 
 
-_DSML_TAG_RE = re.compile(r"<(/)?[｜|]{2}\s*DSML\s*[｜|]{2}\s*([^>]*)>", re.IGNORECASE)
+# 竖线允许 1~2 个：DeepSeek 正常吐双竖线 `｜｜`，实测也出现过单竖线版本
+# （2026-12-22，private_3972249400：4709 字单竖线 DSML 因不匹配被当正文发给用户）。
+_DSML_TAG_RE = re.compile(r"<(/)?[｜|]{1,2}\s*DSML\s*[｜|]{1,2}\s*([^>]*)>", re.IGNORECASE)
 
 
 def _normalize_dsml(text):
@@ -302,6 +304,113 @@ def _iter_name_args_tool_calls(text):
             yield om.start(), seg_end, name, a if isinstance(a, dict) else {}
 
 
+# ── 标准 tool_call XML：裸工具名开标签（2026-11-16 补）──────────────
+# 模型按训练时的**标准 tool call 模板**输出时，开标签是裸工具名
+# `<search_tags>`，而不是本项目私有的 `[[TOOL:search_tags]]`、也不是
+# Anthropic 式 `<function=search_tags>`：
+#
+#   <tool_call><search_tags><parameter=limit>5</parameter>
+#   <parameter=mode>en</parameter><parameter=query>nunnally</parameter>
+#   </function></tool_call>
+#
+# 闭合标签还常混写（`</function></tool_call>`、`</search_tags>`、甚至残缺的
+# `</search>`），因为模型把两套模板拼在一起吐了。这**不是模型没按格式来**，
+# 是它用了行业通用格式、而老解析器三条路都走不通：
+#   _iter_tool_tags 要 `]]`；_iter_xml_tool_calls 只认 `<function=`/`<invoke`；
+#   _iter_name_args_tool_calls 只认 `name:` / 纯 JSON。
+# 结果整块 XML 连着提示词被当正文发进聊天。2026-11-16 日志里 5 次
+# 「发送 -> …<tool_call>」，所在轮次全是 `工具=-`（mimo-v2.6-flash）。
+#
+# 同一家族还有把项目私有 JSON 参数套进标准壳的写法，
+# 如 `<tool_call><TOOL:web_search>{"query": "…"}[[/TOOL]]` —— `<TOOL:…>` 以
+# `>` 而非 `]]` 收尾，TOOL_TAG_RE 同样匹配不上，一并在这里收。
+_NAMED_OPEN_RE = re.compile(r'<\s*tool_calls?\s*>', re.IGNORECASE)
+_NAMED_TAG_RE = re.compile(
+    r'\s*<\s*(?:(TOOL)\s*:\s*)?([A-Za-z_]\w*)\s*>', re.IGNORECASE)
+# 尾部一串闭合标签：模型会把它们乱组合，还有 </search> 这种残缺闭合。
+# 只在紧邻参数区之后连续吃，遇到正文（中文/普通字符）自然停下。
+_NAMED_CLOSE_RE = re.compile(
+    r'\s*(?:'
+    r'<\s*/\s*(?:function|invoke|tool_calls?)\s*>'
+    r'|\[\[\s*/\s*TOOL\s*\]\]'
+    r'|<\s*/\s*[A-Za-z_]\w*\s*>'
+    r')', re.IGNORECASE)
+
+
+def _iter_named_tool_calls(text):
+    """产出 (start, end, name, args)：标准 `<tool_call>` + 裸工具名 XML 调用。
+
+    按 `<tool_call>` 开标签切段（模型常只开不闭，连着写六个），不依赖成对
+    标签。裸名必须命中注册表才认，避免把正文里的 `<b>` 之类误判成工具；
+    带 `TOOL:` 前缀时沿用 _iter_tool_tags 的规矩保留，交给执行层报「未知工具」。
+    """
+    if not text or "<tool_call" not in text.lower():
+        return
+    known = _known_tool_names()
+    lower_map = {n.lower(): n for n in known}
+    opens = list(_NAMED_OPEN_RE.finditer(text))
+    for i, om in enumerate(opens):
+        seg_end = opens[i + 1].start() if i + 1 < len(opens) else len(text)
+        tm = _NAMED_TAG_RE.match(text, om.end())
+        if not tm:
+            continue
+        raw = tm.group(2)
+        has_prefix = tm.group(1) is not None
+        if raw in known:
+            name = raw
+        elif raw.lower() in lower_map:
+            name = lower_map[raw.lower()]
+        elif has_prefix:
+            name = raw
+        else:
+            continue
+
+        # 参数两族：紧跟的 {json}，或一串 <parameter=k>v</parameter>
+        args = {}
+        end = tm.end()
+        rest = text[end:seg_end]
+        lead = len(rest) - len(rest.lstrip())
+        if rest.lstrip().startswith("{"):
+            got = _braces_at(rest.lstrip())
+            if got:
+                try:
+                    obj = json.loads(got)
+                    if isinstance(obj, dict):
+                        args = obj
+                except json.JSONDecodeError:
+                    pass
+                end += lead + len(got)
+        else:
+            # finditer 限定在本段内，参数不会串到下一个 <tool_call> 调用
+            for pm in _XML_PARAM_RE.finditer(text, end, seg_end):
+                args[pm.group(1)] = pm.group(2).strip()
+                end = pm.end()
+
+        # 吃掉尾部闭合标签串，保证剥块后一个标签都不剩
+        while True:
+            cm = _NAMED_CLOSE_RE.match(text, end, seg_end)
+            if not cm:
+                break
+            end = cm.end()
+        yield om.start(), end, name, args
+
+
+def _strip_named_xml_blocks(text):
+    """剥掉标准 tool_call + 裸工具名的 XML 工具块（含壳与尾部闭合标签）。"""
+    spans = [(s, e) for s, e, _n, _a in _iter_named_tool_calls(text)]
+    if not spans:
+        return text
+    parts = []
+    pos = 0
+    for start, end in spans:
+        if start < pos:            # 与前一块重叠，跳过
+            continue
+        parts.append(text[pos:start])
+        pos = end
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
 def _strip_name_args_blocks(text):
     """去掉 `<tool_call>name: x + arguments: {json}</tool_call>` 整块。"""
     spans = [(s, e) for s, e, _n, _a in _iter_name_args_tool_calls(text)]
@@ -328,6 +437,8 @@ def parse_tool_calls(text):
     - <function=name><parameter=k>v</parameter></function>   （Anthropic 式 XML）
     - <｜｜DSML｜｜ invoke name="x">…（DeepSeek DSML，见 _normalize_dsml）
     - <tool_call>name: x / arguments: {json}</tool_call>（见 _iter_name_args_tool_calls）
+    - <tool_call><name><parameter=k>v</parameter></function></tool_call>
+      （标准 tool call XML，裸工具名开标签，见 _iter_named_tool_calls）
     """
     text = _normalize_dsml(text)
     found = []
@@ -358,10 +469,12 @@ def parse_tool_calls(text):
         except json.JSONDecodeError:
             args = {"raw": args_str}
         found.append((m.start(), {"name": name, "args": args}))
-    # 两族混在一段回复里时，按出现位置排，保持模型的原意顺序
+    # 各家族混在一段回复里时，按出现位置排，保持模型的原意顺序
     for start, _end, name, args in _iter_xml_tool_calls(text):
         found.append((start, {"name": name, "args": args}))
     for start, _end, name, args in _iter_name_args_tool_calls(text):
+        found.append((start, {"name": name, "args": args}))
+    for start, _end, name, args in _iter_named_tool_calls(text):
         found.append((start, {"name": name, "args": args}))
     found.sort(key=lambda p: p[0])
     return [call for _pos, call in found]
@@ -427,14 +540,16 @@ def _strip_xml_tool_blocks(text):
 def _strip_tool_blocks(text):
     """去掉回复中的所有工具调用块（含参数），只保留正文。
 
-    两族依次过：`[[TOOL:...]]` 家族沿用原来那套精确界定，Anthropic 式 XML
-    家族（见 _iter_xml_tool_calls）另走一遍。分两遍而不是揉在一起，是为了
-    完全不改动已经在跑的方括号逻辑。
+    各家族依次过：`[[TOOL:...]]` 沿用原来那套精确界定，Anthropic 式 XML
+    （_iter_xml_tool_calls）、标准 tool_call 裸工具名 XML
+    （_iter_named_tool_calls）、`<tool_call>name:/json`（_iter_name_args_tool_calls）
+    各走一遍。分层而不是揉在一起，是为了完全不改动已经在跑的方括号逻辑。
 
     DSML 先归一成 XML 再剥（见 _normalize_dsml）——否则那堆
     `<｜｜DSML｜｜ …>` 会被原样留在正文里发给用户。"""
-    return _strip_name_args_blocks(_strip_xml_tool_blocks(
-        _strip_bracket_tool_blocks(_normalize_dsml(text))))
+    return _strip_name_args_blocks(_strip_named_xml_blocks(
+        _strip_xml_tool_blocks(_strip_bracket_tool_blocks(
+            _normalize_dsml(text)))))
 
 
 # ─── 生图空头承诺守卫 ────────────────────────────────
@@ -745,6 +860,24 @@ _VISION_BLIND_RE = re.compile(
     r"|没有可解析的图片"
     r"|请(?:你)?重新(?:上传|发送)(?:一下)?(?:这张)?图片")
 
+# 中转站/上游网关的内容审核拒答（2026-12-21）。
+#
+# 拒答不是 HTTP 报错，而是把一句英文直接塞进正常正文（有时从工具调用中间
+# 截断，例如 `... invoke name="search_tagsInappropriate input/output ...`）。
+# 实测原文：
+#   Inappropriate input/output rejected for security reasons    （hfapi 中转站，对话）
+#   The request was rejected because it was considered high risk（识图/对话）
+#
+# 命中后绝不能当正式回复写进 history：否则后续每轮都带着它，模型会顺着拒答，
+# 甚至在下次回复里自己引用这串英文。agent 循环里第一次命中丢弃并换降级链
+# 下一家（deepseek 官方）重试，第二次仍命中就回 _GATEWAY_REFUSAL_REPLY。
+_GATEWAY_REFUSAL_RE = re.compile(
+    r"Inappropriate\s+input/output\s+rejected\s+for\s+security\s+reasons"
+    r"|The\s+request\s+was\s+rejected\s+because\s+it\s+was\s+considered\s+high\s+risk",
+    re.IGNORECASE,
+)
+_GATEWAY_REFUSAL_REPLY = "刚才那条描述有问题，换个说法重新试试"
+
 # 「识图模型看到了，但按内容政策拒绝描述」的判据（2026-10-01）。
 #
 # 与 _VISION_BLIND_RE 是两回事：那条抓「自称看不到图」，这条抓「拒绝描述」。
@@ -774,6 +907,10 @@ _VISION_REFUSE_RE = re.compile(
     #      所以必须把「如果你…」限死在拒绝收尾的那几个搭配上。
     r"|如果你(?:有(?:其他)?合规的图片|有其他问题|需要[，,]?(?:我|可以))"
     r"|我还没有学会回答"
+    # 中转站/上游网关的英文审核拒答（2026-12-21），同上：整句剥掉，
+    # 剥完没剩就退回 _VISION_FAIL_NOTE，别把它当「识别结果」存进用户消息。
+    r"|Inappropriate\s+input/output\s+rejected\s+for\s+security\s+reasons"
+    r"|The\s+request\s+was\s+rejected\s+because\s+it\s+was\s+considered\s+high\s+risk"
 )
 
 # 按中文句末标点切句（保留标点）。用于剥离拒绝话术，见 _vision_usable。
@@ -1124,6 +1261,12 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
     aborted = False
     # 空回复重试计数：每次 run_agent_stream（一条用户消息）最多换模型重试一次。
     empty_retries = 0
+    # 中转站拒答重试计数（2026-12-21）：流里出现网关审核拒答文案时，整条丢弃
+    # （不 append、不出流、不落盘），按降级链换下一家重发本轮，只重试一次；
+    # 仍拒答就回 _GATEWAY_REFUSAL_REPLY 结束本轮。见 _GATEWAY_REFUSAL_RE。
+    refusal_retries = 0
+    # 拒答重试时要绕开私有渠道，真正切到公共降级链下一家（deepseek 官方）。
+    llm_private_chain = private_chain
     # 生图空头承诺守卫的状态（见 _looks_like_image_promise 的注释）：
     # image_tool_used 记录本轮有没有真调过 generate_image；image_nudged 保证
     # 「退回重来」最多一次，不会无限拦。
@@ -1210,7 +1353,7 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
             reasoning_chars = 0
             for kind, text in call_llm_stream(llm_history, provider=provider,
                                               model=model, cancel_event=cancel_event,
-                                              private_chain=private_chain):
+                                              private_chain=llm_private_chain):
                 if kind == "reasoning":
                     reasoning_chars += len(text)
                     yield {"type": "reasoning", "content": text}
@@ -1241,6 +1384,33 @@ def run_agent_stream(user_input, history, provider=None, model=None, pre_tool_re
                 else:
                     log.warning("[llm-empty] 空回复（reasoning=%d字 finish=%s）→ 链上无备选，原模型重试",
                                 reasoning_chars, meta.get("finish_reason"))
+                continue
+
+            # 中转站拒答守卫（2026-12-21）：
+            # 网关审核拒答以英文文案混在正文里到达（见 _GATEWAY_REFUSAL_RE）。
+            # 此刻 reply 刚收完、还没 append 也没出流，直接整条丢弃：
+            # 不进 history、不落盘、不让用户看到拒答原文。
+            # 第一次命中去掉私有渠道，按降级链切到下一家（通常是 deepseek
+            # 官方）重发本轮；第二次仍命中的话就回固定提示语并收尾。
+            if _GATEWAY_REFUSAL_RE.search(reply):
+                log.warning("[llm-refusal] 中转站拒答（第 %d 次，%d 字）%r",
+                            refusal_retries + 1, len(reply), reply[:80])
+                if refusal_retries >= 1:
+                    final_emitted = True
+                    history.append({"role": "assistant",
+                                    "content": _GATEWAY_REFUSAL_REPLY})
+                    yield {"type": "assistant",
+                           "content": _GATEWAY_REFUSAL_REPLY}
+                    break
+                refusal_retries += 1
+                cands = candidates(provider, model)
+                if len(cands) > 1:
+                    provider, model = cands[1]
+                    llm_private_chain = None
+                    log.warning("[llm-refusal] 丢弃拒答 → 换 %s/%s 重试",
+                                provider, model)
+                else:
+                    log.warning("[llm-refusal] 丢弃拒答 → 链上无备选，原模型重试")
                 continue
 
             history.append({"role": "assistant", "content": reply})

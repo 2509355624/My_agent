@@ -320,6 +320,59 @@ class AgentLoopTest(unittest.TestCase):
         texts = [e["content"] for e in events if e["type"] == "assistant"]
         self.assertEqual(texts, ["好"])
 
+    # ─── 中转站拒答守卫（2026-12-21）────────────────────
+    # 网关审核拒答以英文文案混在正文里到达（不是 HTTP 报错）。命中后整条丢弃，
+    # 不进 history；第一次换降级链下一家重试，第二次仍命中回固定提示语。
+
+    def test_refusal_retries_with_next_candidate_and_drops_refusal(self):
+        fake = self._patch_llm([
+            "<｜｜ invoke name=\"search_tagsInappropriate input/output "
+            "rejected for security reasons",
+            "好的，重跑一版。",
+        ])
+        p = mock.patch.object(agent, "candidates",
+                              return_value=[("hfapi", "deepseek-1214"),
+                                            ("deepseek", "deepseek-flash")])
+        p.start()
+        self.addCleanup(p.stop)
+        events = self._collect("重跑一次", provider="hfapi",
+                               model="deepseek-1214",
+                               private_chain=[{"platform": "hfapi"}])
+        self.assertEqual(fake.calls, 2)
+        self.assertEqual(fake.seen_kwargs[0].get("provider"), "hfapi")
+        self.assertEqual(fake.seen_kwargs[1].get("provider"), "deepseek")
+        self.assertEqual(fake.seen_kwargs[1].get("model"), "deepseek-flash")
+        # 重试要绕开私有渠道，不能又回到同一家
+        self.assertIsNone(fake.seen_kwargs[1].get("private_chain"))
+        self.assertEqual([e["type"] for e in events], ["user", "assistant"])
+        self.assertEqual(events[-1]["content"], "好的，重跑一版。")
+        all_text = json.dumps(self.history, ensure_ascii=False)
+        self.assertNotIn("rejected for security reasons", all_text)
+        self.assertNotIn("search_tags", all_text)
+        self.assertEqual([m["role"] for m in self.history],
+                         ["user", "assistant"])
+
+    def test_refusal_twice_replies_fallback_and_stores_only_fallback(self):
+        fake = self._patch_llm([
+            "The request was rejected because it was considered high risk",
+            "The request was rejected because it was considered high risk",
+        ])
+        p = mock.patch.object(agent, "candidates",
+                              return_value=[("hfapi", "m1"),
+                                            ("deepseek", "m2")])
+        p.start()
+        self.addCleanup(p.stop)
+        events = self._collect("改一下", provider="hfapi", model="m1")
+        self.assertEqual(fake.calls, 2)
+        texts = [e["content"] for e in events if e["type"] == "assistant"]
+        self.assertEqual(texts, ["刚才那条描述有问题，换个说法重新试试"])
+        self.assertEqual([m["role"] for m in self.history],
+                         ["user", "assistant"])
+        self.assertEqual(self.history[-1]["content"],
+                         "刚才那条描述有问题，换个说法重新试试")
+        all_text = json.dumps(self.history, ensure_ascii=False)
+        self.assertNotIn("high risk", all_text)
+
     def test_status_bar_appended_at_tail_not_front(self):
         fake = self._patch_llm(["ok"])
         self.history.append({"role": "system", "content": "stable prompt"})

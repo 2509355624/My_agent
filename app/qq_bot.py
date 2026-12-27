@@ -1086,7 +1086,11 @@ class SessionRunner:
         # ——模型会看到一个自己根本没有的工具名，然后去调它。这正是「人设里
         # 不能出现白名单外工具名」那个坑的代码版。
         try:
-            from app import agents as agent_store
+            # ⚠️ 别在这里 `from app import agents as agent_store`：本函数
+            # （_run_turn）从头到尾用的是**模块级**的那个 agent_store，
+            # 函数内任何一处局部 import 都会让 Python 把整段的
+            # agent_store 判成局部变量，996/1023 行就 UnboundLocalError
+            # （2026-11-11 实测：视觉判定和私有渠道每轮都静默失败）。
             if agent_store.allows_tool(QQ_AGENT_ID, "send_sticker"):
                 from app import stickers
                 menu = stickers.catalog(QQ_AGENT_ID)
@@ -1595,7 +1599,8 @@ def main():
         return
     if not _acquire_single_instance():
         log.error("已有 QQ 适配层在运行，本次退出。"
-                  "要重启请先结束旧进程，或改用 一键启动QQ机器人.bat")
+                  "要重启请重新运行 启动QQ机器人.bat"
+                  "（它会先结束旧进程），或使用 一键启动全部.bat 重启整套。")
         return
     try:
         asyncio.run(QQBot().run())
