@@ -68,7 +68,7 @@
     --border:rgba(255,255,255,.11);
     --text:#e8eaf0; --dim:#9aa1b2; --mute:#6b7280;
     --accent:#c084fc; --accent2:#38bdf8; --success:#4ade80; --error:#f87171;
-    --r:18px;
+    --r:18px; --header-h:48px;
     --glass:linear-gradient(160deg,rgba(255,255,255,.085),rgba(255,255,255,.045));
   }
   html,body{min-height:100%;background:var(--bg);color:var(--text);
@@ -83,7 +83,7 @@
   }
   .wrap{max-width:960px;margin:0 auto;padding:20px 16px calc(44px + env(safe-area-inset-bottom));}
   header{display:flex;align-items:center;gap:10px;margin:-20px -16px 4px;
-    padding:14px 16px;position:sticky;top:0;z-index:50;
+    padding:14px 16px;min-height:var(--header-h);position:sticky;top:0;z-index:50;
     background:rgba(8,9,13,.72);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);
     border-bottom:1px solid var(--border);}
   header .back{margin-left:auto;color:var(--dim);font-size:12px;text-decoration:none;}
@@ -129,6 +129,16 @@
     background:rgba(192,132,252,.16);}
   .gchip.on .gc{color:var(--accent);}
   html[data-theme="light"] .gchip.on{background:rgba(124,58,237,.12);}
+
+  /* 分类胶囊条吸顶：下滑翻几十张渠道时分组条不跟着滚走（X5 已支持 sticky，
+     顶部 header 线上就在用）。背景必须不透明，否则网格卡片从半透明条下透出。
+     主页面条贴在吸顶 header 下缘；全屏渠道层是独立滚动容器，条贴层顶。 */
+  #gChips{position:sticky;top:var(--header-h);z-index:30;background:#0b0d13;}
+  #chanChips{position:sticky;top:0;z-index:30;background:#0b0d13;}
+  html[data-theme="light"] #gChips,
+  html[data-theme="light"] #chanChips{background:#f2f4fa;}
+  /* 全屏渠道层顶栏不吸顶：它只是一层内标题，吸着会挡住下面的渠道卡片。 */
+  .fullmask header{position:static;margin:0 0 4px;}
 
   /* 卡片网格 */
   .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));
@@ -350,8 +360,8 @@
 
   :root{--cloth:#c084fc;--pose:#fb923c;--scene:#38bdf8;--feat:#9aa1b2;}
   html[data-theme="light"]{--cloth:#7c3aed;--pose:#ea580c;--scene:#0284c7;--feat:#64748b;}
-  .gbar{display:flex;align-items:center;flex-wrap:wrap;margin-bottom:10px;}
-  .gbar > * + *{margin-left:8px;}
+  .gbar{display:flex;align-items:center;flex-wrap:wrap;margin-bottom:10px;gap:12px;}
+  .gbar > * + *{margin-left:12px;}
   .nsw{display:flex;align-items:center;padding:7px 12px;border-radius:99px;
     background:var(--input);border:1px solid var(--border);font-size:12.5px;
     color:var(--dim);cursor:pointer;user-select:none;transition:.15s;}
@@ -365,10 +375,11 @@
   html[data-theme="light"] .nsw input::after{background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.2);}
   .nsw input:checked{background:var(--error);}
   .nsw input:checked::after{left:18px;background:#fff;}
-  .chanpick{padding:7px 13px;border-radius:99px;background:var(--input);
-    border:1px solid var(--border);color:var(--text);font-size:12.5px;cursor:pointer;
+  .chanpick{padding:10px 15px;border-radius:99px;background:var(--input);
+    border:1px solid var(--border);color:var(--text);font-size:13px;cursor:pointer;
     font-family:inherit;max-width:56%;overflow:hidden;text-overflow:ellipsis;
-    white-space:nowrap;transition:.15s;}
+    white-space:nowrap;transition:.15s;min-height:40px;display:inline-flex;
+    align-items:center;}
   .chanpick:hover{border-color:var(--accent);}
   .gslot{padding:6px 11px;border-radius:99px;background:var(--input);border:1px solid var(--border);
     color:var(--dim);font-size:12.5px;font-family:inherit;white-space:nowrap;flex:none;}
@@ -382,8 +393,9 @@
   .hbtn:hover{border-color:var(--accent);color:var(--accent);}
   .hbtn.favb{color:var(--error);}
   .rolebtn{margin-left:auto;max-width:52%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
-    padding:6px 12px;border-radius:99px;background:var(--input);border:1px solid var(--border);
-    color:var(--text);font-size:12.5px;cursor:pointer;font-family:inherit;transition:.15s;}
+    padding:10px 15px;border-radius:99px;background:var(--input);border:1px solid var(--border);
+    color:var(--text);font-size:13px;cursor:pointer;font-family:inherit;transition:.15s;
+    min-height:40px;display:inline-flex;align-items:center;}
   .rolebtn:hover{border-color:var(--accent);}
   .rolebtn b{color:var(--accent);font-weight:600;}
 
@@ -897,8 +909,18 @@
   function renderChips(boxId, onPick){
     var box = $(boxId); if(!box) return;
     box.innerHTML = "";
-    if(!isPrivate && (!GROUPS || GROUPS.length < 2)){ box.className = "gchips hidden"; return; }
-    box.className = "gchips";
+    box.classList.add("gchips");
+    if(!isPrivate && (!GROUPS || GROUPS.length < 2)){
+      box.classList.add("hidden"); return;
+    }
+    // gChips 只在官方渠道 Tab 显示：回填时若已切到别的页，保持隐藏，别把
+    // 顶部画风分组条又带出来（偶发残留顶栏的根因）。chanChips 在全屏层内，
+    // 不受 Tab 约束，打开层时由 renderPick 保证显示。
+    if(boxId === "gChips" && curTab !== "channel"){
+      box.classList.add("hidden");
+    } else {
+      box.classList.remove("hidden");
+    }
     if(isPrivate){
       var fb = document.createElement("button");
       fb.type = "button";
@@ -1760,6 +1782,7 @@
   }
 
   var CARD = null, cEn2zh = {}, cZh2en = {}, cRoles = [];
+  var poolPromise = null;   // 卡池 Promise 复用：进页面后台预热，首切抽卡不重复拉
   var cLocked = null, cCustom = "", cLevel = 0, cFavs = [], isPrivate = false;
   var cCursor = 0, cSeen = new Set(), cRolling = false, cListLimit = 120, cQuery = "", cTab = "role";
   // 后端落盘的已抽清单：建堆/发牌时跳过；_pendingSeen 是本次会话攒着待回写的条目。
@@ -2371,6 +2394,10 @@
     cAppend(24);
     gDrawn = true;
   }
+  function ensurePool(){
+    if(!poolPromise){ poolPromise = cLoadPool(); }
+    return poolPromise;
+  }
   function ensureGacha(){
     if(!gChan) gChan = pickChan();
     gShowChan();
@@ -2381,7 +2408,7 @@
       }
       return;
     }
-    cLoadPool().then(function(p){
+    ensurePool().then(function(p){
       if(!p){
         $("cFeed").innerHTML = '<div class="cloading">卡池装填失败，刷新重试。'
           + '<br><span style="font-size:11px;opacity:.65">原因：'
@@ -2467,6 +2494,8 @@
         $("cntChannel").textContent = (j.channels||[]).length;
         // 抽卡默认渠道要等渠道列表回来才能定
         gChan = pickChan(); gShowChan();
+        // 后台预热卡池：不等切到抽卡才拉，首切不卡（Promise 复用，不会重复请求）。
+        ensurePool();
         // 槽位徽标：进页面拉一次，之后每 8 秒轮询；提交 / 出图结束时也会主动刷。
         refreshSlot();
         setInterval(refreshSlot, 8000);
