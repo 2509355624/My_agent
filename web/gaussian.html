@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>高斯图片</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  :root { --purple: #7c5cff; --bg: #0f1116; --panel: #1a1d26; --line: #2a2e3a;
+          --txt: #e6e9f0; --sub: #9aa1b2; --ok: #46c98a; --warn: #f5a623; --err: #ff6b6b; }
+  body { background: var(--bg); color: var(--txt);
+         font: 15px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         height: 100vh; display: flex; flex-direction: column; }
+  header { display: flex; align-items: center; gap: 10px; padding: 10px 14px;
+           border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  header h1 { font-size: 16px; font-weight: 600; }
+  header .spacer { flex: 1; }
+  .btn { background: rgba(124,92,255,.14); color: var(--txt); border: 1px solid var(--line);
+         border-radius: 8px; padding: 7px 12px; cursor: pointer; font-size: 14px; }
+  .btn:hover { background: rgba(124,92,255,.26); }
+  .btn.primary { background: var(--purple); border-color: var(--purple); color: #fff; }
+  .btn:disabled { opacity: .4; cursor: not-allowed; }
+  main { flex: 1; display: flex; gap: 12px; padding: 12px; min-height: 0; }
+  #stage-wrap { flex: 1 1 auto; position: relative; background: #e6e3de; border: 1px solid var(--line);
+                border-radius: 12px; min-width: 0; overflow: hidden; }
+  #stage { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #hint { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%);
+          color: var(--sub); text-align: center; pointer-events: none; padding: 20px; }
+  #status { position: absolute; left: 12px; bottom: 10px; color: var(--sub); font-size: 13px; }
+  aside { flex: 0 0 280px; background: var(--panel); border: 1px solid var(--line);
+          border-radius: 12px; padding: 14px; overflow-y: auto; }
+  aside h2 { font-size: 13px; color: var(--sub); margin: 10px 0 8px; }
+  aside h2:first-child { margin-top: 0; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 8px 0; }
+  .row label { color: var(--sub); font-size: 13px; }
+  .row output { font-variant-numeric: tabular-nums; font-size: 13px; width: 52px; text-align: right; }
+  input[type=range] { flex: 1; accent-color: var(--purple); }
+  input[type=color] { width: 42px; height: 28px; border: 1px solid var(--line); background: none; border-radius: 6px; }
+  .kv { font-size: 13px; color: var(--sub); margin: 6px 0; }
+  .kv b { color: var(--txt); }
+  #mp4Link { display: none; margin-top: 10px; }
+  #mp4Link a { color: var(--ok); }
+  .toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
+           background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+           padding: 9px 14px; font-size: 14px; display: none; z-index: 30; }
+  @media (max-width: 760px) {
+    main { flex-direction: column; }
+    aside { flex: 0 0 auto; }
+    #stage-wrap { min-height: 46vh; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>高斯图片</h1>
+  <span class="kv" id="sizeTag"></span>
+  <div class="spacer"></div>
+  <button class="btn" id="resetBtn" disabled>归位视角</button>
+  <button class="btn primary" id="uploadBtn">上传图片</button>
+  <input type="file" id="fileInput" accept="image/*" hidden>
+</header>
+
+<main>
+  <div id="stage-wrap">
+    <canvas id="stage"></canvas>
+    <div id="hint">上传一张图片，自动建模并导出 MP4<br>拖拽旋转 · 滚轮/双指缩放</div>
+    <div id="status"></div>
+  </div>
+
+  <aside>
+    <h2>导出视频参数</h2>
+    <div class="row"><label>左右幅度</label><input type="range" id="ax" min="0" max="0.6" step="0.01" value="0.12"><output id="axV">0.12</output></div>
+    <div class="row"><label>上下幅度</label><input type="range" id="ay" min="0" max="0.6" step="0.01" value="0.08"><output id="ayV">0.08</output></div>
+    <div class="row"><label>视角 FOV</label><input type="range" id="fov" min="20" max="100" step="1" value="60"><output id="fovV">60</output></div>
+    <div class="row"><label>帧数</label><input type="range" id="frames" min="12" max="240" step="6" value="60"><output id="framesV">60</output></div>
+    <div class="row"><label>帧率</label><input type="range" id="fps" min="12" max="30" step="1" value="24"><output id="fpsV">24</output></div>
+    <div class="row"><label>点大小</label><input type="range" id="scale" min="0.2" max="3" step="0.05" value="1"><output id="scaleV">1.00</output></div>
+    <div class="row"><label>背景色</label><input type="color" id="bg" value="#e6e3de"></div>
+
+    <h2>成片</h2>
+    <div class="kv">比例：<b id="ratioTag">—</b></div>
+    <button class="btn primary" id="renderBtn" style="width:100%" disabled>导出 MP4</button>
+    <div id="mp4Link" class="kv"><a id="mp4A" download>下载成片</a></div>
+  </aside>
+</main>
+
+<div class="toast" id="toast"></div>
+<script src="/vendor/gsplat-bundle.js"></script>
+<script>
+const SPLAT = window.GSPLAT;
+const $ = id => document.getElementById(id);
+// bundle 的 Vector3 是不可变风格（无 clone/copy），复制用这个辅助。
+const v3 = p => new SPLAT.Vector3(p.x, p.y, p.z);
+
+let scene, camera, renderer, splat = null;
+let jobId = null, jobWidth = 0, jobHeight = 0;
+let initialCam = null;   // {position, target, rotation}
+// 轨道状态
+let yaw = 0, pitch = 0, distance = 1, target = new SPLAT.Vector3(0,0,1);
+let dragging = false, lastX = 0, lastY = 0;
+// 可旋转角度限制：左右/上下各 ±15°（弧度）。
+const MAX_ANG = 15 * Math.PI / 180;
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+// 渲染 buffer 相对 CSS 尺寸的倍率：117 万点全量填充时降一档分辨率换流畅度，
+// 画布仍 CSS 铺满。静止帧不再重绘（dirty 标记）。
+const RENDER_SCALE = 0.6;
+let dirty = true;
+
+const statusEl = $('status'), hintEl = $('hint');
+
+function toast(msg) {
+  const t = $('toast'); t.textContent = msg; t.style.display = 'block';
+  clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', 3500);
+}
+function setStatus(s) { statusEl.textContent = s; }
+
+// 背景色：bundle 的 Color32 构造为 (r,g,b,a,0-255)，查看器底色由 canvas CSS background 透出。
+function hexToColor32(hex) {
+  const h = hex.replace('#', '');
+  return new SPLAT.Color32(
+    parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16), 255);
+}
+function applyBg() {
+  if (renderer) renderer.backgroundColor = hexToColor32($('bg').value);
+}
+
+async function api(url, opt) {
+  const r = await fetch(url, opt ? { method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify(opt) } : undefined);
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || d.ok === false) throw new Error(d.error || ('HTTP ' + r.status));
+  return d;
+}
+
+// ── 初始化渲染器 ──────────────────────────────────────────────
+function initViewer() {
+  const canvas = $('stage');
+  scene = new SPLAT.Scene();
+  camera = new SPLAT.Camera();
+  // 焦距在 loadPly 按原图高度 + 60° 垂直 FOV 反算；这里先给兜底近远裁剪面。
+  camera.data.near = 0.05; camera.data.far = 1.0e9;
+  renderer = new SPLAT.WebGLRenderer(canvas);
+  applyBg();
+  const loop = () => {
+    if (dirty) { renderer.render(scene, camera); dirty = false; }
+    requestAnimationFrame(loop);
+  };
+  loop();
+  bindOrbit(canvas);
+  const doResize = () => {
+    const w = Math.max(1, Math.round(canvas.clientWidth * RENDER_SCALE));
+    const h = Math.max(1, Math.round(canvas.clientHeight * RENDER_SCALE));
+    renderer.setSize(w, h); dirty = true;
+  };
+  window.addEventListener('resize', doResize);
+  doResize();
+}
+
+function bindOrbit(el) {
+  el.addEventListener('pointerdown', e => { dragging = true; lastX = e.clientX; lastY = e.clientY; el.setPointerCapture(e.pointerId); });
+  el.addEventListener('pointermove', e => {
+    if (!dragging) return;
+    const dx = e.clientX - lastX, dy = e.clientY - lastY;
+    lastX = e.clientX; lastY = e.clientY;
+    yaw -= dx * 0.005; pitch += dy * 0.005;
+    yaw = clamp(yaw, -MAX_ANG, MAX_ANG);
+    pitch = clamp(pitch, -MAX_ANG, MAX_ANG);
+    applyCamera();
+  });
+  const end = () => { dragging = false; };
+  el.addEventListener('pointerup', end);
+  el.addEventListener('pointercancel', end);
+  el.addEventListener('wheel', e => {
+    e.preventDefault();
+    distance *= (1 + e.deltaY * 0.001);
+    const d0 = initialCam ? initialCam.distance : 1;
+    distance = clamp(distance, 0.2 * d0, 4 * d0);
+    applyCamera();
+  }, { passive: false });
+}
+
+function applyCamera() {
+  if (!camera) return;
+  const dir = new SPLAT.Vector3(
+    Math.sin(yaw) * Math.cos(pitch),
+    Math.sin(pitch),
+    Math.cos(yaw) * Math.cos(pitch));
+  // eye 在 target 反前方 distance 处：初始 dir=+Z 时 eye 落在原点，朝 target 看。
+  const eye = target.subtract(dir.multiply(distance));
+  camera.position = eye;
+  const fwd = target.subtract(eye).normalize();
+  camera.rotation = SPLAT.Quaternion.LookRotation(fwd);
+  dirty = true;
+}
+
+function resetCamera() {
+  if (!initialCam) return;
+  yaw = 0; pitch = 0;
+  target = v3(initialCam.target);
+  distance = initialCam.distance;
+  applyCamera();
+}
+
+// ── 加载点云 ─────────────────────────────────────────────────
+async function loadPly(plyUrl) {
+  const buf = await (await fetch(plyUrl)).arrayBuffer();
+  const blob = new Blob([buf], { type: 'application/octet-stream' });
+  const url = URL.createObjectURL(blob);
+  await SPLAT.PLYLoader.LoadAsync(url, scene);
+  URL.revokeObjectURL(url);
+  splat = scene.objects[scene.objects.length - 1];
+
+  // 焦距：无内参按 60° 垂直 FOV 反算（对齐官方查看器兜底口径），
+  // 写死小焦距会出鱼眼放射。target 距离兜底 2，有包围盒再按最近点前方 1.5 倍算。
+  const imgH = jobHeight || 512;
+  const focal = imgH / (2 * Math.tan(30 * Math.PI / 180));
+  camera.data.fx = focal; camera.data.fy = focal;
+
+  let tgt = new SPLAT.Vector3(0, 0, 2);
+  let dist = 2;
+  if (splat.bounds) {
+    const c = splat.bounds.center(), s = splat.bounds.size();
+    const minZ = c.z - s.z / 2;
+    const orbitZ = minZ * 1.5;
+    tgt = new SPLAT.Vector3(0, 0, orbitZ);
+    dist = Math.abs(orbitZ) || 2;
+  }
+  target = tgt; distance = dist; yaw = 0; pitch = 0;
+  const eye = new SPLAT.Vector3(0, 0, 0);
+  const fwd = tgt.subtract(eye).normalize();
+  const rot = SPLAT.Quaternion.LookRotation(fwd);
+  initialCam = { position: v3(eye), target: v3(tgt), rotation: rot.clone(), distance: dist };
+  camera.position = eye;
+  camera.rotation = rot;
+  applyCamera();
+
+  $('resetBtn').disabled = false;
+  hintEl.style.display = 'none';
+}
+
+async function pollStatus(id, doneStates) {
+  while (true) {
+    const d = await api('/api/gaussian/status/' + id);
+    const st = d.job.state;
+    if (doneStates.includes(st)) return d.job;
+    if (st === 'error') throw new Error(d.job.error || '任务失败');
+    await new Promise(r => setTimeout(r, 1200));
+  }
+}
+
+// 一键出片轮询：建模 → 渲染 → 成片，按阶段切提示。
+async function pollAuto(id) {
+  while (true) {
+    const d = await api('/api/gaussian/status/' + id);
+    const st = d.job.state;
+    if (st === 'done') return d.job;
+    if (st === 'error') throw new Error(d.job.error || '任务失败');
+    setStatus(st === 'rendering' ? '渲染成片中…' : '建模中…');
+    await new Promise(r => setTimeout(r, 1200));
+  }
+}
+
+function showMp4() {
+  const link = $('mp4A');
+  link.href = '/api/gaussian/mp4/' + jobId;
+  link.download = 'gaussian_' + jobId + '.mp4';
+  $('mp4Link').style.display = 'block';
+}
+
+$('uploadBtn').onclick = () => $('fileInput').click();
+$('fileInput').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  const fd = new FormData(); fd.append('file', f);
+  setStatus('建模中…');
+  try {
+    const d = await fetch('/api/gaussian/auto', { method: 'POST', body: fd });
+    const j = await d.json();
+    if (!d.ok || j.ok === false) throw new Error(j.error || '上传失败');
+    jobId = j.job.id;
+    const job = await pollAuto(jobId);
+    jobWidth = job.width; jobHeight = job.height;
+    $('sizeTag').textContent = jobWidth + '×' + jobHeight;
+    $('ratioTag').textContent = jobWidth + ' : ' + jobHeight;
+    if (job.ply) { try { await loadPly('/api/gaussian/ply/' + jobId); } catch (_) {} }
+    if (job.mp4) showMp4();
+    setStatus('成片完成');
+    $('renderBtn').disabled = false;
+  } catch (err) {
+    setStatus(''); toast(err.message);
+  }
+};
+
+// ── 参数滑块回显 ──────────────────────────────────────────────
+[['ax','axV'],['ay','ayV'],['fov','fovV'],['frames','framesV'],['fps','fpsV'],['scale','scaleV']]
+.forEach(([k, v]) => {
+  $(k).addEventListener('input', () => $(v).textContent = $(k).value);
+});
+$('bg').addEventListener('input', applyBg);
+
+// ── 导出 MP4 ─────────────────────────────────────────────────
+$('renderBtn').onclick = async () => {
+  if (!jobId) return;
+  $('renderBtn').disabled = true;
+  setStatus('渲染成片中…');
+  const params = {
+    id: jobId,
+    ax: +$('ax').value, ay: +$('ay').value, fov: +$('fov').value,
+    n_frames: +$('frames').value, fps: +$('fps').value,
+    splat_scale: +$('scale').value, bg_hex: $('bg').value,
+  };
+  try {
+    await api('/api/gaussian/render', params);
+    const job = await pollStatus(jobId, ['done']);
+    if (!job.mp4) throw new Error('视频未生成');
+    showMp4();
+    setStatus('成片完成');
+    toast('MP4 已导出');
+  } catch (err) {
+    toast(err.message); setStatus('');
+  } finally {
+    $('renderBtn').disabled = false;
+  }
+};
+
+$('resetBtn').onclick = resetCamera;
+
+initViewer();
+</script>
+</body>
+</html>

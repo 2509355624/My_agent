@@ -26,6 +26,7 @@ import io
 import logging
 import os
 import re
+import threading
 import time
 
 import requests
@@ -724,12 +725,30 @@ def _describe_one(data_url, timeout, prompt, provider, model):
 
 def _post(url, payload, headers, timeout, started):
     """发一次识图请求。超时用**整次请求的总闸门**（见 _deadline 的注释）。"""
-    try:
-        resp = _session.post(url, json=payload, headers=headers,
-                             timeout=_deadline(timeout or VISION_TIMEOUT))
-    except Exception as exc:
+    total = float(timeout or VISION_TIMEOUT)
+    box = {}
+
+    def _run():
+        try:
+            box["resp"] = _session.post(url, json=payload, headers=headers,
+                                        timeout=_deadline(total))
+        except Exception as exc:                    # noqa: BLE001
+            box["err"] = exc
+
+    # 2026-12-29：urllib3 的 read/total 超时只约束单次 socket recv，服务端
+    # 隔几十秒吐几个字节（keep-alive 等）就能不断重置它——实测一条 vision
+    # 请求拖到 903.7s 才回一个缺 choices 的 JSON，把改图/反推整轮拖死。
+    # 这里在外层再套一个墙钟 join 上限，到点就放弃本条降级下一家。
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(total + 5.0)
+    if worker.is_alive():
+        raise RuntimeError("识图请求失败（耗时 %.1fs）：超过墙钟上限 %.0fs 未返回完整响应"
+                           % (time.monotonic() - started, total + 5.0))
+    if "err" in box:
         raise RuntimeError("识图请求失败（耗时 %.1fs）：%s"
-                           % (time.monotonic() - started, exc))
+                           % (time.monotonic() - started, box["err"]))
+    resp = box.get("resp")
 
     if resp.status_code >= 400:
         raise RuntimeError("识图失败 HTTP %d：%s"

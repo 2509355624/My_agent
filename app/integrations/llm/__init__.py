@@ -5,6 +5,7 @@ LLM 调用封装（支持多 Provider 动态路由）
 import codecs
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -1106,6 +1107,34 @@ def _chain_targets(provider, model, require_vision=False, strict=False):
     return [(eff["provider"], eff["model"])]
 
 
+def _post_sync_wallclock(url, body, headers, timeout):
+    """发非流式请求并套一层墙钟硬上限。
+
+    socket read 超时管不住「隔一会儿吐一点字节吊着不断」的服务端（12-29 实测
+    vision 被 trickle 拖到 903s），到期后调用方立刻抛 Timeout 换降级链，不再
+    被无限吊住。超时后未返回的后台 daemon 线程不阻塞主流程。
+    """
+    box = {}
+
+    def _run():
+        try:
+            box["resp"] = _session.post(url, json=body, headers=headers,
+                                        timeout=timeout)
+        except Exception as exc:                    # noqa: BLE001
+            box["err"] = exc
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    limit = float(timeout or LLM_REQUEST_TIMEOUT) + 5.0
+    worker.join(limit)
+    if worker.is_alive():
+        raise requests.exceptions.Timeout(
+            "非流式请求超过墙钟上限 %.0fs 未返回完整响应，主动放弃" % limit)
+    if "err" in box:
+        raise box["err"]
+    return box["resp"]
+
+
 def _call_provider(eff, body, timeout):
     """按 provider 分派请求。返回回复文本（用了谁由调用方打日志）。"""
     if eff["provider"] == "ollama":
@@ -1124,7 +1153,7 @@ def _call_provider(eff, body, timeout):
         "Authorization": "Bearer " + eff["api_key"],
         "Content-Type": "application/json",
     }
-    resp = _session.post(url, json=body, headers=headers, timeout=timeout)
+    resp = _post_sync_wallclock(url, body, headers, timeout)
     if resp.status_code >= 400:
         _raise_with_detail(resp)
     # ⚠️ 2026-11-03：`or {}` 不是画蛇添足。服务端（实测 DeepSeek 官方）故障时
@@ -1326,6 +1355,11 @@ def _parse_sse_line(line, provider="", model=""):
     return out
 
 
+# 流式「非心跳空闲墙钟上限」（秒）：只管收到下一个真实 `data:` 帧的最长间隔，
+# 不限制整次回答总时长（正常出字后会持续续上）；0 = 关闭。
+LLM_STREAM_IDLE_TIMEOUT = float(os.getenv("LLM_STREAM_IDLE_TIMEOUT", "45"))
+
+
 def _stream_once(eff, messages, timeout, cancel_event):
     """对固定的 (provider, model) 发一次流式请求，逐块产出 (kind, text)。"""
     if eff["provider"] == "ollama":
@@ -1354,11 +1388,24 @@ def _stream_once(eff, messages, timeout, cancel_event):
         _raise_with_detail(resp)
 
     try:
+        last_data_t = time.monotonic()
         for line in _iter_sse_lines(resp):
             # 逐块检查取消信号。用 return 而非抛异常结束：finally 里的
             # resp.close() 会断开上游，未生成的 token 不再产生也不再计费。
             if is_cancelled(cancel_event):
                 return
+            # 2026-12-29 实测 DeepSeek 官方拥塞时回 HTTP 200 后只吐
+            # `: keep-alive` 注释帧，一帧就重置一次 socket 读超时，导致
+            # 60s 读超时永不触发、单轮干挂到 600s 保险丝。注释帧不算有效
+            # 进展：超过 idle_limit 秒没有真实 SSE data 帧就抛 Timeout
+            # 断流，按瞬时故障短拉黑并走原有降级链。
+            if line.lstrip().startswith("data:"):
+                last_data_t = time.monotonic()
+            elif LLM_STREAM_IDLE_TIMEOUT > 0 and (
+                    time.monotonic() - last_data_t) > LLM_STREAM_IDLE_TIMEOUT:
+                raise requests.exceptions.Timeout(
+                    "流式 %.0fs 无有效 data 数据（仅收到 keep-alive 心跳），主动断开"
+                    % LLM_STREAM_IDLE_TIMEOUT)
             for kind, text in _parse_sse_line(line, eff["provider"],
                                               eff["model"]):
                 yield kind, text

@@ -550,6 +550,7 @@
     <button class="tab on" data-tab="channel">官方渠道 <span class="cnt" id="cntChannel"></span></button>
     <!-- 随机抽卡（2026-12-02）：不写需求，直接抽三张成品提示词，选一张就跑 -->
     <button class="tab" data-tab="gacha">随机抽卡</button>
+    <button class="tab" data-tab="gaussian">高斯图片</button>
     <!-- 连续多图入口 2026-11-27 下线（用户拍板）。
          原因在排队机制本身，不在这个功能：一张一张轮流拿票，一个人连排 5 张，
          其他人的第一张就得等在他后面——两个人各 5 张，最后一个要等 10 轮。
@@ -607,6 +608,26 @@
       <div class="csbody" id="cFavBody" style="display:none"><div class="clist" id="cFlist"></div></div>
     </div>
     <div class="ctoast" id="cToast" role="status" aria-live="polite"></div>
+  </div>
+
+  <!-- ── 高斯图片面板：上传即自动重建 3D 高斯并渲染 MP4，成片私聊回发 ── -->
+  <div class="hidden" id="gaussianPanel">
+    <div class="gbar">
+      <span class="gslot" title="上传一张图，自动出 3D 高斯短视频">3D 高斯成片</span>
+    </div>
+    <div class="cfeed" style="padding:16px;text-align:center;color:var(--dim)">
+      选一张图片，确认后自动生成 3D 高斯短视频，成片完成后私聊发回 QQ。
+    </div>
+    <div id="gzPreview" class="hidden" style="padding:0 16px;display:flex;justify-content:center;">
+      <img id="gzPrevImg" alt="待生成预览" style="max-width:180px;max-height:240px;border-radius:12px;object-fit:cover;">
+    </div>
+    <div class="cbar">
+      <input type="file" id="gzFile" accept="image/*" hidden>
+      <button type="button" class="roll" id="gzPick">选择图片</button>
+      <button type="button" class="roll" id="gzConfirm" disabled>确定生成</button>
+      <button type="button" class="roll hidden" id="gzClear">叉掉</button>
+    </div>
+    <div class="ctoast" id="gzToast" role="status" aria-live="polite"></div>
   </div>
 
   <!-- 全屏渠道层：点一张图定死默认渠道，跟官方渠道同一个网格 -->
@@ -1015,13 +1036,56 @@
       b.classList.add("on");
       curTab = b.getAttribute("data-tab");
       $("channelGrid").classList.toggle("hidden", curTab !== "channel");
+      $("gChips").classList.toggle("hidden", curTab !== "channel");
       // 我的预设那格已注释掉，这里不再 toggle presetGrid。
       $("gachaPanel").classList.toggle("hidden", curTab !== "gacha");
       $("batchPanel").classList.toggle("hidden", curTab !== "batch");
+      $("gaussianPanel").classList.toggle("hidden", curTab !== "gaussian");
       if(curTab === "gacha") ensureGacha();
       if(curTab === "batch") buildSlots();
     });
   });
+
+  // ── 高斯图片：选图确认后自动重建 + 渲染 MP4，成片由后端私聊回发 ──
+  let gzSelected = null, gzObjUrl = "";
+  $("gzPick").onclick = function(){ $("gzFile").click(); };
+  $("gzFile").onchange = function(e){
+    const f = e.target.files[0];
+    if(!f) return;
+    gzSelected = f;
+    if(gzObjUrl) URL.revokeObjectURL(gzObjUrl);
+    gzObjUrl = URL.createObjectURL(f);
+    $("gzPrevImg").src = gzObjUrl;
+    $("gzPreview").classList.remove("hidden");
+    $("gzClear").classList.remove("hidden");
+    $("gzConfirm").disabled = false;
+  };
+  $("gzClear").onclick = function(){
+    gzSelected = null;
+    if(gzObjUrl){ URL.revokeObjectURL(gzObjUrl); gzObjUrl = ""; }
+    $("gzPrevImg").src = "";
+    $("gzPreview").classList.add("hidden");
+    $("gzClear").classList.add("hidden");
+    $("gzConfirm").disabled = true;
+    $("gzFile").value = "";
+  };
+  $("gzConfirm").onclick = async function(){
+    if(!gzSelected) return;
+    $("gzConfirm").disabled = true;
+    say(PENDING_HINT);
+    const fd = new FormData();
+    fd.append("file", gzSelected);
+    fd.append("k", K);
+    try{
+      const r = await fetch("/api/gaussian/auto", { method: "POST", body: fd });
+      const j = await r.json();
+      if(!r.ok || j.ok === false) throw new Error(j.error || "提交失败");
+      say("已在排队，可退出等待，成片私聊发回 QQ", "ok");
+    }catch(err){
+      say(err.message, "err");
+      $("gzConfirm").disabled = false;
+    }
+  };
 
   // ─── 连续多图 ────────────────────────────────
   // 两个玩法：
@@ -1288,6 +1352,9 @@
     b.innerHTML = html;
   }
   function hideOkBar(){ $("okBar").className = "ok-bar"; $("okBar").innerHTML = ""; }
+  // 提交中（请求尚未返回、还没变绿）的中性提示：先别退出，等成功变绿再走。
+  var PENDING_HINT = "正在提交，请稍候…<br><b>先不要退出当前界面，等它变成绿色再离开。</b>";
+  function showPendingBar(){ var b=$("okBar"); b.className="ok-bar show"; b.innerHTML=PENDING_HINT; }
 
   // ── 粘贴按钮（手机上长按选「粘贴」太费劲，点一下直接填） ──
   function fillPrompt(t){
@@ -1373,6 +1440,7 @@
     if(!prompt && !curImage){ showOkBar("先写一句想画的内容，或传一张图", false); return; }
     busy = true; $("dGo").disabled = true; $("dDirect").disabled = true;
     hideOkBar();
+    showPendingBar();
     askInflight().then(function(q){
       if(q && q.ok && q.inflight >= q.limit){
         busy = false; $("dGo").disabled = false; $("dDirect").disabled = false;
@@ -1599,6 +1667,7 @@
     bBusy = true;
     $("btnBatchGo").disabled = true;
     $("btnBatchGo").textContent = "提交中…";
+    setBStatus(PENDING_HINT);
     bSlots.forEach(function(s){ s.done = false; });
     renderSlots();
 
@@ -2043,6 +2112,7 @@
     var c = cCurrent(); if(!c || !c.dataset.en) return;
     if(!gChan){ cToast("还没选渠道"); say("还没选渠道", "err"); return; }
     var btn = $("cDraw"); btn.disabled = true; cToast("提交中…"); hideOkBar();
+    say(PENDING_HINT);
     // 提交前先查在途：满员直接弹红挡住，别让后台 enqueue 静默拒收（对齐弹窗 dGo）。
     askInflight().then(function(q){
       if(q && q.ok && q.inflight >= q.limit){

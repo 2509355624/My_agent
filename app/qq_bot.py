@@ -556,6 +556,8 @@ _COMIC_STUDIO_RE = re.compile(r"^\s*[\/／]\s*漫画台")
 # 免 @。正则与 `app/direct_gen.py` 那份保持一字不差。
 # 三个入口各指各的：画廊→作品墙、漫画台→群友版漫画台、工作台→/workspace/。
 _WORKBENCH_RE = re.compile(r"^\s*[\/／]\s*工作台")
+# 「/跑图台」= 随心配跑图页面地址，正则与 `direct_gen.py` 的 `_RUNBENCH_RE` 一致。
+_RUNBENCH_RE = re.compile(r"^\s*[\/／]\s*跑图台")
 
 # 「/管理页」= 5174 管理后台的公网地址（2026-11-16），**站主私聊专属**。
 # 和上面几条链接指令不同：这条不进 direct_gen.decide()（那边没有发送者 QQ
@@ -1035,6 +1037,26 @@ class SessionRunner:
             batch, self._pending = self._pending[:], []
             if not batch:
                 continue
+            # 纯回链接/菜单指令零 LLM，放在抢并发槽之前直回：模型槽被慢请求
+            # 占满时，用户发 /跑图台 只是要个网址，不该跟着模型排队卡死。
+            n_fast = 0
+            kept = []
+            for it in batch:
+                if self.target and await asyncio.to_thread(
+                        self._try_fast_link, it):
+                    n_fast += 1
+                else:
+                    kept.append(it)
+            if n_fast:
+                log.info("▶ %s 纯链接/菜单指令免并发槽直回（%d 条）",
+                         self.session_key, n_fast)
+            batch = kept
+            if not batch:
+                self.state = "idle"
+                self.state_since = time.monotonic()
+                self.turn_preview = ""
+                self.batch_senders = []
+                continue
             t0 = time.monotonic()
             # 抢槽前：从这里到拿到 sem 之间，就是「谁在排队」的现场
             self.state = "waiting_slot"
@@ -1125,6 +1147,55 @@ class SessionRunner:
         if not verdict or not verdict["pass"]:
             return False
         return interject.speaking()
+
+    def _try_fast_link(self, item):
+        """零 LLM 的链接/菜单指令在抢并发槽前直接回掉；命中并处理返回 True。
+
+        只处理无图、无引用、非 tentative 的指令消息；token 签发函数依赖
+        `qq_api.current_context()` 认会话，所以调用前必须绑 context、用完清掉。
+        """
+        if item.get("tentative") or item.get("images") or item.get("quotes"):
+            return False
+        txt = (item.get("text") or "").strip()
+        if not txt:
+            return False
+        is_solo = bool(solo_bot.SOLO_RE.search(txt))
+        is_rolelib = bool(lora_bot.ROLELIB_RE.search(txt))
+        is_play = bool(play_bot.PLAY_RE.search(txt))
+        slash_fn = None
+        if _GALLERY_RE.match(txt):
+            slash_fn = direct_gen._gallery_text
+        elif _OUTFIT_RE.match(txt):
+            slash_fn = direct_gen._outfit_text
+        elif _COMIC_STUDIO_RE.match(txt):
+            slash_fn = direct_gen._comic_studio_text
+        elif _WORKBENCH_RE.match(txt):
+            slash_fn = direct_gen._workbench_text
+        elif _RUNBENCH_RE.match(txt):
+            slash_fn = direct_gen._runbench_text
+        if not (is_solo or is_rolelib or is_play or slash_fn):
+            return False
+
+        qq_api.bind_context(self.session_key, self.target, self.target_id)
+        try:
+            if is_solo:
+                solo_bot.send(self.target, self.target_id)
+            elif is_rolelib:
+                lora_bot.send(self.target, self.target_id)
+            elif is_play:
+                play_bot.send(self.target, self.target_id)
+            else:
+                body = slash_fn()
+                if body:
+                    send = (qq_api.send_group if self.target == "group"
+                            else qq_api.send_private)
+                    send(self.target_id, body,
+                         reply_to=str(item.get("reply_to") or "") or None)
+        except Exception:
+            log.exception("纯链接指令处理失败 %s text=%r", self.session_key, txt[:30])
+        finally:
+            qq_api.clear_context()
+        return True
 
     def _run_turn_scoped(self, batch):
         """给整轮挂上用量归属（app/usage 的每日统计按会话分组靠它）。"""

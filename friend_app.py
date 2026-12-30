@@ -1467,6 +1467,12 @@ def proxy_runbench(sub):
     return _forward("/api/runbench", sub, allow_guest=True)
 
 
+@app.route("/api/gaussian/<path:sub>", methods=["GET", "POST"])
+def proxy_gaussian(sub):
+    """高斯图片接口反代。令牌即凭证（跑图台 k），免登录。"""
+    return _forward("/api/gaussian", sub, allow_guest=True)
+
+
 @app.route("/play")
 @app.route("/play.html")
 def play_page():

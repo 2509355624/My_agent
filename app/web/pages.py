@@ -171,6 +171,14 @@ def gallery_page():
     return send_from_directory(WEB_DIR, "gallery.html")
 
 
+@bp.route("/gaussian")
+def gaussian_page():
+    """高斯图片网页台：上传图 → 3D 高斯查看 → 调角度/幅度 → 导出 MP4。
+    接口见 app/features/gaussian/routes.py。
+    """
+    return send_from_directory(WEB_DIR, "gaussian.html")
+
+
 # ─── 新界面（聊天优先 workspace）────────────────────────────
 #
 # 2026-11-23 用户拍板：旧路由直接改发新界面，旧页面文件保留不删——

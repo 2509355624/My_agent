@@ -39,6 +39,7 @@ from app.features.card import routes as card_api
 from app.features.image import output_api
 from app.features.image import outfit_api
 from app.features.novel import routes as novel_api
+from app.features.gaussian import routes as gaussian_api
 from app.config import (AGENT_PORT, WEB_DIR, COMFYUI_URL, MODEL, DOCUMENTS_DIR,
                         PROVIDERS, OLLAMA_BASE_URL, DEFAULT_AGENT_ID,
                         ADMIN_ALLOW_REMOTE, ADMIN_ALLOW_REMOTE_LAN,
@@ -180,6 +181,10 @@ app.register_blueprint(friend_api.bp)
 # 群友上传 → 压缩后入库。同样只认内部令牌，公网入口在 5175。
 app.register_blueprint(gallery_api.bp)
 
+# 高斯图片网页台（app/features/gaussian/routes.py）：上传图 → SHARP 重建 PLY
+# → 网页查看，可调幅度/角度后离屏导出 MP4。这期站主自用，只挂 5174。
+app.register_blueprint(gaussian_api.bp)
+
 # 工作台聊天记录（2026-11-24）：按 QQ 号一档一份，换浏览器 / 换设备登录
 # 拿到的是同一份。见 app/features/chat/routes.py。
 from app.features.chat import routes as chat_archive_api                 # noqa: E402
@@ -221,6 +226,7 @@ def _tunnel_guard():
     p = request.path or ""
     if (p.startswith("/api/friend/") or p.startswith("/api/gal/")
             or p.startswith("/api/outfit/") or p.startswith("/api/runbench/")
+            or p.startswith("/api/gaussian/")
             or p.startswith("/api/showcase/") or p.startswith("/api/raglab/")
             or p == "/showcase" or p == "/raglab-sample.md"
             or p == "/health"):

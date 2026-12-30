@@ -124,6 +124,10 @@ _IMG_CACHE_CTL = "private, max-age=%d, immutable" % _IMG_MAX_AGE
 _NAI_REF_RE = re.compile(r"nai:([A-Za-z0-9._\- ]{1,120})")
 _NAI_PREFIX_MAX = 2000
 
+# 非文生图渠道：没有文本提示词/采样器/LoRA，submit 放行空提示词（模板里没有
+# 提示词/种子/LoRA 占位符，后续填值套用均为无副作用空操作）。
+SHARP_SKILLS = ("sharp",)
+
 # 缩略图（2026-11-24）：出图原图 2~8MB，聊天区铺十几张就是几十 MB 全走
 # 家用上行。`/api/gen/img?w=640` 走这里。允许的宽度白名单——不给任意值
 # 是为了让磁盘缓存命中，也免了拿它当任意分辨率转换器。
@@ -1723,7 +1727,7 @@ def api_submit():
                         "error": "画师串太长了（%d 字，上限 %d）"
                                  % (len(artist_prefix), _NAI_PREFIX_MAX)}), 400
     prompt = _nai_prompt(prompt, artist_prefix)
-    if not prompt:
+    if not prompt and skill not in SHARP_SKILLS:
         return jsonify({"ok": False, "error": "提示词是空的"}), 400
     # 中文原样进 CLIP = 等于没给提示词（见 `_translate_prompt` 那段注释）。
     # 放进长度校验之前：翻完可能变长，得按最终串判上限。
@@ -1809,7 +1813,7 @@ def api_submit():
             ref_note = "已带上 %d 张参考图" % len(ref_ids)
         else:
             ref_note = "参考图没读出来，这张按你的描述来"
-    if not prompt:
+    if not prompt and skill not in SHARP_SKILLS:
         return jsonify({"ok": False, "error": "提示词是空的"}), 400
     if len(prompt) > _MAX_PROMPT:
         return jsonify({"ok": False,
