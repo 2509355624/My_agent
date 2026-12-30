@@ -106,7 +106,9 @@ def do_render(task):
     bg = G._hex_to_rgb(bg_hex)
     rw, rh = round(W * ss), round(H * ss)
 
-    frames_dir = os.path.join(os.path.dirname(out_mp4), "frames")
+    # 帧 PNG 放后端下发的临时帧目录（不进产物目录）；没下发时回退成片旁的 frames。
+    frames_dir = task.get("frames_dir") or os.path.join(
+        os.path.dirname(out_mp4), "frames")
     os.makedirs(frames_dir, exist_ok=True)
     for f in os.listdir(frames_dir):
         os.remove(os.path.join(frames_dir, f))

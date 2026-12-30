@@ -20,7 +20,9 @@ confyui_env 子进程，主站只做任务调度和产物下发，崩了也不�
 import json
 import logging
 import os
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -40,6 +42,7 @@ TASK_SCRIPT = os.path.join(BASE_DIR, "tools", "sharp_web_task.py")
 _FALLBACK_OUT = r"D:\AI\ComfyUI-nightly\output\sharp"
 OUT_ROOT = (os.path.join(COMFYUI_OUTPUT_DIR, "sharp")
             if COMFYUI_OUTPUT_DIR else _FALLBACK_OUT)
+os.makedirs(OUT_ROOT, exist_ok=True)
 
 # 显存互斥统一走 comfy_gate（跨进程 FIFO 闸门），这里不再自造并发上限。
 _REBUILD_TIMEOUT = 180
@@ -64,14 +67,28 @@ def _new_job_id():
                               time.strftime("%H%M%S", st), ms)
 
 
-def _job_dir(job_id):
-    return os.path.join(OUT_ROOT, job_id)
+def _workdir(job):
+    """任务临时工作目录（系统 temp）：原图 / 点云 / 帧 PNG / 状态 json 都放这里，
+    不进产物目录；成片后由 _cleanup_workdir 清掉。产物目录只留成片 MP4。"""
+    wd = job.get("_workdir")
+    if not wd:
+        wd = tempfile.mkdtemp(prefix="gw-")
+        job["_workdir"] = wd
+    return wd
 
 
 def _mp4_path(job_id):
-    # 成片文件名带日期+时分秒+毫秒，避免多条都叫 out.mp4 在 QQ 侧重名覆盖。
-    return os.path.join(_job_dir(job_id),
+    # 成片直接平铺在产物根目录，文件名带日期+时分秒+毫秒，避免 QQ 侧重名覆盖。
+    return os.path.join(OUT_ROOT,
                         "gaussian_%s.mp4" % job_id.split("-", 1)[1])
+
+
+def _cleanup_workdir(job):
+    """删掉任务临时工作目录（含原图/点云/帧 PNG/状态 json）。幂等。"""
+    wd = job.get("_workdir")
+    if wd:
+        shutil.rmtree(wd, ignore_errors=True)
+        job["_workdir"] = ""
 
 
 def _public(job):
@@ -82,7 +99,7 @@ def _public(job):
 
 def _run_subprocess(job, task, timeout):
     """子进程跑任务脚本，结果写回 job。线程内调用。"""
-    task_dir = _job_dir(job["id"])
+    task_dir = _workdir(job)
     task_json = os.path.join(task_dir, "task_%s.json" % task["mode"])
     with open(task_json, "w", encoding="utf-8") as f:
         json.dump(task, f, ensure_ascii=False)
@@ -142,7 +159,10 @@ def _render_thread(job, task):
     def _run():
         job["state"] = "rendering"
         _run_subprocess(job, task, _RENDER_TIMEOUT)
-    _with_gate("高斯渲染 " + job["id"], job, _run)
+    try:
+        _with_gate("高斯渲染 " + job["id"], job, _run)
+    finally:
+        _cleanup_workdir(job)
 
 
 def _auto_thread(job, rebuild_task, render_task):
@@ -166,6 +186,7 @@ def _auto_thread(job, rebuild_task, render_task):
         _with_gate("高斯 " + job["id"], job, _run)
     finally:
         _release_pending(job)
+        _cleanup_workdir(job)
 
 
 def _add_pending(job):
@@ -275,8 +296,10 @@ def api_rebuild():
         return jsonify({"ok": False, "error": "图片名为空"}), 400
 
     job_id = _new_job_id()
-    task_dir = _job_dir(job_id)
-    os.makedirs(task_dir, exist_ok=True)
+    job = {"id": job_id, "state": "queued", "src": "", "ply": "",
+           "mp4": "", "width": 0, "height": 0, "params": {},
+           "error": "", "ts": time.time(), "proc": None}
+    task_dir = _workdir(job)
     src_path = os.path.join(task_dir, "src.png")
 
     try:
@@ -284,12 +307,12 @@ def api_rebuild():
         w, h = pil.size
         pil.save(src_path)
     except Exception as e:
+        _cleanup_workdir(job)
         return jsonify({"ok": False, "error": "图片解析失败: %s" % e}), 400
 
+    job["src"] = src_path
+    job["width"], job["height"] = w, h
     ply_path = os.path.join(task_dir, "model.ply")
-    job = {"id": job_id, "state": "queued", "src": src_path, "ply": "",
-           "mp4": "", "width": w, "height": h, "params": {},
-           "error": "", "ts": time.time(), "proc": None}
     task = {"mode": "rebuild", "src_img": src_path, "out_ply": ply_path}
 
     with _JOBS_LOCK:
@@ -309,8 +332,11 @@ def api_auto():
         return jsonify({"ok": False, "error": "图片名为空"}), 400
 
     job_id = _new_job_id()
-    task_dir = _job_dir(job_id)
-    os.makedirs(task_dir, exist_ok=True)
+    job = {"id": job_id, "state": "queued", "src": "", "ply": "",
+           "mp4": "", "width": 0, "height": 0, "params": dict(AUTO_PARAMS),
+           "error": "", "ts": time.time(), "proc": None,
+           "qq_target": "", "qq_target_id": ""}
+    task_dir = _workdir(job)
     src_path = os.path.join(task_dir, "src.png")
 
     try:
@@ -318,19 +344,20 @@ def api_auto():
         w, h = pil.size
         pil.save(src_path)
     except Exception as e:
+        _cleanup_workdir(job)
         return jsonify({"ok": False, "error": "图片解析失败: %s" % e}), 400
 
+    job["src"] = src_path
+    job["width"], job["height"] = w, h
     ply_path = os.path.join(task_dir, "model.ply")
+    frames_dir = os.path.join(task_dir, "frames")
     mp4_path = _mp4_path(job_id)
-    job = {"id": job_id, "state": "queued", "src": src_path, "ply": "",
-           "mp4": "", "width": w, "height": h, "params": dict(AUTO_PARAMS),
-           "error": "", "ts": time.time(), "proc": None,
-           "qq_target": "", "qq_target_id": ""}
     _bind_runbench_token(job, request.form.get("k") or "")
     _add_pending(job)
     _notify_queued(job, _ahead_count())
     rebuild_task = {"mode": "rebuild", "src_img": src_path, "out_ply": ply_path}
     render_task = {"mode": "render", "out_ply": ply_path, "out_mp4": mp4_path,
+                   "frames_dir": frames_dir,
                    "width": w, "height": h, **AUTO_PARAMS}
 
     with _JOBS_LOCK:
@@ -375,7 +402,9 @@ def api_render():
     job["params"] = params
 
     mp4_path = _mp4_path(job_id)
+    frames_dir = os.path.join(job.get("_workdir") or "", "frames")
     task = {"mode": "render", "out_ply": job["ply"], "out_mp4": mp4_path,
+            "frames_dir": frames_dir,
             "width": job["width"], "height": job["height"], **params}
     with _JOBS_LOCK:
         # 提交即置 rendering，不能留着上一轮的 done，否则前端轮询会误判完成、
