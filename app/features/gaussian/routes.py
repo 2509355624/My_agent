@@ -45,9 +45,9 @@ OUT_ROOT = (os.path.join(COMFYUI_OUTPUT_DIR, "sharp")
 _REBUILD_TIMEOUT = 180
 _RENDER_TIMEOUT = 900
 
-# 一键出片的基准渲染参数（早上认可的轻微晃动口径：0.12/0.08，黑底，60 帧 24fps）。
+# 一键出片的基准渲染参数（轻微晃动口径：0.12/0.08，黑底，96 帧 24fps = 4 秒）。
 AUTO_PARAMS = {
-    "ax": 0.12, "ay": 0.08, "fov": 60.0, "n_frames": 60, "fps": 24,
+    "ax": 0.12, "ay": 0.08, "fov": 60.0, "n_frames": 96, "fps": 24,
     "splat_scale": 1.0, "sharpen": 3.5, "ss": 1.5, "cull": 0.3,
     "bg_hex": "#000000",
 }
@@ -152,6 +152,8 @@ def _auto_thread(job, rebuild_task, render_task):
     几十秒 CPU，换取不把子进程拆开；显存互斥由 comfy_gate 保证 FIFO 串行。
     """
     def _run():
+        # 走到这里说明已经拿到显存锁（轮到自己），才发「开始生成」。
+        _notify_started(job)
         job["state"] = "rebuilding"
         _run_subprocess(job, rebuild_task, _REBUILD_TIMEOUT)
         if job["state"] != "done":
@@ -160,19 +162,70 @@ def _auto_thread(job, rebuild_task, render_task):
         _run_subprocess(job, render_task, _RENDER_TIMEOUT)
         if job["state"] == "done" and job.get("mp4"):
             _deliver_qq(job)
-    _with_gate("高斯 " + job["id"], job, _run)
+    try:
+        _with_gate("高斯 " + job["id"], job, _run)
+    finally:
+        _release_pending(job)
 
 
-def _notify_started(job):
-    """入队后立刻私聊通知「已在跑」，不等成片。失败只记日志，不挡任务。"""
+def _add_pending(job):
+    """登记进全局待跑计数（只作报数账本，不接生图额度/在途名额）。失败不挡出图。"""
+    try:
+        comfy_gate.add_pending(1)
+        job["_pending"] = True
+    except Exception as e:
+        log.warning("高斯待跑计数登记失败（%s），不影响出图", e)
+        job["_pending"] = False
+
+
+def _release_pending(job):
+    """任务终结时摘掉待跑计数，幂等。"""
+    if not job.get("_pending"):
+        return
+    try:
+        comfy_gate.release_pending(1)
+    except Exception as e:
+        log.warning("高斯待跑计数释放失败（%s）", e)
+    job["_pending"] = False
+
+
+def _ahead_count():
+    """前面还有几张：全局待跑总数减去自己这一张。读不到兜底 0。"""
+    try:
+        return max(0, comfy_gate.pending_total() - 1)
+    except Exception:
+        return 0
+
+
+def _notify_queued(job, ahead):
+    """入队后立刻私聊：正在排队 + 前面几张。失败只记日志，不挡任务。"""
     target = job.get("qq_target")
     tid = job.get("qq_target_id")
     if target != "private" or not tid:
         return
     try:
         from app.features.qq import api as qq_api
-        qq_api.send_private(int(tid), "高斯图片已开始生成，成片完成后发回。")
-        log.info("高斯已开始通知私聊 %s", tid)
+        if ahead > 0:
+            msg = ("高斯图片已提交，正在排队，前面还有 %d 张，轮到后自动生成，"
+                   "成片私聊发回 QQ。" % ahead)
+        else:
+            msg = "高斯图片已提交，前面没有排队任务，马上开始生成，成片私聊发回 QQ。"
+        qq_api.send_private(int(tid), msg)
+        log.info("高斯排队通知私聊 %s（前面 %d 张）", tid, ahead)
+    except Exception as e:
+        log.warning("高斯排队通知失败 %s: %s", tid, e)
+
+
+def _notify_started(job):
+    """拿到显存锁、真正开跑后私聊一条（此时前面已是 0，不带排队数）。"""
+    target = job.get("qq_target")
+    tid = job.get("qq_target_id")
+    if target != "private" or not tid:
+        return
+    try:
+        from app.features.qq import api as qq_api
+        qq_api.send_private(int(tid), "高斯图片开始生成，成片完成后发回。")
+        log.info("高斯开始通知私聊 %s", tid)
     except Exception as e:
         log.warning("高斯开始通知失败 %s: %s", tid, e)
 
@@ -274,7 +327,8 @@ def api_auto():
            "error": "", "ts": time.time(), "proc": None,
            "qq_target": "", "qq_target_id": ""}
     _bind_runbench_token(job, request.form.get("k") or "")
-    _notify_started(job)
+    _add_pending(job)
+    _notify_queued(job, _ahead_count())
     rebuild_task = {"mode": "rebuild", "src_img": src_path, "out_ply": ply_path}
     render_task = {"mode": "render", "out_ply": ply_path, "out_mp4": mp4_path,
                    "width": w, "height": h, **AUTO_PARAMS}
@@ -310,7 +364,7 @@ def api_render():
         "ax": _num("ax", 0.12, 0.0, 0.6),
         "ay": _num("ay", 0.08, 0.0, 0.6),
         "fov": _num("fov", 60.0, 20.0, 100.0),
-        "n_frames": int(_num("n_frames", 60, 12, 240)),
+        "n_frames": int(_num("n_frames", 96, 12, 240)),
         "fps": int(_num("fps", 24, 12, 30)),
         "splat_scale": _num("splat_scale", 1.0, 0.2, 3.0),
         "sharpen": _num("sharpen", 3.5, 0.0, 8.0),

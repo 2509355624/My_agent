@@ -113,7 +113,8 @@ def do_render(task):
 
     t0 = time.time()
     for fr in range(n_frames):
-        t = fr / (n_frames - 1) if n_frames > 1 else 0.0
+        # 末帧停在 (n-1)/n 而不是 1：避免末帧与首帧完全重合，循环播放时同帧放两遍造成顿挫。
+        t = fr / n_frames if n_frames > 1 else 0.0
         dx = ax * math.sin(2 * math.pi * t)
         dy = ay * math.sin(2 * math.pi * t + math.pi / 2)
         eye = eye_w + torch.tensor([dx, dy, 0.0], device=dev)
