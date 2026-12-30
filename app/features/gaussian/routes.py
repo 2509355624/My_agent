@@ -10,7 +10,7 @@ confyui_env 子进程，主站只做任务调度和产物下发，崩了也不�
 任务脚本见 tools/sharp_web_task.py。
 
 ## 存储
-产物落在 ComfyUI output 下的 sharp_web/<jobid>/（src.png / model.ply / out.mp4），
+产物落在 ComfyUI output 下的 sharp/<jobid>/（src.png / model.ply / gaussian_<时间戳>.mp4），
 内存任务表只记瞬时状态，重启即空；产物文件不主动删，按 output 目录清理规则走。
 
 ## 鉴权
@@ -37,8 +37,8 @@ bp = Blueprint("gaussian", __name__)
 
 PYTHON = r"D:\AI\confyui_env\Scripts\python.exe"
 TASK_SCRIPT = os.path.join(BASE_DIR, "tools", "sharp_web_task.py")
-_FALLBACK_OUT = r"D:\AI\ComfyUI-nightly\output\sharp_web"
-OUT_ROOT = (os.path.join(COMFYUI_OUTPUT_DIR, "sharp_web")
+_FALLBACK_OUT = r"D:\AI\ComfyUI-nightly\output\sharp"
+OUT_ROOT = (os.path.join(COMFYUI_OUTPUT_DIR, "sharp")
             if COMFYUI_OUTPUT_DIR else _FALLBACK_OUT)
 
 # 显存互斥统一走 comfy_gate（跨进程 FIFO 闸门），这里不再自造并发上限。
@@ -66,6 +66,12 @@ def _new_job_id():
 
 def _job_dir(job_id):
     return os.path.join(OUT_ROOT, job_id)
+
+
+def _mp4_path(job_id):
+    # 成片文件名带日期+时分秒+毫秒，避免多条都叫 out.mp4 在 QQ 侧重名覆盖。
+    return os.path.join(_job_dir(job_id),
+                        "gaussian_%s.mp4" % job_id.split("-", 1)[1])
 
 
 def _public(job):
@@ -184,7 +190,8 @@ def _deliver_qq(job):
         return
     try:
         from app.features.qq import api as qq_api
-        qq_api.send_private_video(int(tid), mp4, caption="高斯图片成片")
+        qq_api.send_private_video(int(tid), mp4, caption="高斯图片成片",
+                                  name=os.path.basename(mp4))
         log.info("高斯成片已私聊发回 %s（%s）", tid, os.path.basename(mp4))
     except Exception as e:
         log.warning("高斯成片回发 QQ 失败 %s: %s", tid, e)
@@ -261,7 +268,7 @@ def api_auto():
         return jsonify({"ok": False, "error": "图片解析失败: %s" % e}), 400
 
     ply_path = os.path.join(task_dir, "model.ply")
-    mp4_path = os.path.join(task_dir, "out.mp4")
+    mp4_path = _mp4_path(job_id)
     job = {"id": job_id, "state": "queued", "src": src_path, "ply": "",
            "mp4": "", "width": w, "height": h, "params": dict(AUTO_PARAMS),
            "error": "", "ts": time.time(), "proc": None,
@@ -313,7 +320,7 @@ def api_render():
     }
     job["params"] = params
 
-    mp4_path = os.path.join(_job_dir(job_id), "out.mp4")
+    mp4_path = _mp4_path(job_id)
     task = {"mode": "render", "out_ply": job["ply"], "out_mp4": mp4_path,
             "width": job["width"], "height": job["height"], **params}
     with _JOBS_LOCK:

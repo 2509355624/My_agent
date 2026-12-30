@@ -989,15 +989,22 @@ def image_segment(path_or_url, as_base64=True):
     return {"type": "image", "data": {"file": "file://" + abs_path}}
 
 
-def video_segment(path_or_url):
-    """构造视频消息段（OneBot 11 `video` 段）。本地路径转 file:// URI。"""
+def video_segment(path_or_url, name=""):
+    """构造视频消息段（OneBot 11 `video` 段）。本地路径转 file:// URI。
+
+    name 作为上传后的文件名，避免多条视频都叫同一文件名在客户端重名覆盖。
+    """
     src = str(path_or_url).strip()
     if src.startswith(("http://", "https://")):
-        return {"type": "video", "data": {"file": src}}
-    abs_path = os.path.abspath(src).replace("\\", "/")
-    if not abs_path.startswith("/"):
-        abs_path = "/" + abs_path
-    return {"type": "video", "data": {"file": "file://" + abs_path}}
+        data = {"file": src}
+    else:
+        abs_path = os.path.abspath(src).replace("\\", "/")
+        if not abs_path.startswith("/"):
+            abs_path = "/" + abs_path
+        data = {"file": "file://" + abs_path}
+    if name:
+        data["name"] = name
+    return {"type": "video", "data": data}
 
 
 def at_segment(user_id):
@@ -1277,21 +1284,22 @@ def send_private_file(user_id, path, name=""):
     raise RuntimeError("QQ 文件发送失败：%s" % last)
 
 
-def send_private_video(user_id, path, caption=""):
+def send_private_video(user_id, path, caption="", name=""):
     """私聊发一段视频：先视频段直发，协议端不认就退文件消息。
 
     视频体积大，不走 base64（图片那套 base64:// 段不适合 MB 级视频）；
     file:// 本机路径交给协议端上传。失败兜底 `send_private_file` 发文件。
+    name 为上传文件名，缺省取本地文件名。
     """
     segs = []
     if caption:
         segs.append(text_segment(to_qq_text(caption)))
-    segs.append(video_segment(path))
+    segs.append(video_segment(path, name=name))
     try:
         return _call_private(user_id, segs, timeout=180)
     except Exception as exc:
         log.warning("私聊视频段发不出去（%s），退文件：%s", user_id, exc)
-        send_private_file(user_id, path, name=os.path.basename(path))
+        send_private_file(user_id, path, name=name or os.path.basename(path))
 
 
 def send_group(group_id, message, limit=None, reply_to=None):
